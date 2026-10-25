@@ -407,7 +407,18 @@ class Parent(AuditColumnsMixin, Base):
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
-    __table_args__ = (Index("parents_lower_email_idx", func.lower(email)),)
+    __table_args__ = (
+        Index("parents_lower_email_idx", func.lower(email)),
+        # One account per parent-school: the provisioning flow matches on
+        # this key first; the index makes concurrent enrolments deterministic
+        # instead of minting duplicate identities.
+        Index(
+            "parents_school_phone_active_unique", "school_id", "phone",
+            unique=True,
+            postgresql_where=text("is_active"),
+            sqlite_where=text("is_active"),
+        ),
+    )
 
 
 class Student(AuditColumnsMixin, Base):

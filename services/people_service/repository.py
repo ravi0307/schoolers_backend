@@ -2,6 +2,7 @@ import random
 import re
 import secrets
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import exists, or_
 
@@ -28,6 +29,7 @@ from common.email import (
     send_record_updated_email,
     send_staff_added_email,
     send_staff_removed_email,
+    send_student_added_email,
     send_student_removed_email,
 )
 from common.logins import provision_login
@@ -601,6 +603,64 @@ def list_parents(db: Session, school_id: int) -> list[Parent]:
     return db.query(Parent).filter(Parent.school_id == school_id, Parent.is_active.is_(True)).order_by(Parent.name).all()
 
 
+def _norm_phone(value: object) -> str:
+    """Comparable phone key: digits only, with the India country code (91)
+    and a trunk zero stripped when the subscriber number follows, so
+    +91 90000 0001, 09-000-0000 and 9000000001 all compare equal."""
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    for prefix in ("91", "0"):
+        if len(digits) > 10 and digits.startswith(prefix):
+            digits = digits[len(prefix):]
+    return digits[-10:] if len(digits) > 10 else digits
+
+
+def match_parent_by_phone(db: Session, school_id: int, parent_data: dict) -> Parent | None:
+    """An existing ACTIVE parent of this school reachable at the given phone.
+
+    One account per parent-school: enrollment reuses the parent whose phone
+    matches, so a second child of the same household lands on the same
+    account instead of minting a duplicate. Phone (verified by the school's
+    admin at enrollment time) is the matching key — never email alone, which
+    would allow an account takeover by entering someone else's address.
+    """
+    phone = _norm_phone(parent_data.get("phone"))
+    if not phone:
+        return None
+    for parent in (
+        db.query(Parent)
+        .filter(Parent.school_id == school_id, Parent.is_active.is_(True))
+        .order_by(Parent.parent_id)
+        .all()
+    ):
+        if _norm_phone(parent.phone) == phone:
+            return parent
+    return None
+
+
+def refresh_parent_fields(parent: Parent, parent_data: dict) -> None:
+    """Apply freshly-typed non-None contact fields onto an existing parent."""
+    for key, value in parent_data.items():
+        if value is not None:
+            setattr(parent, key, value)
+
+
+def link_parent_student(db: Session, parent_id: int, student_id: int) -> bool:
+    """Idempotent linkage: re-enrolments and retries must not duplicate rows."""
+    existing = (
+        db.query(ParentStudent.id)
+        .filter(
+            ParentStudent.parent_id == parent_id,
+            ParentStudent.student_id == student_id,
+        )
+        .first()
+    )
+    if existing:
+        return False
+    db.add(ParentStudent(parent_id=parent_id, student_id=student_id, relationship_="Parent"))
+    db.commit()
+    return True
+
+
 def create_parent(db: Session, school_id: int, data: dict) -> Parent:
     parent = Parent(school_id=school_id, **data)
     db.add(parent)
@@ -683,7 +743,16 @@ def create_student_parent(
     """
     parent = Parent(school_id=school_id, **parent_data)
     db.add(parent)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        # Two concurrent enrolments for the same household raced past the
+        # phone match; the (school_id, phone) unique index broke the tie so
+        # only one parent account exists. Surface it, never 500.
+        db.rollback()
+        raise ConflictError(
+            "A parent account with this phone already exists for this school"
+        )
     db.add(ParentStudent(parent_id=parent.parent_id, student_id=student_id, relationship_="Parent"))
     credentials = provision_login(
         db,
@@ -704,7 +773,14 @@ def update_student_parent(
     student_id: int,
     parent_id: int | None,
     parent_data: dict,
-) -> Parent | None:
+) -> tuple[Parent | None, tuple[str, str] | None]:
+    """Attach or replace the student's parent, reusing existing accounts.
+
+    Returns (parent, credentials). Credentials are present ONLY at the moment
+    a login is freshly provisioned (first-time account; the caller emails
+    them once). A reused account — matched by phone, or linked by parent_id —
+    keeps its username and password untouched and returns no credentials.
+    """
     parent = _parent_for_student(db, student_id)
     if parent_id is not None:
         parent = (
@@ -717,25 +793,26 @@ def update_student_parent(
             .first()
         )
         if parent is None:
-            return None
+            return None, None
         if not _parent_for_student(db, student_id):
             db.add(ParentStudent(parent_id=parent_id, student_id=student_id, relationship_="Parent"))
     elif parent is None and parent_data:
-        parent, _credentials = create_student_parent(db, school_id, student_id, parent_data)
-        return parent
+        # Same household, second child? Reuse the school's existing parent
+        # account instead of minting a duplicate identity + login.
+        reused = match_parent_by_phone(db, school_id, parent_data)
+        if reused is not None:
+            refresh_parent_fields(reused, parent_data)
+            db.add(ParentStudent(parent_id=reused.parent_id, student_id=student_id, relationship_="Parent"))
+            db.commit()
+            db.refresh(reused)
+            return reused, None
+        return create_student_parent(db, school_id, student_id, parent_data)
 
     if parent is not None:
-        for key, value in parent_data.items():
-            if value is not None:
-                setattr(parent, key, value)
+        refresh_parent_fields(parent, parent_data)
         db.commit()
         db.refresh(parent)
-    return parent
-
-
-def link_parent_student(db: Session, parent_id: int, student_id: int) -> None:
-    db.add(ParentStudent(parent_id=parent_id, student_id=student_id, relationship_="Parent"))
-    db.commit()
+    return parent, None
 
 
 def children_of_parent(db: Session, parent_id: int) -> list[Student]:
@@ -809,7 +886,15 @@ def update_student_with_changes(
     parent_data: dict,
 ) -> Student:
     """Apply the student (and optional parent) edits done through the admin
-    portal and email the parent(s) with the changed fields."""
+    portal and email the parent(s) with the changed fields.
+
+    When a parent link is established for the first time (this is the child's
+    effective enrollment for that parent) the parent gets the proper
+    enrollment welcome email — with fresh sign-in details when a new account
+    was provisioned, or the existing-account notice when an account was
+    reused — instead of a generic record-update mail that would carry no
+    credentials.
+    """
     old_parent = _parent_for_student(db, student.student_id)
     old_email = old_parent.email if old_parent else None
 
@@ -823,11 +908,27 @@ def update_student_with_changes(
             changes.append((key, old, value))
 
     update_student(db, student, data)
-    update_student_parent(db, school_id, student.student_id, parent_id, parent_data)
+    new_parent, credentials = update_student_parent(db, school_id, student.student_id, parent_id, parent_data)
 
-    new_parent = _parent_for_student(db, student.student_id)
-    new_email = new_parent.email if new_parent else None
-    if changes:
+    if old_parent is None and new_parent is not None:
+        # First link for this parent: enrolment email with the correct
+        # sign-in information, exactly like POST /students.
+        school_email, school_phone = school_contact(db, school_id)
+        username, password = credentials or (None, None)
+        send_student_added_email(
+            school_name(db, school_id),
+            student.name,
+            [new_parent.email] if new_parent.email else [],
+            db=db,
+            school_email=school_email,
+            school_phone=school_phone,
+            recipient_name=new_parent.name,
+            username=username,
+            password=password,
+            existing_account=credentials is None,
+        )
+    elif changes:
+        new_email = new_parent.email if new_parent else None
         _notify_record_update(db, "Student", student.name, school_id, changes, [old_email, new_email])
     return student
 

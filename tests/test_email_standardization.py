@@ -711,5 +711,147 @@ class OnboardingCredentialTests(unittest.TestCase):
         return mock_send.call_args[0][2], (mock_send.call_args.kwargs.get("html") or "")
 
 
+class SmtpHandshakeTests(unittest.TestCase):
+    """The real smtplib send path (send_email's TLS branch).
+
+    Regression test for the outage where the esmtp-auth guard skipped login:
+    smtplib.starttls() does NOT re-issue EHLO, so esmtp_features lacked `auth`
+    and the (otherwise valid) credentials were never presented — Gmail then
+    refused MAIL FROM with 530 5.7.0 Authentication Required.
+    """
+
+    def _fake_smtp_class(self):
+        calls = []
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None):
+                self.esmtp_features = {}
+                calls.append("connect")
+                self.sent = False
+
+            def starttls(self):
+                # After TLS the (real) server now offers AUTH.
+                self.esmtp_features["auth"] = ["PLAIN", "LOGIN"]
+                calls.append("starttls")
+
+            def ehlo(self):
+                # EHLO refreshes the capability set from the live connection.
+                calls.append("ehlo")
+
+            def login(self, user, password):
+                calls.append(f"login:{user}")
+
+            def send_message(self, msg):
+                self.sent = True
+                calls.append("send")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return FakeSMTP, calls
+
+    def test_login_is_attempted_after_starttls_ehlo(self):
+        FakeSMTP, calls = self._fake_smtp_class()
+        cfg = mock.patch.object(email_helpers.settings, "SMTP_USE_TLS", True)
+        host = mock.patch.object(email_helpers.settings, "SMTP_HOST", "smtp.test")
+        user = mock.patch.object(email_helpers.settings, "SMTP_USER", "u@test")
+        pw = mock.patch.object(email_helpers.settings, "SMTP_PASSWORD", "secret")
+        smtp_cls = mock.patch.object(email_helpers.smtplib, "SMTP", FakeSMTP)
+        with cfg, host, user, pw, smtp_cls:
+            email_helpers.send_email(["to@test"], "s", "body")
+        self.assertIn("send", calls, "message must be handed to the server")
+        # The exact sequence that broke production: starttls -> ehlo -> login
+        # before send. login MUST appear after the post-TLS ehlo.
+        self.assertGreater(calls.index("starttls"), -1)
+        self.assertLess(calls.index("starttls"), calls.index("ehlo"))
+        self.assertLess(calls.index("ehlo"), calls.index([c for c in calls if c.startswith("login")][0]))
+        self.assertLess(calls.index([c for c in calls if c.startswith("login")][0]), calls.index("send"))
+
+    def test_mock_sink_without_auth_feature_still_sends(self):
+        # A server that never offers AUTH (local mock sink): login must be
+        # skipped, but the message must still be delivered.
+        FakeSMTP, calls = self._fake_smtp_class()
+
+        class NoAuth(FakeSMTP):
+            def starttls(self):
+                super().starttls()
+                self.esmtp_features.pop("auth", None)
+
+        cfg = mock.patch.object(email_helpers.settings, "SMTP_USE_TLS", True)
+        host = mock.patch.object(email_helpers.settings, "SMTP_HOST", "127.0.0.1")
+        user = mock.patch.object(email_helpers.settings, "SMTP_USER", "sink")
+        pw = mock.patch.object(email_helpers.settings, "SMTP_PASSWORD", "x")
+        smtp_cls = mock.patch.object(email_helpers.smtplib, "SMTP", NoAuth)
+        with cfg, host, user, pw, smtp_cls:
+            email_helpers.send_email(["to@test"], "s", "body")
+        self.assertNotIn(True, [c.startswith("login") for c in calls])
+        self.assertIn("send", calls)
+
+
+class EnrollmentEmailVariantTests(unittest.TestCase):
+    """send_student_added_email's three variants — the contract the parent
+    enrollment flow depends on:
+
+    - first-time account: username + one-time temporary password + the
+      application login URL;
+    - existing account: sign-in with existing credentials and Forgot
+      Password guidance, WITHOUT any credentials;
+    - no known account: the legacy best-effort enrolment notice.
+    """
+
+    ARGS = ("Blue Horizon Academy", "Aarav Rao", ["rita@bh.edu"])
+
+    def _capture(self, **kwargs):
+        with mock.patch("common.email.send_email") as mock_send:
+            result = email_helpers.send_student_added_email(*self.ARGS, **kwargs)
+        self.assertTrue(result, "send_student_added_email reported failure")
+        mock_send.assert_called_once()
+        return mock_send.call_args[0][1], mock_send.call_args[0][2]
+
+    def test_first_time_variant_carries_credentials_and_login_url(self):
+        subject, body = self._capture(recipient_name="Rita Sharma",
+                                      username="rita.sharma",
+                                      password="Temp!pw123")
+        self.assertEqual(subject, "Blue Horizon Academy | Student Enrolled: Aarav Rao")
+        self.assertIn("Username: rita.sharma", body)
+        self.assertIn("Temporary password: Temp!pw123", body)
+        self.assertIn("http://localhost:5173", body, "login URL must be present")
+        self.assertIn("Forgot password?", body)
+        self.assertNotIn("already have a parent account", body)
+
+    def test_existing_account_variant_has_no_credentials(self):
+        subject, body = self._capture(recipient_name="Rita Sharma",
+                                      existing_account=True)
+        self.assertIn("already have a parent account", body)
+        self.assertIn("existing username and password", body)
+        self.assertIn("Forgot Password", body)
+        self.assertIn("http://localhost:5173", body)
+        self.assertNotIn("Temporary password", body)
+        self.assertNotIn("Username:", body, "no credential line in the existing-account mail")
+        self.assertEqual(subject, "Blue Horizon Academy | Student Enrolled: Aarav Rao")
+
+    def test_no_account_variant_is_a_plain_notice(self):
+        subject, body = self._capture()
+        self.assertNotIn("Temporary password", body)
+        self.assertNotIn("Username:", body)
+        self.assertNotIn("already have a parent account", body)
+        self.assertIn("Aarav Rao", body)
+
+    def test_temporary_password_body_is_direct_sent_not_persisted(self):
+        # The signature must be attached (school contact info) and the call
+        # must not go through the outbox: with a db passed, a credential
+        # -bearing mail would still be direct-delivered (never at rest).
+        with mock.patch("common.email.send_email") as mock_send, \
+                mock.patch.object(email_helpers, "dispatch_email") as mock_dispatch:
+            email_helpers.send_student_added_email(
+                *self.ARGS, db=mock.Mock(),
+                username="rita.sharma", password="Temp!pw123")
+        mock_dispatch.assert_not_called()
+        mock_send.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
