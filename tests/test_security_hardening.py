@@ -121,7 +121,8 @@ class PasswordResetTokenTests(unittest.TestCase):
 
     def setUp(self):
         self.db: Session = self.Session()
-        self.db.query(User).delete()
+        for model in (User, Staff, Parent, School):
+            self.db.query(model).delete()
         self.db.commit()
         self.user = User(
             user_id=1, role="admin", username="admin1",
