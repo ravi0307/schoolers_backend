@@ -269,12 +269,27 @@ def create_student(
         raise AppError("parent_name and parent_phone are required for a new parent")
     student = repo.create_student(db, school_id, data)
     parent_credentials: tuple[str, str] | None = None
+    reused_account = False
     if parent_id:
-        repo.link_parent_student(db, parent_id, student.student_id)
+        # Explicit link: only a parent of THIS school may be linked, and the
+        # linkage is an existing account — never a second identity.
+        parent = repo.get_parent(db, school_id, parent_id)
+        if parent is None:
+            raise NotFoundError("Parent not found for this school")
+        repo.link_parent_student(db, parent.parent_id, student.student_id)
+        reused_account = True
     elif parent_data:
-        _parent, parent_credentials = repo.create_student_parent(
-            db, school_id, student.student_id, parent_data
-        )
+        # Same household, another child? Reuse the school's existing parent
+        # account for that phone; otherwise provision a fresh one.
+        reused = repo.match_parent_by_phone(db, school_id, parent_data)
+        if reused is not None:
+            repo.refresh_parent_fields(reused, parent_data)
+            repo.link_parent_student(db, reused.parent_id, student.student_id)
+            reused_account = True
+        else:
+            _parent, parent_credentials = repo.create_student_parent(
+                db, school_id, student.student_id, parent_data
+            )
     parent_name, parent_email = repo.parent_contact_for_student(db, student.student_id)
     if parent_email:
         school_email, school_phone = repo.school_contact(db, school_id)
@@ -289,6 +304,7 @@ def create_student(
             recipient_name=parent_name,
             username=username,
             password=password,
+            existing_account=reused_account,
         )
     return repo.student_response(db, student)
 

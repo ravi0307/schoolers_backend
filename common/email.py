@@ -88,12 +88,20 @@ def send_email(to_addrs: list[str], subject: str, body: str, html: str | None = 
     if settings.SMTP_USE_TLS:
         with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30) as smtp:
             smtp.starttls()
-            if settings.SMTP_USER:
+            # RFC 3207 §4.2: re-issue EHLO after the TLS upgrade so the
+            # capability set comes from the SECURED connection; smtplib does
+            # not do this itself, and without it AUTH looks absent even on
+            # servers that offer it (e.g. Gmail on :587).
+            smtp.ehlo()
+            # Only authenticate servers that actually offer AUTH (local/mock
+            # SMTP sinks and some relays do not).
+            if settings.SMTP_USER and smtp.esmtp_features.get("auth"):
                 smtp.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
             smtp.send_message(msg)
     else:
         with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=30) as smtp:
-            if settings.SMTP_USER:
+            smtp.ehlo()
+            if settings.SMTP_USER and smtp.esmtp_features.get("auth"):
                 smtp.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
             smtp.send_message(msg)
 
@@ -414,32 +422,69 @@ def send_student_added_email(
     recipient_name: str | None = None,
     username: str | None = None,
     password: str | None = None,
+    existing_account: bool = False,
 ) -> bool:
+    """Enrolment welcome email for a child's parent/primary contact.
+
+    Three variants:
+    - First-time account (username + password present): carries the sign-in
+      details generated at provisioning time. Direct-delivered so the temp
+      password is never persisted in the outbox.
+    - Existing account (existing_account=True): the parent already has a
+      login (another child is enrolled) — no credentials are minted or sent,
+      the email points at sign-in with existing credentials.
+    - No known account (neither): the legacy best-effort enrolment notice.
+    """
+    sign_in_url = str(getattr(settings, "APP_URL", "") or "").strip()
+    sign_in_page = (
+        f"Sign in at {sign_in_url}" if sign_in_url else "Sign in on the Schoolers site"
+    )
     greeting = f"Hello {collapse(recipient_name)}," if recipient_name else "Hello,"
+    paragraphs = [
+        f"{collapse(student_name)} has been enrolled at "
+        f"{collapse(school_name)} on the Schoolers platform.",
+        "You can follow their attendance, marks, and timetable from your "
+        "Schoolers account.",
+    ]
     details: list[str] = []
     steps: list[str] = []
+    closing = "There is nothing you need to do for this enrolment."
     if username and password:
         details = [
             f"Username: {collapse(username)}",
             f"Temporary password: {collapse(password)}",
         ]
         steps = [
-            "Go to the Schoolers sign-in page.",
+            f"{sign_in_page}.",
             "Sign in with the username and temporary password above.",
-            'Use "Forgot password?" anytime to reset it by email.',
+            "Your temporary password is shown once here; set a new password "
+            'after signing in, or use "Forgot password?" anytime to reset it '
+            "by email.",
         ]
+        closing = "Welcome — this is the only time the temporary password is shown."
+    elif existing_account:
+        paragraphs.extend([
+            "We found that you already have a parent account associated "
+            "with another child enrolled at this school.",
+            "Please sign in using your existing username and password to "
+            "access your children's information from the same account. "
+            "If you have forgotten your password, use the Forgot Password "
+            "option on the sign-in page.",
+        ])
+        steps = [
+            f"{sign_in_page} using your existing username and password.",
+            'If you have forgotten your password, use the "Forgot password?" '
+            "option on the sign-in page.",
+        ]
+        closing = ("No new account or password was created for this enrolment."
+                   )
     text, html = render_email(
         greeting=greeting,
-        paragraphs=[
-            f"{collapse(student_name)} has been enrolled at "
-            f"{collapse(school_name)} on the Schoolers platform.",
-            "You can follow their attendance, marks, and timetable from your "
-            "Schoolers account.",
-        ],
+        paragraphs=paragraphs,
         details=details,
         steps=steps,
         details_heading="Sign-in details",
-        closing="There is nothing you need to do for this enrolment.",
+        closing=closing,
         signature=school_signature(school_name, school_email, school_phone),
     )
     # Temporary credentials live in the body: direct send, never persisted.

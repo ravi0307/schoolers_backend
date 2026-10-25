@@ -84,7 +84,7 @@ class BroadcastDeliveryTests(unittest.TestCase):
         self.db.add_all([student_7, student_446])
 
         parent_225 = Parent(parent_id=225, school_id=school_1, name="Ansh Purohit", phone="000")
-        parent_168 = Parent(parent_id=168, school_id=school_1, name="Other Parent", phone="000")
+        parent_168 = Parent(parent_id=168, school_id=school_1, name="Other Parent", phone="001")
         self.db.add_all([parent_225, parent_168])
 
         self.db.add_all([

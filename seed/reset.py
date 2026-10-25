@@ -22,7 +22,26 @@ SCHEMA = "schoolers"
 TENANT_TABLES: list[str] = [
     "support_ticket_messages",
     "support_tickets",
+    "email_deliveries",            # email outbox (FK -> schools/users)
+    "auth_refresh_sessions",       # tokens (FK -> users)
     "marks",
+    "mark_corrections",
+    "mark_import_rows",            # child of mark_import_batches
+    "mark_import_batches",
+    "examination_session_versions",
+    "examination_sessions",        # FK -> classes
+    "examinations",
+    "examination_types",
+    "academic_events",             # FK -> academic_periods
+    "academic_periods",            # FK -> academic_years
+    "academic_years",
+    "promotion_batches",           # FK -> classes/students
+    "trips",
+    "trip_students",
+    "trip_roster",
+    "trip_status_audit",
+    "trip_stop_events",
+    "trip_student_events",
     "attendance",
     "route_students",
     "timetable_entries",
@@ -41,12 +60,16 @@ TENANT_TABLES: list[str] = [
     "parent_student",
     "parents",
     "teacher_class_subjects",
+    "class_subjects",      # new-style class<->subject link (FK -> classes)
+    "class_enrollments",   # FK -> classes/students
+    "student_subjects",    # FK -> students/subjects
     "classes",
     "subjects",
     "holidays",
     "activities",
     "barter_listings",
     "website_builder_sites",
+    "website_queries",
     "school_notifications",
     "users",               # only non-master rows
     "schools",

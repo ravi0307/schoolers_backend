@@ -317,32 +317,43 @@ class SchoolSeed:
         for i in range(1, 7):
             self.api.post("/media", data={"title": f"{cfg.code.upper()} Gallery {i}"},
                           files={"file": (f"img{i}.png", io.BytesIO(PNG), "image/png")})
-        # website
-        self.api.put("/website/settings", json={
-            "school_name": cfg.name, "tagline": "Learn. Grow. Lead.",
-            "font_family": "Inter", "accent_color": "#1d4ed8",
-            "footer_address": cfg.address, "footer_phone": cfg.primary_contact,
-            "footer_email": cfg.primary_email,
-            "footer_copyright": f"© {dt.date.today().year} {cfg.name}",
+        # website (builder API: draft -> publish)
+        self.api.put("/website/builder/draft", json={
+            "school_name": cfg.name,
+            "canvas_size": {"width": 1280, "height": 720},
+            "nodes": [
+                {"id": "ident-1", "type": "school-identity",
+                 "title": "School Identity", "x": 4, "y": 4, "width": 28, "height": 16,
+                 "data": {"schoolName": cfg.name, "tagline": "Learn. Grow. Lead."}},
+                {"id": "banner-1", "type": "banner", "title": "Welcome Banner",
+                 "x": 36, "y": 4, "width": 60, "height": 30,
+                 "slides": [{"id": "slide-1", "title": "Welcome",
+                             "subtitle": f"Discover {cfg.name} in {cfg.city}."}]},
+                {"id": "contact-1", "type": "contact", "title": "Contact Us",
+                 "x": 4, "y": 40, "width": 40, "height": 24,
+                 "labels": [
+                     {"id": "lbl-addr", "text": cfg.address},
+                     {"id": "lbl-phone", "text": cfg.primary_contact},
+                     {"id": "lbl-email", "text": cfg.primary_email},
+                 ]},
+                {"id": "footer-1", "type": "footer", "title": "Footer",
+                 "x": 4, "y": 88, "width": 92, "height": 8,
+                 "labels": [{"id": "lbl-copy",
+                             "text": f"© {dt.date.today().year} {cfg.name}"}]},
+            ],
+            "testimonials": [
+                {"id": "t1", "name": self.parents[0]["name"], "role": "Parent",
+                 "quote": "Great teachers and caring staff."},
+                {"id": "t2", "name": self.parents[1]["name"], "role": "Parent",
+                 "quote": "My child loves going to school."},
+                {"id": "t3", "name": self.students[0]["name"], "role": "Student",
+                 "quote": "The labs are amazing!"},
+                {"id": "t4", "name": self.teachers[0]["name"], "role": "Teacher",
+                 "quote": "A wonderful place to work."},
+            ],
+            "pending_testimonials": [],
         })
-        for slug, heading in [
-            ("home", "Welcome"), ("about", "About Us"), ("academics", "Academics"),
-            ("admissions", "Admissions"), ("contact", "Contact Us"),
-        ]:
-            self.api.put(f"/website/pages/{slug}", json={
-                "heading": f"{heading} — {cfg.name}",
-                "subheading": "A place to learn and grow",
-                "body": f"Discover {cfg.name} in {cfg.city}.",
-            })
-        for name, role, quote in [
-            (self.parents[0]["name"], "Parent", "Great teachers and caring staff."),
-            (self.parents[1]["name"], "Parent", "My child loves going to school."),
-            (self.students[0]["name"], "Student", "The labs are amazing!"),
-            (self.teachers[0]["name"], "Teacher", "A wonderful place to work."),
-        ]:
-            self.api.post("/website/testimonials", json={
-                "name": name, "role": role, "quote": quote})
-        self.api.post("/website/go-live")
+        self.api.post("/website/builder/publish")
         # activities
         for tag, title in zip(["Sports", "Arts", "Academics", "Community"], cfg.clubs):
             self.api.post("/activities", json={

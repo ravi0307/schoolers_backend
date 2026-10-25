@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=str(ENV_FILE), extra="ignore")
 
     APP_NAME: str = "Schoolers"
+    # Where the browser app is served — used in onboarding/recovery emails so
+    # parents get a clickable, working sign-in link (overridable per env).
+    APP_URL: str = "http://localhost:5173"
     ENV: str = "development"
     DEBUG: bool = True
 
