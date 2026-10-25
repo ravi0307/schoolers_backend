@@ -757,10 +757,11 @@ class SmtpHandshakeTests(unittest.TestCase):
         FakeSMTP, calls = self._fake_smtp_class()
         cfg = mock.patch.object(email_helpers.settings, "SMTP_USE_TLS", True)
         host = mock.patch.object(email_helpers.settings, "SMTP_HOST", "smtp.test")
+        from_ = mock.patch.object(email_helpers.settings, "SMTP_FROM", "from@test")
         user = mock.patch.object(email_helpers.settings, "SMTP_USER", "u@test")
         pw = mock.patch.object(email_helpers.settings, "SMTP_PASSWORD", "secret")
         smtp_cls = mock.patch.object(email_helpers.smtplib, "SMTP", FakeSMTP)
-        with cfg, host, user, pw, smtp_cls:
+        with cfg, host, from_, user, pw, smtp_cls:
             email_helpers.send_email(["to@test"], "s", "body")
         self.assertIn("send", calls, "message must be handed to the server")
         # The exact sequence that broke production: starttls -> ehlo -> login
@@ -782,10 +783,11 @@ class SmtpHandshakeTests(unittest.TestCase):
 
         cfg = mock.patch.object(email_helpers.settings, "SMTP_USE_TLS", True)
         host = mock.patch.object(email_helpers.settings, "SMTP_HOST", "127.0.0.1")
+        from_ = mock.patch.object(email_helpers.settings, "SMTP_FROM", "from@test")
         user = mock.patch.object(email_helpers.settings, "SMTP_USER", "sink")
         pw = mock.patch.object(email_helpers.settings, "SMTP_PASSWORD", "x")
         smtp_cls = mock.patch.object(email_helpers.smtplib, "SMTP", NoAuth)
-        with cfg, host, user, pw, smtp_cls:
+        with cfg, host, from_, user, pw, smtp_cls:
             email_helpers.send_email(["to@test"], "s", "body")
         self.assertNotIn(True, [c.startswith("login") for c in calls])
         self.assertIn("send", calls)
