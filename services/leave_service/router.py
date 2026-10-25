@@ -35,9 +35,10 @@ def approve(
     leave_id: int,
     payload: LeaveRequestReview | None = None,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
-    leave = repo.get(db, leave_id)
+    leave = repo.get(db, school_id, leave_id)
     if not leave:
         raise NotFoundError("Leave request not found")
     return repo.set_status(db, leave, "Approved", remark=payload.remark if payload else None)
@@ -48,9 +49,10 @@ def reject(
     leave_id: int,
     payload: LeaveRequestReview | None = None,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
-    leave = repo.get(db, leave_id)
+    leave = repo.get(db, school_id, leave_id)
     if not leave:
         raise NotFoundError("Leave request not found")
     return repo.set_status(db, leave, "Rejected", remark=payload.remark if payload else None)
