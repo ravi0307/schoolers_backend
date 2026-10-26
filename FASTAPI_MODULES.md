@@ -158,8 +158,12 @@ modules/attendance/
 
 ### `modules/leave` — shared across roles, Admin approves
 - `POST /leave` (role-agnostic: Teacher/Student/Staff/Pilot as `requester_type`)
-- `GET /leave?school_id=&status=`
-- `PATCH /leave/{id}/approve`, `PATCH /leave/{id}/reject`
+- `GET /leave?status=` (school scope comes from the authenticated token)
+- `PATCH /leave/{id}/approve`, `PATCH /leave/{id}/reject` (admin-only and
+  school-scoped; foreign and missing IDs return the same `404` response)
+- Review decisions are one-way: an already approved or rejected request, or a
+  concurrent stale decision, returns `409` without overwriting its status or
+  remark.
 - Tables: `leave_requests`
 
 ### `modules/communication`

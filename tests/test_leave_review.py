@@ -11,7 +11,11 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from common.audit import set_current_actor
+from common.dependencies import CurrentUser
+from common.exceptions import ConflictError, NotFoundError
 from common.models import Base, LeaveRequest, School
+from services.leave_service.schemas import LeaveRequestReview
 
 ROOT = Path(__file__).resolve().parent.parent
 _ENGINES = []
@@ -36,16 +40,34 @@ def seed(db):
     db.commit()
 
 
-def make_request(db, **overrides):
-    row = LeaveRequest(
-        school_id=1,
-        requester_type="Teacher",
-        requester_name="Ms. Rao",
-        from_date=date(2026, 10, 20),
-        to_date=date(2026, 10, 22),
-        reason="Family function",
-        **overrides,
+def add_school(db, school_id: int):
+    db.add(
+        School(
+            school_id=school_id,
+            name=f"School {school_id}",
+            address=f"{school_id} Main Rd",
+            pincode="560001",
+            city="Bengaluru",
+            state="KA",
+            country="India",
+            primary_contact="+9199",
+            primary_email=f"school{school_id}@example.com",
+        )
     )
+    db.commit()
+
+
+def make_request(db, **overrides):
+    values = {
+        "school_id": 1,
+        "requester_type": "Teacher",
+        "requester_name": "Ms. Rao",
+        "from_date": date(2026, 10, 20),
+        "to_date": date(2026, 10, 22),
+        "reason": "Family function",
+    }
+    values.update(overrides)
+    row = LeaveRequest(**values)
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -73,6 +95,18 @@ class LeaveReviewRepositoryTests(unittest.TestCase):
 
         return repo
 
+    def _router(self):
+        import importlib
+        import sys
+
+        service_dir = str(ROOT / "services" / "leave_service")
+        if service_dir not in sys.path:
+            sys.path.insert(0, service_dir)
+        return importlib.import_module("router")
+
+    def _admin(self, school_id: int) -> CurrentUser:
+        return CurrentUser(user_id=10, role="admin", school_id=school_id)
+
     def test_approve_saves_remark_with_decision(self):
         repo = self._repo()
         row = make_request(self.session)
@@ -87,13 +121,117 @@ class LeaveReviewRepositoryTests(unittest.TestCase):
         self.assertEqual(out.status, "Rejected")
         self.assertEqual(out.review_remark, "Exams week")
 
+    def test_own_school_approve_route_saves_remark(self):
+        row = make_request(self.session)
+        out = self._router().approve(
+            row.leave_id,
+            payload=LeaveRequestReview(remark="Cover arranged"),
+            db=self.session,
+            school_id=1,
+            current_user=self._admin(1),
+        )
+        self.assertEqual((out.status, out.review_remark), ("Approved", "Cover arranged"))
+
+    def test_own_school_reject_route_saves_remark(self):
+        row = make_request(self.session)
+        out = self._router().reject(
+            row.leave_id,
+            payload=LeaveRequestReview(remark="Exams week"),
+            db=self.session,
+            school_id=1,
+            current_user=self._admin(1),
+        )
+        self.assertEqual((out.status, out.review_remark), ("Rejected", "Exams week"))
+
     def test_review_without_remark_leaves_existing_remark_alone(self):
         repo = self._repo()
         row = make_request(self.session)
-        repo.set_status(self.session, row, "Approved", remark="First note")
-        out = repo.set_status(self.session, row, "Rejected")
-        self.assertEqual(out.status, "Rejected")
+        row.review_remark = "First note"
+        self.session.commit()
+        out = repo.set_status(self.session, row, "Approved")
+        self.assertEqual(out.status, "Approved")
         self.assertEqual(out.review_remark, "First note")
+
+    def test_cross_school_approve_is_not_found_and_leaves_row_unchanged(self):
+        add_school(self.session, 2)
+        row = make_request(self.session, school_id=2)
+
+        with self.assertRaises(NotFoundError) as error:
+            self._router().approve(
+                row.leave_id,
+                db=self.session,
+                school_id=1,
+                current_user=self._admin(1),
+            )
+
+        self.assertEqual(error.exception.message, "Leave request not found")
+        self.session.refresh(row)
+        self.assertEqual((row.status, row.review_remark), ("Pending", None))
+
+    def test_cross_school_reject_is_not_found_and_leaves_row_unchanged(self):
+        add_school(self.session, 2)
+        row = make_request(self.session, school_id=2)
+
+        with self.assertRaises(NotFoundError):
+            self._router().reject(
+                row.leave_id,
+                payload=LeaveRequestReview(remark="Not ours"),
+                db=self.session,
+                school_id=1,
+                current_user=self._admin(1),
+            )
+
+        self.session.refresh(row)
+        self.assertEqual((row.status, row.review_remark), ("Pending", None))
+
+    def test_repeated_decision_is_conflict_and_preserves_status_and_remark(self):
+        repo = self._repo()
+        row = make_request(self.session)
+        repo.set_status(self.session, row, "Approved", remark="Cover arranged")
+
+        with self.assertRaises(ConflictError):
+            repo.set_status(self.session, row, "Rejected", remark="Changed mind")
+
+        self.session.refresh(row)
+        self.assertEqual((row.status, row.review_remark), ("Approved", "Cover arranged"))
+
+    def test_stale_pending_review_cannot_overwrite_a_newer_decision(self):
+        repo = self._repo()
+        row = make_request(self.session)
+        other_session = self.Session()
+        try:
+            stale = other_session.get(LeaveRequest, row.leave_id)
+            repo.set_status(self.session, row, "Approved", remark="First decision")
+
+            with self.assertRaises(ConflictError):
+                repo.set_status(other_session, stale, "Rejected", remark="Stale decision")
+
+            self.session.refresh(row)
+            self.assertEqual((row.status, row.review_remark), ("Approved", "First decision"))
+        finally:
+            other_session.close()
+
+    def test_review_updates_audit_columns(self):
+        repo = self._repo()
+        row = make_request(self.session)
+        set_current_actor(42)
+        try:
+            out = repo.set_status(self.session, row, "Approved")
+        finally:
+            set_current_actor(None)
+
+        self.assertEqual(out.modified_by, 42)
+        self.assertIsNotNone(out.modified_at)
+
+    def test_missing_decision_id_has_same_not_found_boundary(self):
+        with self.assertRaises(NotFoundError) as error:
+            self._router().approve(
+                9999,
+                db=self.session,
+                school_id=1,
+                current_user=self._admin(1),
+            )
+        self.assertEqual(error.exception.message, "Leave request not found")
 
     def test_history_lists_expose_saved_remarks(self):
         repo = self._repo()
@@ -152,6 +290,11 @@ class LeaveReviewGuardTests(unittest.TestCase):
         src = (ROOT / "services" / "leave_service" / "router.py").read_text(encoding="utf-8")
         self.assertIn("payload: LeaveRequestReview | None = None", src)
         self.assertIn("remark=payload.remark if payload else None", src)
+
+    def test_decisions_require_school_scope(self):
+        router_path = ROOT / "services/leave_service/router.py"
+        src = router_path.read_text(encoding="utf-8")
+        self.assertEqual(src.count("school_id: int = Depends(require_school_scope)"), 4)
 
 
 def tearDownModule():
