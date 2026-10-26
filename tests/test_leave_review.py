@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from common.audit import set_current_actor
 from common.dependencies import CurrentUser
 from common.exceptions import ConflictError, NotFoundError
 from common.models import Base, LeaveRequest, School
@@ -194,6 +195,34 @@ class LeaveReviewRepositoryTests(unittest.TestCase):
         self.session.refresh(row)
         self.assertEqual((row.status, row.review_remark), ("Approved", "Cover arranged"))
 
+    def test_stale_pending_review_cannot_overwrite_a_newer_decision(self):
+        repo = self._repo()
+        row = make_request(self.session)
+        other_session = self.Session()
+        try:
+            stale = other_session.get(LeaveRequest, row.leave_id)
+            repo.set_status(self.session, row, "Approved", remark="First decision")
+
+            with self.assertRaises(ConflictError):
+                repo.set_status(other_session, stale, "Rejected", remark="Stale decision")
+
+            self.session.refresh(row)
+            self.assertEqual((row.status, row.review_remark), ("Approved", "First decision"))
+        finally:
+            other_session.close()
+
+    def test_review_updates_audit_columns(self):
+        repo = self._repo()
+        row = make_request(self.session)
+        set_current_actor(42)
+        try:
+            out = repo.set_status(self.session, row, "Approved")
+        finally:
+            set_current_actor(None)
+
+        self.assertEqual(out.modified_by, 42)
+        self.assertIsNotNone(out.modified_at)
+
     def test_missing_decision_id_has_same_not_found_boundary(self):
         with self.assertRaises(NotFoundError) as error:
             self._router().approve(
@@ -263,7 +292,8 @@ class LeaveReviewGuardTests(unittest.TestCase):
         self.assertIn("remark=payload.remark if payload else None", src)
 
     def test_decisions_require_school_scope(self):
-        src = (ROOT / "services" / "leave_service" / "router.py").read_text(encoding="utf-8")
+        router_path = ROOT / "services/leave_service/router.py"
+        src = router_path.read_text(encoding="utf-8")
         self.assertEqual(src.count("school_id: int = Depends(require_school_scope)"), 4)
 
 
