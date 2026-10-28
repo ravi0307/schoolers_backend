@@ -16,7 +16,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from common.database import Base
-from common.models import Parent, Pilot, School, Staff, Student, User
+from common.models import Parent, Pilot, School, SchoolClass, Staff, Student, User
 import common.email as email_helpers
 import services.schools_service.repository as schools_repo
 import services.people_service.repository as people_repo
@@ -156,6 +156,9 @@ class SchoolsNotificationTests(unittest.TestCase):
         staff = people_repo.create_staff(self.db, school.school_id, {
             "name": "Staff One", "role": "Admin", "phone": "111",
         })
+        cls = SchoolClass(class_id=1, school_id=school.school_id, name="Grade 1")
+        self.db.add(cls)
+        self.db.flush()
         student = people_repo.create_student(self.db, school.school_id, {
             "name": "Student One", "class_id": 1, "admission_no": "A100",
         })
@@ -225,6 +228,11 @@ class SchoolsNotificationTests(unittest.TestCase):
             password_hash="x", linked_person_id=parent.parent_id,
         ))
 
+        # A class for the students to belong to.
+        cls = SchoolClass(class_id=1, school_id=school.school_id, name="Grade 1")
+        self.db.add(cls)
+        self.db.flush()
+
         # Students (no login accounts of their own).
         students = [
             people_repo.create_student(self.db, school.school_id, {
@@ -276,6 +284,7 @@ class PeopleNotificationsTests(unittest.TestCase):
             primary_contact="9999999999",
             primary_email="office@sunrise.edu",
         ))
+        self.db.add(SchoolClass(class_id=1, school_id=1, name="Grade 1"))
         self.db.commit()
 
     def tearDown(self):
@@ -363,6 +372,7 @@ class RecordUpdateNotificationTests(unittest.TestCase):
             primary_contact="9999999999",
             primary_email="office@sunrise.edu",
         ))
+        self.db.add(SchoolClass(class_id=1, school_id=1, name="Grade 1"))
         self.db.commit()
 
     def tearDown(self):

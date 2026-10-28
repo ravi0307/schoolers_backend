@@ -30,7 +30,7 @@ from common.dependencies import CurrentUser
 from common.email import EmailDelivery, _payload_key, dispatch_email
 from common.exceptions import AppError
 from common.logins import provision_login
-from common.models import Parent, School, SchoolNotification, Staff, User
+from common.models import Parent, School, SchoolClass, SchoolNotification, Staff, User
 from common.security import verify_password
 import services.auth_service.service as auth_service
 import services.notifications_service.repository as notifications_repo
@@ -580,6 +580,8 @@ class OnboardingCredentialTests(unittest.TestCase):
         self.engine, Session = make_session()
         self.db: Session = Session()
         add_school(self.db, 1, "Blue Horizon Academy", "office@bh.edu")
+        self.db.add(SchoolClass(class_id=1, school_id=1, name="Grade 1"))
+        self.db.commit()
 
     def tearDown(self):
         self.db.close()

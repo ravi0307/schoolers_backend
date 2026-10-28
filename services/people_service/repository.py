@@ -708,6 +708,7 @@ def student_response(db: Session, student: Student) -> dict:
         "school_id": student.school_id,
         "class_id": student.class_id,
         "admission_no": student.admission_no,
+        "roll_number": student.roll_number,
         "name": student.name,
         "date_of_birth": student.date_of_birth,
         "gender": student.gender,
@@ -859,11 +860,60 @@ def get_student(db: Session, school_id: int, student_id: int) -> Student | None:
 
 
 def create_student(db: Session, school_id: int, data: dict) -> Student:
+    # Validate that the class belongs to this school and is active.
+    class_id = data.get("class_id")
+    if class_id is None:
+        raise AppError("Class is required", status_code=400)
+    school_class = (
+        db.query(SchoolClass)
+        .filter(
+            SchoolClass.class_id == int(class_id),
+            SchoolClass.school_id == school_id,
+            SchoolClass.is_active.is_(True),
+        )
+        .first()
+    )
+    if school_class is None:
+        raise AppError("Class not found or does not belong to this school", status_code=400)
+
+    # Generate admission_no if not provided.
     if not data.get("admission_no"):
-        data["admission_no"] = f"S{school_id:03d}-{random.randint(1000,9999)}"
+        data["admission_no"] = f"S{school_id:03d}-{random.randint(1000, 9999)}"
+
+    # Auto-generate roll_number server-side (never manual input, never
+    # regenerated on edit). Lock the school row to serialize concurrent
+    # enrolments so two requests cannot receive the same roll number.
+    # SQLite does not support FOR UPDATE; on SQLite we skip the explicit lock
+    # (single-writer model means concurrency is already serialized).
+    from sqlalchemy import text as _text
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        db.execute(_text("SELECT 1 FROM schoolers.schools WHERE school_id = :sid FOR UPDATE"), {"sid": school_id})
+    existing_count = (
+        db.query(Student)
+        .filter(Student.school_id == school_id, Student.roll_number.is_not(None))
+        .count()
+    )
+    roll_number = f"SCH{school_id:03d}-{existing_count + 1:04d}"
+    data["roll_number"] = roll_number
+
     student = Student(school_id=school_id, **data)
     db.add(student)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        # Retry once: a concurrent enrolment may have taken this roll number.
+        existing_count = (
+            db.query(Student)
+            .filter(Student.school_id == school_id, Student.roll_number.is_not(None))
+            .count()
+        )
+        roll_number = f"SCH{school_id:03d}-{existing_count + 1:04d}"
+        data["roll_number"] = roll_number
+        student = Student(school_id=school_id, **data)
+        db.add(student)
+        db.commit()
     db.refresh(student)
     return student
 
