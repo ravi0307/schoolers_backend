@@ -1,7 +1,8 @@
+import re
 from datetime import date
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 
 class TeacherCreate(BaseModel):
@@ -197,38 +198,91 @@ class ParentRead(BaseModel):
 class StudentCreate(BaseModel):
     class_id: int
     admission_no: str | None = None
-    name: str
+    name: str = Field(min_length=2, max_length=100)
     date_of_birth: date | None = None
-    gender: str | None = None
-    photo_url: str | None = None
-    aadhaar_number: str | None = None
-    birth_certificate_number: str | None = None
+    gender: str | None = Field(default=None, max_length=10)
+    photo_url: str | None = Field(default=None, max_length=255)
+    aadhaar_number: str | None = Field(default=None, max_length=20)
+    birth_certificate_number: str | None = Field(default=None, max_length=40)
     documents: list[str] | None = None
     parent_id: int | None = None  # optionally link on create
-    parent_name: str | None = None
-    parent_phone: str | None = None
-    parent_email: str | None = None
-    parent_address: str | None = None
-    parent_emergency_number: str | None = None
+    parent_name: str | None = Field(default=None, max_length=100)
+    parent_phone: str | None = Field(default=None, max_length=20)
+    parent_email: str | None = Field(default=None, max_length=254)
+    parent_address: str | None = Field(default=None, max_length=500)
+    parent_emergency_number: str | None = Field(default=None, max_length=20)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Name is required")
+        stripped = v.strip()
+        if len(stripped) < 2:
+            raise ValueError("Name must be at least 2 characters")
+        # Reject control characters and SQL-injection-like patterns but allow
+        # Unicode names, apostrophes, hyphens, and spaces.
+        if re.search(r"[\x00-\x1f\x7f]", stripped):
+            raise ValueError("Name contains invalid characters")
+        if re.search(r"(\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION|--|;)\b)", stripped, re.IGNORECASE):
+            raise ValueError("Name contains invalid content")
+        return stripped
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def _validate_dob(cls, v: date | None) -> date | None:
+        if v is None:
+            return None
+        today = date.today()
+        if v > today:
+            raise ValueError("Date of birth cannot be in the future")
+        return v
+
+    @field_validator("parent_email")
+    @classmethod
+    def _validate_parent_email(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            return None
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", stripped):
+            raise ValueError("Invalid email address")
+        if len(stripped) > 254:
+            raise ValueError("Email address too long")
+        return stripped
+
+    @field_validator("parent_phone", "parent_emergency_number")
+    @classmethod
+    def _validate_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            return None
+        digits = "".join(ch for ch in stripped if ch.isdigit())
+        if len(digits) < 10 or len(digits) > 15:
+            raise ValueError("Phone number must have 10 to 15 digits")
+        return stripped
 
 
 class StudentUpdate(BaseModel):
     class_id: int | None = None
     admission_no: str | None = None
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=2, max_length=100)
     date_of_birth: date | None = None
-    gender: str | None = None
-    photo_url: str | None = None
-    aadhaar_number: str | None = None
-    birth_certificate_number: str | None = None
+    gender: str | None = Field(default=None, max_length=10)
+    photo_url: str | None = Field(default=None, max_length=255)
+    aadhaar_number: str | None = Field(default=None, max_length=20)
+    birth_certificate_number: str | None = Field(default=None, max_length=40)
     documents: list[str] | None = None
     present_today: bool | None = None
     parent_id: int | None = None
-    parent_name: str | None = None
-    parent_phone: str | None = None
-    parent_email: str | None = None
-    parent_address: str | None = None
-    parent_emergency_number: str | None = None
+    parent_name: str | None = Field(default=None, max_length=100)
+    parent_phone: str | None = Field(default=None, max_length=20)
+    parent_email: str | None = Field(default=None, max_length=254)
+    parent_address: str | None = Field(default=None, max_length=500)
+    parent_emergency_number: str | None = Field(default=None, max_length=20)
 
 
 class StudentRead(BaseModel):
@@ -236,6 +290,7 @@ class StudentRead(BaseModel):
     school_id: int
     class_id: int
     admission_no: str
+    roll_number: str | None = None
     name: str
     date_of_birth: date | None
     gender: str | None

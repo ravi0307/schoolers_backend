@@ -1022,6 +1022,47 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_trips_route_date_direction
 CREATE UNIQUE INDEX IF NOT EXISTS uq_trip_students_trip_student
     ON schoolers.trip_students (trip_id, student_id);
 
+-- ============================================================================
+-- STUDENT ROLL NUMBERS: auto-generated, school-scoped, unique
+-- ============================================================================
+-- roll_number is generated server-side on student creation (never manual,
+-- never regenerated on edit). Format: SCH{school_id:03d}-{sequence:04d},
+-- unique per school. Concurrency is handled by locking the school row and
+-- counting existing students inside the same transaction, plus a unique
+-- index as the final backstop.
+-- ============================================================================
+ALTER TABLE IF EXISTS schoolers.students
+    ADD COLUMN IF NOT EXISTS roll_number VARCHAR(20);
+
+CREATE UNIQUE INDEX IF NOT EXISTS students_school_roll_unique
+    ON schoolers.students (school_id, roll_number)
+    WHERE roll_number IS NOT NULL;
+
+-- Backfill any existing students that lack a roll number, in name order so
+-- the sequence is stable and deterministic.
+DO $$
+DECLARE
+    rec RECORD;
+    seq INTEGER := 0;
+BEGIN
+    FOR rec IN
+        SELECT student_id, school_id
+        FROM schoolers.students
+        WHERE roll_number IS NULL
+        ORDER BY school_id, name
+    LOOP
+        SELECT COALESCE(MAX(CAST(split_part(roll_number, '-', 2) AS INTEGER)), 0) + 1
+        INTO seq
+        FROM schoolers.students
+        WHERE school_id = rec.school_id AND roll_number IS NOT NULL
+          AND roll_number ~ '^SCH[0-9]{3}-[0-9]{4}$';
+
+        UPDATE schoolers.students
+        SET roll_number = format('SCH%s-%s', lpad(rec.school_id::text, 3, '0'), lpad(seq::text, 4, '0'))
+        WHERE student_id = rec.student_id;
+    END LOOP;
+END $$;
+
 -- Read paths: trip by school+date, trip by route+date, trip by pilot+date,
 -- trip by status+date, trip student by trip+student, parent -> child -> trip.
 CREATE INDEX IF NOT EXISTS idx_trips_school_date

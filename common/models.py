@@ -428,6 +428,7 @@ class Student(AuditColumnsMixin, Base):
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="RESTRICT"), nullable=False)
     admission_no = Column(String(20), unique=True, nullable=False)
+    roll_number = Column(String(20), nullable=True)
     name = Column(String(100), nullable=False)
     date_of_birth = Column(Date)
     gender = Column(String(10))
