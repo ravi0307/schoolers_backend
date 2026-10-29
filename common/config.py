@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     UPLOAD_BACKEND: str = "local"
     # Keep local uploads inside the backend by default so development works
     # consistently across Windows, macOS, and Linux.
-    UPLOAD_LOCAL_PATH: str = str(COMMON_DIR.parent / "uploads")
+    UPLOAD_LOCAL_PATH: str = str(COMMON_DIR.parent / "media")
     UPLOAD_MAX_BYTES: int = 5 * 1024 * 1024
 
     # Gateway <-> service registry. The gateway is the single public entry

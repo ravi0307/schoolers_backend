@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import AppError, NotFoundError
+from common.models import Media, School
 from common.storage import (
     ALLOWED_VIDEO_TYPES,
     delete_stored_media,
@@ -24,6 +25,11 @@ import repository as repo
 from schemas import MediaRead
 
 router = APIRouter(prefix="/media", tags=["media"])
+
+
+def _get_school_name(db: Session, school_id: int) -> str:
+    school = db.query(School).filter(School.school_id == school_id).first()
+    return school.name if school else ""
 
 
 def _media_kind_for(content_type: str) -> str:
@@ -41,8 +47,9 @@ async def upload_media(
 ):
     content_type = file.content_type or ""
     data = await file.read()
+    school_name = _get_school_name(db, school_id)
     try:
-        filename = save_media(data, content_type)
+        filename = save_media(data, content_type, school_id=school_id, school_name=school_name)
     except ValueError as exc:
         raise AppError(str(exc)) from exc
 
@@ -73,9 +80,32 @@ def list_media(
 
 
 @router.get("/files/{filename}")
-def serve_media_file(filename: str):
+def serve_media_file(filename: str, db: Session = Depends(get_db)):
+    # Look up the media row to get school context for school-scoped path
+    # resolution. Falls back to the legacy flat directory for files uploaded
+    # before this refactoring.
+    media = (
+        db.query(Media)
+        .filter(Media.file_url == f"/api/v1/media/files/{filename}")
+        .first()
+    )
+    school_id = media.school_id if media else None
+    school = (
+        db.query(School).filter(School.school_id == school_id).first()
+        if school_id
+        else None
+    )
+    # Map media_kind ("image"/"video") to the category directory name
+    # ("images"/"videos") used when storing files.
+    category_map = {"image": "images", "video": "videos"}
+    category = category_map.get(media.media_kind) if media else None
     try:
-        path = resolve_upload_path(filename)
+        path = resolve_upload_path(
+            filename,
+            school_id=school_id,
+            school_name=school.name if school else None,
+            category=category,
+        )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
     return FileResponse(path, media_type=media_type_for_filename(filename))
@@ -110,14 +140,16 @@ async def update_media(
     if file is not None and file.filename:
         content_type = file.content_type or ""
         data = await file.read()
+        school_name = _get_school_name(db, school_id)
         try:
-            filename = save_media(data, content_type)
+            filename = save_media(data, content_type, school_id=school_id, school_name=school_name)
         except ValueError as exc:
             raise AppError(str(exc)) from exc
         new_file_url = f"/api/v1/media/files/{filename}"
         media_kind = _media_kind_for(content_type)
 
     previous_file_url = media.file_url
+    original_media_kind = media.media_kind  # Capture before update_media changes it
     updated = repo.update_media(
         db,
         media_id,
@@ -131,7 +163,8 @@ async def update_media(
     # Only unlink after the row is committed and no longer points at the old
     # file, so a failure here can never leave a dangling reference.
     if new_file_url is not None:
-        delete_stored_media(previous_file_url)
+        school_name = _get_school_name(db, school_id)
+        delete_stored_media(previous_file_url, school_id=school_id, school_name=school_name, category=original_media_kind)
     return updated
 
 

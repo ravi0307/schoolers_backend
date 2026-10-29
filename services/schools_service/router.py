@@ -15,6 +15,7 @@ from common.storage import (
     save_image,
 )
 import repository as repo
+from common.models import School
 from schemas import (
     SchoolCreate, SchoolUpdate, SchoolRead, SchoolWithCredentials, FeatureFlags, SchoolStatusUpdate, SchoolStats,
     MarkingSystemUpdate, SchoolFeatures,
@@ -53,7 +54,7 @@ async def _save_school_logo(
         raise AppError("Only JPEG, PNG, GIF, WebP, and SVG images are allowed")
     data = await file.read()
     try:
-        filename = save_image(data, content_type, filename_prefix=school.name)
+        filename = save_image(data, content_type, school_id=school.school_id, school_name=school.name)
     except ValueError as exc:
         raise AppError(str(exc)) from exc
 
@@ -96,12 +97,12 @@ async def upload_student_document(
 ):
     """Upload a student document (PDF, DOC/DOCX, or JPEG/PNG) to file storage."""
     _guard_school_access(current_user, school_id)
-    _get_or_404(db, school_id)
+    school = _get_or_404(db, school_id)
 
     content_type = file.content_type or ""
     data = await file.read()
     try:
-        filename = save_document(data, content_type)
+        filename = save_document(data, content_type, school_id=school.school_id, school_name=school.name)
     except ValueError as exc:
         raise AppError(str(exc)) from exc
 
@@ -109,9 +110,22 @@ async def upload_student_document(
 
 
 @router.get("/uploads/{filename}")
-def serve_upload(filename: str):
+def serve_upload(filename: str, db: Session = Depends(get_db)):
+    # Look up the school that owns this file so we can resolve the
+    # school-scoped storage path. Falls back to the legacy flat directory
+    # for files uploaded before this refactoring.
+    school = (
+        db.query(School)
+        .filter(School.logo_url == f"/api/v1/schools/uploads/{filename}")
+        .first()
+    )
     try:
-        path = resolve_upload_path(filename)
+        path = resolve_upload_path(
+            filename,
+            school_id=school.school_id if school else None,
+            school_name=school.name if school else None,
+            category="images",
+        )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
     return FileResponse(path, media_type=media_type_for_filename(filename))
