@@ -8,6 +8,7 @@ auth-service tests) and its decorator surface is pinned via AST.
 """
 import asyncio
 import ast
+import re
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from common.config import settings
 from common.dependencies import CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import Base, Media, Staff
+from common.models import Base, Media, School, Staff
 from common.storage import (
     ALLOWED_MEDIA_TYPES,
     ALLOWED_VIDEO_TYPES,
@@ -51,6 +52,12 @@ GALLERY_TABLES = [
 def seed(db: Session):
     db.add_all(
         [
+            School(
+                school_id=1, name="Test School",
+                address="1 Main Rd", pincode="400001",
+                city="Mumbai", state="MH", country="India",
+                primary_contact="+9199", primary_email="one@example.com",
+            ),
             Media(
                 media_id=1,
                 school_id=1,
@@ -322,39 +329,45 @@ class MediaStorageTests(unittest.TestCase):
     def test_save_media_stores_video_and_image(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
-                video_name = save_media(b"\x00" * 16, "video/mp4", filename_prefix="sports")
-                image_name = save_media(b"\x00" * 16, "image/png", filename_prefix="sports")
-                self.assertTrue(video_name.startswith("video_sports_"))
+                video_name = save_media(b"\x00" * 16, "video/mp4", school_id=1, school_name="Test School")
+                image_name = save_media(b"\x00" * 16, "image/png", school_id=1, school_name="Test School")
+                self.assertTrue(video_name.startswith("video_"))
                 self.assertTrue(video_name.endswith(".mp4"))
-                self.assertTrue(image_name.startswith("image_sports_"))
+                self.assertTrue(image_name.startswith("image_"))
                 self.assertTrue(image_name.endswith(".png"))
-                self.assertTrue((Path(tmp) / video_name).is_file())
-                self.assertTrue((Path(tmp) / image_name).is_file())
+                # School-scoped directory: <tmp>/1-test-school/videos/<filename>
+                school_dir = Path(tmp) / "1-test-school"
+                self.assertTrue((school_dir / "videos" / video_name).is_file())
+                self.assertTrue((school_dir / "images" / image_name).is_file())
 
     def test_save_media_rejects_unknown_type(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
                 with self.assertRaises(ValueError):
-                    save_media(b"\x00" * 16, "application/pdf", filename_prefix="sports")
+                    save_media(b"\x00" * 16, "application/pdf", school_id=1, school_name="Test School")
 
     def test_save_media_maps_mov_quicktime(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
-                name = save_media(b"\x00" * 8, "video/quicktime", filename_prefix="clip")
-                self.assertTrue(name.startswith("video_clip_"))
+                name = save_media(b"\x00" * 8, "video/quicktime", school_id=1, school_name="Test School")
+                self.assertTrue(name.startswith("video_"))
                 self.assertTrue(name.endswith(".mov"))
 
     def test_save_media_rejects_oversize_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
                 with self.assertRaisesRegex(ValueError, "5 MB"):
-                    save_media(b"\x00" * (settings.UPLOAD_MAX_BYTES + 1), "image/png")
+                    save_media(b"\x00" * (settings.UPLOAD_MAX_BYTES + 1), "image/png", school_id=1, school_name="Test School")
 
-    def test_save_media_sanitizes_custom_prefix(self):
+    def test_save_media_sanitizes_school_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
-                name = save_media(b"\x00" * 4, "video/mp4", filename_prefix="My School!!")
-                self.assertRegex(name, r"^video_My_School_[\d_]+\.mp4$")
+                name = save_media(b"\x00" * 4, "video/mp4", school_id=42, school_name="My School!!")
+                self.assertTrue(name.startswith("video_"))
+                self.assertTrue(name.endswith(".mp4"))
+                # School directory should be sanitized: 42-my-school
+                school_dir = Path(tmp) / "42-my-school"
+                self.assertTrue((school_dir / "videos" / name).is_file())
 
     def test_media_type_for_filename_maps_extensions(self):
         self.assertEqual(media_type_for_filename("a.jpg"), "image/jpeg")
@@ -368,23 +381,44 @@ class MediaStorageTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 resolve_upload_path(bad)
 
+    def test_resolve_upload_path_finds_school_scoped_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                name = save_media(b"\x00" * 4, "image/png", school_id=7, school_name="Alpha School")
+                school_dir = Path(tmp) / "7-alpha-school" / "images"
+                self.assertTrue((school_dir / name).is_file())
+                found = resolve_upload_path(name, school_id=7, school_name="Alpha School", category="images")
+                self.assertEqual(found, school_dir / name)
+
+    def test_resolve_upload_path_finds_legacy_flat_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                # Simulate legacy flat file at old media root/images/name
+                old_flat = Path(tmp).parent / "images"
+                old_flat.mkdir(parents=True, exist_ok=True)
+                legacy_name = "legacy_file.png"
+                (old_flat / legacy_name).write_bytes(b"\x00" * 4)
+                found = resolve_upload_path(legacy_name)
+                self.assertEqual(found, old_flat / legacy_name)
+
     def test_delete_stored_media_removes_referenced_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
-                name = save_media(b"\x00" * 4, "image/png")
-                self.assertTrue(delete_stored_media(f"/api/v1/media/files/{name}"))
-                self.assertFalse((Path(tmp) / name).exists())
+                name = save_media(b"\x00" * 4, "image/png", school_id=3, school_name="Del School")
+                self.assertTrue(delete_stored_media(f"/api/v1/media/files/{name}", school_id=3, school_name="Del School", category="images"))
+                school_dir = Path(tmp) / "3-del-school"
+                self.assertFalse((school_dir / "images" / name).exists())
 
     def test_delete_stored_media_is_forgiving(self):
         """Cleanup runs after the row is committed, so it must never raise."""
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
                 # Already gone, never ours, a traversal attempt, and no url.
-                self.assertFalse(delete_stored_media("/api/v1/media/files/missing.png"))
-                self.assertFalse(delete_stored_media("/uploads/school/logo.png"))
-                self.assertFalse(delete_stored_media("/api/v1/media/files/../.env"))
-                self.assertFalse(delete_stored_media(None))
-                self.assertFalse(delete_stored_media(""))
+                self.assertFalse(delete_stored_media("/api/v1/media/files/missing.png", school_id=1, school_name="Test School", category="images"))
+                self.assertFalse(delete_stored_media("/uploads/school/logo.png", school_id=1, school_name="Test School", category="images"))
+                self.assertFalse(delete_stored_media("/api/v1/media/files/../.env", school_id=1, school_name="Test School", category="images"))
+                self.assertFalse(delete_stored_media(None, school_id=1, school_name="Test School", category="images"))
+                self.assertFalse(delete_stored_media("", school_id=1, school_name="Test School", category="images"))
 
     def test_media_read_schema_exposes_file_fields(self):
         row = Media(media_id=5, school_id=1, class_id=None, title="T", posted_by="P",
@@ -487,9 +521,17 @@ class MediaRouterContractTests(unittest.TestCase):
 
     def test_upload_forms_and_responses_are_pinned(self):
         serve = self._route_by("get", "/files/{filename}")
+        # Serving media files needs a DB session to resolve school-scoped file
+        # paths, but must remain publicly readable (no role-based auth).
         deps = [n for n in ast.walk(serve)
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "Depends"]
-        self.assertEqual(deps, [], "served media files must stay browser-loadable without a token")
+        dep_names = [ast.dump(d.args[0]) if d.args else str(d) for d in deps]
+        self.assertTrue(
+            any("get_db" in d for d in dep_names),
+            "served media files need a DB session to resolve school-scoped paths"
+        )
+        self.assertTrue(all("get_db" in d for d in dep_names),
+                        "served media files must only depend on DB session, not auth")
 
         src = ROUTER_SOURCE.read_text(encoding="utf-8")
         self.assertIn('title: str = Form(...)', src)
@@ -574,6 +616,17 @@ class MediaRouterHandlerTests(unittest.TestCase):
             current_user=user,
         )
 
+    def _school_dir(self, tmp: Path, school_id: int, school_name: str, category: str) -> Path:
+        """Return the school-scoped directory for a given category."""
+        return tmp / f"{school_id}-{self._slugify(school_name)}" / category
+
+    def _school_name(self, school_id: int) -> str:
+        school = self.session.query(School).filter(School.school_id == school_id).first()
+        return school.name if school else ""
+
+    def _slugify(self, name: str) -> str:
+        return re.sub(r"[^A-Za-z0-9]+", "-", name.strip()).strip("-").lower() or "school"
+
     def test_upload_image_round_trips_to_file_and_response(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
@@ -583,9 +636,11 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.assertEqual(media.posted_by, "Mr. Tripathi")
                 self.assertTrue(media.file_url.startswith("/api/v1/media/files/image_gallery_"))
                 self.assertTrue(media.file_url.endswith(".png"))
-                self.assertTrue((Path(tmp) / Path(media.file_url).name).is_file())
+                # File stored in school-scoped directory (school_id=1, name="Test School" -> slug "test-school")
+                sdir = self._school_dir(Path(tmp), 1, self._school_name(1), "images")
+                self.assertTrue((sdir / Path(media.file_url).name).is_file())
 
-                response = self.router.serve_media_file(Path(media.file_url).name)
+                response = self.router.serve_media_file(Path(media.file_url).name, db=self.session)
                 self.assertEqual(response.media_type, "image/png")
                 self.assertTrue(Path(response.path).is_file())
 
@@ -595,7 +650,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 media = asyncio.run(self._upload(b"\x00" * 32, "video/quicktime", title="Assembly clip"))
                 self.assertEqual(media.media_kind, "video")
                 self.assertTrue(media.file_url.endswith(".mov"))
-                response = self.router.serve_media_file(Path(media.file_url).name)
+                response = self.router.serve_media_file(Path(media.file_url).name, db=self.session)
                 self.assertEqual(response.media_type, "video/quicktime")
 
     def test_upload_persists_optional_class(self):
@@ -680,7 +735,8 @@ class MediaRouterHandlerTests(unittest.TestCase):
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
                 original = asyncio.run(self._upload(b"\x00" * 8, "image/png", title="Before"))
                 old_name = Path(original.file_url).name
-                self.assertTrue((Path(tmp) / old_name).is_file())
+                sdir = self._school_dir(Path(tmp), 1, self._school_name(1), "images")
+                self.assertTrue((sdir / old_name).is_file())
 
                 updated = asyncio.run(self.router.update_media(
                     media_id=original.media_id, title="After", class_id=None,
@@ -690,8 +746,9 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 new_name = Path(updated.file_url).name
                 self.assertNotEqual(new_name, old_name)
                 self.assertEqual(updated.media_kind, "video")
-                self.assertTrue((Path(tmp) / new_name).is_file())
-                self.assertFalse((Path(tmp) / old_name).exists(), "old file must be unlinked")
+                vdir = self._school_dir(Path(tmp), 1, self._school_name(1), "videos")
+                self.assertTrue((vdir / new_name).is_file())
+                self.assertFalse((sdir / old_name).exists(), "old file must be unlinked")
 
     def test_update_handler_keeps_file_when_only_caption_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -704,7 +761,8 @@ class MediaRouterHandlerTests(unittest.TestCase):
                     current_user=_teacher(7),
                 ))
                 self.assertEqual(updated.file_url, original.file_url)
-                self.assertTrue((Path(tmp) / name).is_file())
+                sdir = self._school_dir(Path(tmp), 1, self._school_name(1), "images")
+                self.assertTrue((sdir / name).is_file())
 
     def test_update_handler_rejects_bad_replacement_type(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -726,7 +784,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
 
     def test_serve_handler_rejects_traversal(self):
         with self.assertRaises(NotFoundError):
-            self.router.serve_media_file("../.env")
+            self.router.serve_media_file("../.env", db=self.session)
 
     def test_kind_mapping_tracks_content_type(self):
         self.assertEqual(self.router._media_kind_for("image/png"), "image")
