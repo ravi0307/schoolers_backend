@@ -11,12 +11,12 @@ mkdir -p "$LOG_DIR"
 
 # The frontend lives in a separate repo. Both of these are overridable, e.g.
 #   FRONTEND_DIR=/path/to/schoolers-web FRONTEND_PORT=5173 ./run_all1.sh restart
-FRONTEND_DIR="${FRONTEND_DIR:-/Users/ravi/Downloads/schoolers-web}"
+FRONTEND_DIR="${FRONTEND_DIR:-/Users/ravi/Desktop/Schoolers/schoolers_frontend}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 
 # Determine which python to use (prefer venv if available)
-if [ -x "$ROOT/venv/bin/python" ]; then
-    PYTHON="$ROOT/venv/bin/python"
+if [ -x "$ROOT/.venv/bin/python" ]; then
+    PYTHON="$ROOT/.venv/bin/python"
 else
     PYTHON="python3"
 fi
