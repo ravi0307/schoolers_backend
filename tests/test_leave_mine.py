@@ -1,0 +1,275 @@
+"""Scoped leave history for parents, teachers, staff and pilots.
+
+Runs against in-memory SQLite following the leave-review test convention.
+"""
+import ast
+import importlib
+import sys
+import unittest
+from datetime import date
+from pathlib import Path
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from common.dependencies import CurrentUser
+from common.models import (
+    Base,
+    LeaveRequest,
+    Parent,
+    ParentStudent,
+    School,
+    SchoolClass,
+    Staff,
+    Student,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+ROUTER_SOURCE = ROOT / "services" / "leave_service" / "router.py"
+_ENGINES = []
+
+LEAVE_TABLES = [
+    t
+    for t in Base.metadata.sorted_tables
+    if t.name in (
+        "schools",
+        "classes",
+        "parents",
+        "students",
+        "parent_student",
+        "staff",
+        "leave_requests",
+    )
+]
+
+
+def seed(db):
+    db.add_all(
+        [
+            School(
+                school_id=1,
+                name="School One",
+                address="1 Main Rd",
+                pincode="560001",
+                city="Bengaluru",
+                state="KA",
+                country="India",
+                primary_contact="+9199",
+                primary_email="one@example.com",
+            ),
+            School(
+                school_id=2,
+                name="School Two",
+                address="2 Main Rd",
+                pincode="560001",
+                city="Bengaluru",
+                state="KA",
+                country="India",
+                primary_contact="+9198",
+                primary_email="two@example.com",
+            ),
+            SchoolClass(class_id=5, school_id=1, name="Grade 5"),
+            SchoolClass(class_id=7, school_id=2, name="Grade 7"),
+            Parent(parent_id=10, school_id=1, name="Mrs. Rao", phone="1"),
+            Parent(parent_id=11, school_id=1, name="Mr. Nair", phone="2"),
+            Student(student_id=101, school_id=1, class_id=5, admission_no="ADM101", name="Aarav Rao"),
+            Student(student_id=102, school_id=1, class_id=5, admission_no="ADM102", name="Anika Rao"),
+            Student(student_id=103, school_id=1, class_id=5, admission_no="ADM103", name="Dormant", is_active=False),
+            # Same display name as the pilot below: names are not identities.
+            Student(student_id=104, school_id=1, class_id=5, admission_no="ADM104", name="Rohan Kulkarni"),
+            ParentStudent(parent_id=10, student_id=101, relationship_="Mother"),
+            ParentStudent(parent_id=10, student_id=102, relationship_="Mother"),
+            ParentStudent(parent_id=10, student_id=103, relationship_="Mother"),
+            ParentStudent(parent_id=10, student_id=104, relationship_="Mother"),
+            Staff(staff_id=25, school_id=1, name="Rohan Kulkarni", role="Pilot", person_type="pilot"),
+            LeaveRequest(
+                leave_id=1,
+                school_id=1,
+                requester_type="Student",
+                requester_name="Aarav Rao",
+                from_date=date(2026, 3, 2),
+                to_date=date(2026, 3, 3),
+                reason="Family function",
+                status="Pending",
+            ),
+            LeaveRequest(
+                leave_id=2,
+                school_id=1,
+                requester_type="Student",
+                requester_name="Anika Rao",
+                from_date=date(2026, 4, 1),
+                to_date=date(2026, 4, 2),
+                reason="Medical",
+                status="Approved",
+            ),
+            LeaveRequest(
+                leave_id=3,
+                school_id=1,
+                requester_type="Teacher",
+                requester_name="Mr. Nair",
+                from_date=date(2026, 5, 1),
+                to_date=date(2026, 5, 1),
+                reason="Conference",
+                status="Rejected",
+            ),
+            LeaveRequest(
+                leave_id=4,
+                school_id=2,
+                requester_type="Student",
+                requester_name="Neha Cross",
+                from_date=date(2026, 5, 2),
+                to_date=date(2026, 5, 3),
+                reason="Trip",
+                status="Pending",
+            ),
+            LeaveRequest(
+                leave_id=5,
+                school_id=1,
+                requester_type="Student",
+                requester_name="Aarav Rao",
+                from_date=date(2026, 2, 1),
+                to_date=date(2026, 2, 2),
+                reason="Old request",
+                status="Pending",
+                is_active=False,
+            ),
+            LeaveRequest(
+                leave_id=6,
+                school_id=1,
+                requester_type="Pilot",
+                requester_name="Rohan Kulkarni",
+                from_date=date(2026, 6, 1),
+                to_date=date(2026, 6, 2),
+                reason="Family",
+                status="Pending",
+            ),
+        ]
+    )
+    db.commit()
+
+
+def tearDownModule():
+    for engine in _ENGINES:
+        engine.dispose()
+
+
+class LeaveMineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = create_engine("sqlite://")
+        _ENGINES.append(cls.engine)
+        cls.Session = sessionmaker(bind=cls.engine)
+        service_dir = str(ROOT / "services" / "leave_service")
+        if service_dir not in sys.path:
+            sys.path.insert(0, service_dir)
+        cls.router = importlib.import_module("router")
+
+    def setUp(self):
+        Base.metadata.drop_all(self.engine, tables=LEAVE_TABLES)
+        Base.metadata.create_all(self.engine, tables=LEAVE_TABLES)
+        self.session = self.Session()
+        seed(self.session)
+
+    def tearDown(self):
+        self.session.close()
+
+    def _repo(self):
+        from services.leave_service import repository as repo
+
+        return repo
+
+    def _mine(self, role, linked_person_id):
+        return self.router.list_my_leave_requests(
+            db=self.session,
+            school_id=1,
+            current_user=CurrentUser(
+                user_id=30, role=role, school_id=1, linked_person_id=linked_person_id
+            ),
+        )
+
+    def test_parent_sees_every_active_request_for_their_children(self):
+        rows = self._mine("parent", 10)
+        self.assertEqual(sorted(row.leave_id for row in rows), [1, 2])
+
+    def test_parent_never_sees_another_requesters_rows(self):
+        ids = {row.leave_id for row in self._mine("parent", 10)}
+        self.assertNotIn(3, ids, "another requester's row must not leak")
+        self.assertNotIn(4, ids, "another school's row must not leak")
+        self.assertNotIn(5, ids, "deleted rows must not appear")
+
+    def test_duplicate_display_name_does_not_cross_requester_types(self):
+        # A student and the pilot share "Rohan Kulkarni"; the parent must not
+        # inherit the pilot's leave row just because the name matches.
+        ids = {row.leave_id for row in self._mine("parent", 10)}
+        self.assertNotIn(6, ids)
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6})
+
+    def test_teacher_and_staff_see_only_their_own_type(self):
+        self.assertEqual([row.leave_id for row in self._mine("teacher", 2)], [])
+        self.assertEqual([row.leave_id for row in self._mine("staff", 12)], [])
+
+    def test_parent_without_children_returns_empty(self):
+        self.assertEqual(self._mine("parent", 11), [])
+
+    def test_unlinked_user_returns_empty(self):
+        self.assertEqual(self._mine("pilot", None), [])
+
+    def test_create_resolves_staff_name_instead_of_trusting_client(self):
+        out = self.router.create_leave_request(
+            payload=self._payload(requester_type="Pilot", requester_name="Me"),
+            db=self.session,
+            school_id=1,
+            current_user=CurrentUser(user_id=30, role="pilot", school_id=1, linked_person_id=25),
+        )
+        self.assertEqual(out.requester_name, "Rohan Kulkarni")
+        self.assertIn(out.leave_id, [row.leave_id for row in self._mine("pilot", 25)])
+
+    def _payload(self, **overrides):
+        data = {
+            "requester_type": "Pilot",
+            "requester_name": "Me",
+            "from_date": date(2026, 11, 10),
+            "to_date": date(2026, 11, 11),
+            "reason": "wiring",
+        }
+        data.update(overrides)
+        from schemas import LeaveRequestCreate
+
+        return LeaveRequestCreate(**data)
+
+
+class LeaveMineGuardTests(unittest.TestCase):
+    def _route(self):
+        tree = ast.parse(ROUTER_SOURCE.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                for dec in node.decorator_list:
+                    if (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and getattr(dec.func.value, "id", None) == "router"
+                        and dec.func.attr == "get"
+                        and dec.args
+                        and isinstance(dec.args[0], ast.Constant)
+                        and dec.args[0].value == "/mine"
+                    ):
+                        return node
+        self.fail("GET /mine route not found")
+
+    def test_mine_excludes_admin_and_is_school_scoped(self):
+        func = self._route()
+        roles, scope = set(), False
+        for node in ast.walk(func):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Depends":
+                arg = node.args[0] if node.args else None
+                if isinstance(arg, ast.Name) and arg.id == "require_school_scope":
+                    scope = True
+                elif isinstance(arg, ast.Call) and isinstance(arg.func, ast.Name) and arg.func.id == "require_role":
+                    roles = {a.value for a in arg.args if isinstance(a, ast.Constant)}
+        self.assertEqual(roles, {"parent", "teacher", "staff", "pilot"})
+        self.assertTrue(scope)
+
+
+if __name__ == "__main__":
+    unittest.main()

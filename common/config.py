@@ -28,8 +28,12 @@ class Settings(BaseSettings):
     # Database — every service connects to the same relational schema.
     # (Splitting the DB per-service isn't practical here: attendance,
     # marks, timetable etc. all have foreign keys into people/academics.)
-    # Default updated to the local DB used by the test helper.
-    DATABASE_URL: str = "postgresql://ravi@localhost:5432/schoolersdb"
+    # The schema is created as `schoolers`, not `public`; without the
+    # search_path every query fails with "relation ... does not exist".
+    DATABASE_URL: str = (
+        "postgresql://ravi@localhost:5432/schoolersdb"
+        "?options=-csearch_path%3Dschoolers"
+    )
 
     # Auth / JWT — shared secret so any service can independently verify a
     # token issued by the auth service, with no per-request call between them.

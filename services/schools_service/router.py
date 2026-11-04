@@ -9,6 +9,9 @@ from common.dependencies import require_role, require_examinations_enabled, Curr
 from common.exceptions import NotFoundError, ForbiddenError, AppError
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
+    CATEGORY_DOCUMENTS,
+    CATEGORY_IMAGES,
+    CATEGORY_VIDEOS,
     media_type_for_filename,
     resolve_upload_path,
     save_document,
@@ -106,7 +109,30 @@ async def upload_student_document(
     except ValueError as exc:
         raise AppError(str(exc)) from exc
 
-    return {"url": f"/api/v1/schools/uploads/{filename}", "filename": filename}
+    return {"url": f"/api/v1/schools/{school_id}/uploads/{filename}", "filename": filename}
+
+
+@router.get("/{school_id}/uploads/{filename}")
+def serve_school_upload(school_id: int, filename: str, db: Session = Depends(get_db)):
+    """Serve any file uploaded for one school.
+
+    The legacy /uploads/{filename} route resolves the school from the logo_url
+    column, which only works for logos. Documents are not referenced there,
+    so their URLs carry the school id and are resolved directly.
+    """
+    school = _get_or_404(db, school_id)
+    for category in (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS):
+        try:
+            path = resolve_upload_path(
+                filename,
+                school_id=school.school_id,
+                school_name=school.name,
+                category=category,
+            )
+        except FileNotFoundError:
+            continue
+        return FileResponse(path, media_type=media_type_for_filename(filename))
+    raise NotFoundError("File not found")
 
 
 @router.get("/uploads/{filename}")

@@ -294,7 +294,8 @@ class LeaveReviewGuardTests(unittest.TestCase):
     def test_decisions_require_school_scope(self):
         router_path = ROOT / "services/leave_service/router.py"
         src = router_path.read_text(encoding="utf-8")
-        self.assertEqual(src.count("school_id: int = Depends(require_school_scope)"), 4)
+        # create, admin list, parent/staff own history, approve, reject
+        self.assertEqual(src.count("school_id: int = Depends(require_school_scope)"), 5)
 
 
 def tearDownModule():
