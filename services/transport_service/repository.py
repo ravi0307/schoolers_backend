@@ -7,7 +7,8 @@ from common.dependencies import CurrentUser
 from common.authz import is_school_admin
 from common.models import (
     Parent, ParentStudent, Pilot, Route, RouteStop, RouteStudent,
-    SchoolClass, Staff, Student, Trip, TripStudent, User, Vehicle,
+    RouteStatusHistory, RouteStopProgress, SchoolClass, Staff, Student,
+    Trip, TripStudent, User, Vehicle,
 )
 from common.security import hash_password
 from common.exceptions import (
@@ -294,6 +295,702 @@ def delete_route(db: Session, route: Route) -> None:
     db.commit()
 
 
+# ============================================================================
+# JOURNEY / RUNNING STATUS MANAGEMENT (no GPS)
+# ============================================================================
+# All journey actions live here, in one place, so the router and the driver
+# UI share one authoritative transition matrix. Timestamps are server time;
+# the client never supplies them. School scope and driver authorization are
+# enforced by the router; these helpers assume authorization has already
+# happened and focus on the state mutation itself.
+
+_JOURNEY_STATUSES = {
+    "Scheduled", "Starting Soon", "Running", "Delayed", "At Stop",
+    "Completed", "Cancelled",
+}
+
+# One-way, non-reversible terminal transitions for a completed/cancelled
+# route: an admin action is required to restart (handled in restart_route).
+_TERMINAL_STATUSES = {"Completed", "Cancelled"}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _record_history(
+    db: Session, route: Route, from_status: str | None, to_status: str,
+    reason: str | None, actor: int | None, action: str,
+) -> None:
+    db.add(RouteStatusHistory(
+        route_id=route.route_id,
+        from_status=from_status,
+        to_status=to_status,
+        action=action,
+        reason=reason,
+        changed_by=actor,
+    ))
+
+
+def _is_driver_assigned(
+    db: Session, school_id: int, route_id: int, staff_id: int,
+) -> bool:
+    """True when the staff member (driver) is the route's assigned pilot."""
+    pilot = (
+        db.query(Pilot)
+        .join(Staff, Staff.staff_id == Pilot.staff_id)
+        .filter(
+            Pilot.route_id == route_id,
+            Pilot.staff_id == staff_id,
+            Pilot.is_active.is_(True),
+            Staff.school_id == school_id,
+            Staff.is_active.is_(True),
+        )
+        .first()
+    )
+    return pilot is not None
+
+
+def _get_route_journey(
+    db: Session, school_id: int, route_id: int, lock: bool = False,
+) -> Route | None:
+    query = (
+        db.query(Route)
+        .filter(
+            Route.route_id == route_id,
+            Route.school_id == school_id,
+            Route.is_active.is_(True),
+        )
+    )
+    if lock:
+        query = query.with_for_update()
+    return query.first()
+
+
+def _journey_status_for(target: str) -> str:
+    """Normalize an action target into a stored route status value."""
+    return target
+
+
+def _route_response(route: Route, db: Session) -> dict:
+    """Shape a Route row as a journey-read dict (matches RouteRead)."""
+    driver = (
+        db.query(Pilot, Staff)
+        .join(Staff, Staff.staff_id == Pilot.staff_id)
+        .filter(Pilot.route_id == route.route_id)
+        .first()
+    )
+    current_stop_name = None
+    if route.current_stop_id:
+        current_stop_name = (
+            db.query(RouteStop.name)
+            .filter(RouteStop.stop_id == route.current_stop_id)
+            .scalar()
+        )
+    stops = (
+        db.query(RouteStop)
+        .filter(RouteStop.route_id == route.route_id)
+        .all()
+    )
+    progress_rows = {
+        p.stop_id: p for p in db.query(RouteStopProgress).filter(
+            RouteStopProgress.route_id == route.route_id,
+        ).all()
+    }
+    stops_completed = sum(1 for p in progress_rows.values() if p.is_completed)
+    return {
+        "route_id": route.route_id,
+        "school_id": route.school_id,
+        "name": route.name,
+        "vehicle": route.vehicle,
+        "driver_name": driver[1].name if driver else None,
+        "status": route.status,
+        "current_stop_id": route.current_stop_id,
+        "current_stop": current_stop_name,
+        "stops_completed": stops_completed,
+        "total_stops": len(stops),
+        "delay_reason": route.delay_reason,
+        "last_status_update": route.last_status_update,
+    }
+
+
+def _mark_stop_progress(
+    db: Session, route_id: int, stop_id: int,
+    arrived: bool = False, pickup: bool = False, drop: bool = False,
+) -> None:
+    """Upsert stop-wise progress; never fabricates a stop that wasn't acted on."""
+    progress = (
+        db.query(RouteStopProgress)
+        .filter(RouteStopProgress.route_id == route_id, RouteStopProgress.stop_id == stop_id)
+        .first()
+    )
+    if progress is None:
+        progress = RouteStopProgress(
+            route_id=route_id, stop_id=stop_id,
+            arrived_at=_now() if arrived else None,
+            pickup_completed_at=_now() if pickup else None,
+            drop_completed_at=_now() if drop else None,
+        )
+        db.add(progress)
+    else:
+        if arrived and progress.arrived_at is None:
+            progress.arrived_at = _now()
+        if pickup and progress.pickup_completed_at is None:
+            progress.pickup_completed_at = _now()
+        if drop and progress.drop_completed_at is None:
+            progress.drop_completed_at = _now()
+    # A stop is complete once its relevant leg (pickup or drop) has been
+    # recorded; stops carry a single stop_type, so one action completes it.
+    progress.is_completed = bool(
+        progress.pickup_completed_at is not None
+        or progress.drop_completed_at is not None
+    )
+
+
+def _start_journey(
+    db: Session, route: Route, actor: int | None, mode: str = "running",
+) -> Route:
+    """Scheduled -> starting_soon | running. Records actual start time."""
+    if route.status in _TERMINAL_STATUSES:
+        raise AppError(f"Cannot start a route that is {route.status}")
+    previous = route.status
+    if previous == "Scheduled":
+        pass
+    elif previous in {"Starting Soon", "Delayed"} and mode == "running":
+        pass
+    else:
+        raise AppError(f"Cannot start a route that is already {route.status}")
+    target = "Running" if mode == "running" else "Starting Soon"
+    if previous == "Scheduled":
+        db.query(RouteStudent).filter(
+            RouteStudent.route_id == route.route_id,
+        ).update({RouteStudent.status: "pending"}, synchronize_session=False)
+    route.status = target
+    action = "Resume journey" if previous == "Delayed" else (
+        "Starting soon" if target == "Starting Soon" else "Start journey"
+    )
+    _record_history(db, route, previous, target, None, actor, action)
+    route.last_status_update = _now()
+    db.commit()
+    db.refresh(route)
+    return route
+
+
+def start_route(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, mode: str = "running",
+) -> dict:
+    """Driver (or admin) starts a route's journey.
+
+    Validates driver assignment when staff_id is supplied. Only the assigned
+    driver or an administrator may start a journey.
+    """
+    route = _get_route_journey(db, school_id, route_id, lock=True)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(db, school_id, route_id, staff_id):
+        raise ForbiddenError("This route is not assigned to you")
+    route = _start_journey(db, route, actor, mode=mode)
+    return _route_response(route, db)
+
+
+def mark_arrived_at_stop(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, stop_id: int | None = None,
+) -> dict:
+    """Driver arrives at a stop; sets the route's current stop."""
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if stop_id is None:
+        raise AppError("stop_id is required to mark arrival at a stop")
+    stop = db.query(RouteStop).filter(
+        RouteStop.stop_id == stop_id, RouteStop.route_id == route_id
+    ).first()
+    if stop is None:
+        raise NotFoundError("Stop not found on this route")
+    if route.status not in {"Running", "Delayed", "At Stop"}:
+        raise AppError(f"Cannot record arrival while the route is {route.status}")
+    if route.status == "At Stop" and route.current_stop_id == stop_id:
+        return _route_response(route, db)
+    previous = route.status
+    route.status = "At Stop"
+    route.current_stop_id = stop_id
+    _record_history(db, route, previous, "At Stop", None, actor, "Arrive at stop")
+    route.last_status_update = _now()
+
+    _mark_stop_progress(db, route_id, stop_id, arrived=True)
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def mark_pickup_completed(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, stop_id: int | None = None,
+) -> dict:
+    """Pickup completed at a stop."""
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if stop_id is None:
+        raise AppError("stop_id is required to mark pickup completed")
+    stop = db.query(RouteStop).filter(
+        RouteStop.stop_id == stop_id, RouteStop.route_id == route_id
+    ).first()
+    if stop is None:
+        raise NotFoundError("Stop not found on this route")
+    if route.status not in {"Running", "Delayed", "At Stop"}:
+        raise AppError(f"Cannot complete pickup while the route is {route.status}")
+    previous = route.status
+    route.status = "Running"
+    _record_history(db, route, previous, "Running", None, actor, "Complete pickup")
+    route.last_status_update = _now()
+
+    _mark_stop_progress(db, route_id, stop_id, pickup=True)
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def mark_drop_completed(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, stop_id: int | None = None,
+) -> dict:
+    """Drop completed at a stop."""
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if stop_id is None:
+        raise AppError("stop_id is required to mark drop completed")
+    stop = db.query(RouteStop).filter(
+        RouteStop.stop_id == stop_id, RouteStop.route_id == route_id
+    ).first()
+    if stop is None:
+        raise NotFoundError("Stop not found on this route")
+    if route.status not in {"Running", "Delayed", "At Stop"}:
+        raise AppError(f"Cannot complete drop while the route is {route.status}")
+    previous = route.status
+    route.status = "Running"
+    _record_history(db, route, previous, "Running", None, actor, "Complete drop")
+    route.last_status_update = _now()
+
+    _mark_stop_progress(db, route_id, stop_id, drop=True)
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def move_to_next_stop(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, stop_id: int | None = None,
+) -> dict:
+    """Driver moves to the next stop (status -> Running)."""
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if route.status not in {"Running", "Delayed", "At Stop"}:
+        raise AppError(f"Cannot move stops while the route is {route.status}")
+    if stop_id is not None:
+        stop = db.query(RouteStop).filter(
+            RouteStop.stop_id == stop_id, RouteStop.route_id == route_id
+        ).first()
+        if stop is None:
+            raise NotFoundError("Stop not found on this route")
+        route.current_stop_id = stop_id
+    previous = route.status
+    route.status = "Running"
+    _record_history(db, route, previous, "Running", None, actor, "Move to next stop")
+    route.last_status_update = _now()
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def mark_delayed(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, reason: str | None = None,
+) -> dict:
+    """Mark the journey delayed. Reason is optional but recommended."""
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if route.status not in {"Running", "Delayed", "At Stop"}:
+        raise AppError(f"Cannot mark a route delayed while it is {route.status}")
+    previous = route.status
+    route.status = "Delayed"
+    route.delay_reason = reason
+    _record_history(db, route, previous, "Delayed", reason, actor, "Mark delayed")
+    route.last_status_update = _now()
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def complete_route(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, confirm: bool = False,
+) -> dict:
+    """Complete the route.
+
+    Requires explicit confirmation and that all required stops be completed.
+    Terminal — needs admin restart_route to be reusable.
+    """
+    if not confirm:
+        raise AppError("Completing a route requires explicit confirmation")
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if route.status in _TERMINAL_STATUSES:
+        raise AppError(f"Route is already {route.status}")
+    if route.status not in {"Running", "Delayed", "At Stop"}:
+        raise AppError(f"Cannot complete a route while it is {route.status}")
+    # All stops must be completed before completing the route.
+    stops = (
+        db.query(RouteStop)
+        .filter(RouteStop.route_id == route_id)
+        .all()
+    )
+    progress_rows = {
+        p.stop_id: p for p in db.query(RouteStopProgress).filter(
+            RouteStopProgress.route_id == route_id,
+        ).all()
+    }
+    if stops and any(
+        s.stop_id not in progress_rows or not progress_rows[s.stop_id].is_completed
+        for s in stops
+    ):
+        raise AppError("Cannot complete the route: not all stops have been completed")
+    pending_pickups = (
+        db.query(RouteStudent)
+        .filter(
+            RouteStudent.route_id == route_id,
+            RouteStudent.pickup_stop_id.isnot(None),
+            RouteStudent.status == "pending",
+        )
+        .count()
+    )
+    pending_drops = (
+        db.query(RouteStudent)
+        .filter(
+            RouteStudent.route_id == route_id,
+            RouteStudent.drop_stop_id.isnot(None),
+            RouteStudent.status != "dropped",
+        )
+        .count()
+    )
+    if pending_pickups or pending_drops:
+        raise AppError(
+            f"Cannot complete the route: {pending_pickups} pickups and "
+            f"{pending_drops} drops are still pending"
+        )
+    previous = route.status
+    route.status = "Completed"
+    _record_history(db, route, previous, "Completed", None, actor, "End journey")
+    route.last_status_update = _now()
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def cancel_route(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    staff_id: int | None = None, confirm: bool = False,
+    reason: str | None = None,
+) -> dict:
+    """Cancel the journey. Requires explicit confirmation and a reason."""
+    if not confirm:
+        raise AppError("Cancelling a journey requires explicit confirmation")
+    if not reason:
+        raise AppError("A cancellation reason is required")
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if staff_id is not None and not _is_driver_assigned(
+        db, school_id, route_id, staff_id
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+    if route.status in _TERMINAL_STATUSES:
+        raise AppError(f"Route is already {route.status}")
+    previous = route.status
+    route.status = "Cancelled"
+    route.delay_reason = reason
+    _record_history(db, route, previous, "Cancelled", reason, actor, "Cancel journey")
+    route.last_status_update = _now()
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def restart_route(
+    db: Session, school_id: int, route_id: int, actor: int | None,
+    reason: str | None = None,
+) -> dict:
+    """Authorized administrative restart of a completed or cancelled route.
+
+    Resets journey state (status, current stop, delay reason, stop progress)
+    back to Scheduled so the route can be run again. Admin-only.
+    """
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    _assert_admin(db, actor)
+    if route.status not in _TERMINAL_STATUSES:
+        raise AppError("Only a completed or cancelled route can be restarted")
+    previous = route.status
+    route.status = "Scheduled"
+    route.current_stop_id = None
+    route.delay_reason = None
+    route.last_status_update = _now()
+    _record_history(db, route, previous, "Scheduled", reason, actor, "Administrative restart")
+    # Reset stop progress so the journey can be re-run.
+    db.query(RouteStopProgress).filter(
+        RouteStopProgress.route_id == route_id,
+    ).update({RouteStopProgress.is_completed: False}, synchronize_session=False)
+    db.query(RouteStudent).filter(
+        RouteStudent.route_id == route_id,
+    ).update({RouteStudent.status: "pending"}, synchronize_session=False)
+    db.commit()
+    db.refresh(route)
+    return _route_response(route, db)
+
+
+def _assert_admin(db: Session, actor: int | None) -> None:
+    """Restart is admin-only: verify the actor holds the admin role."""
+    if actor is None:
+        raise ForbiddenError("Only an administrator may restart a route")
+    user = db.query(User).filter(User.user_id == actor).first()
+    if user is None or not is_school_admin(user.role):
+        raise ForbiddenError("Only an administrator may restart a route")
+
+
+def get_route_journey_detail(
+    db: Session, school_id: int, route_id: int,
+) -> dict | None:
+    """Full journey detail for the route details screen (vertical timeline)."""
+    route = _get_route_journey(db, school_id, route_id)
+    if route is None:
+        return None
+    stops = (
+        db.query(RouteStop)
+        .filter(RouteStop.route_id == route_id)
+        .order_by(RouteStop.stop_order, RouteStop.stop_id)
+        .all()
+    )
+    progress_rows = {
+        p.stop_id: p for p in db.query(RouteStopProgress).filter(
+            RouteStopProgress.route_id == route_id,
+        ).all()
+    }
+    history = (
+        db.query(RouteStatusHistory)
+        .filter(RouteStatusHistory.route_id == route_id)
+        .order_by(RouteStatusHistory.changed_at.desc(), RouteStatusHistory.history_id.desc())
+        .all()
+    )
+    history_oldest_first = list(reversed(history))
+    reset_index = max(
+        (index for index, item in enumerate(history_oldest_first) if item.to_status == "Scheduled"),
+        default=-1,
+    )
+    current_run_history = history_oldest_first[reset_index + 1:]
+    started_at = next(
+        (
+            item.changed_at for item in current_run_history
+            if item.to_status == "Running"
+        ),
+        None,
+    )
+    completed_at = (
+        next(
+            (
+                item.changed_at for item in reversed(current_run_history)
+                if item.to_status == "Completed"
+            ),
+            None,
+        )
+        if route.status == "Completed"
+        else None
+    )
+    history_actor_ids = {item.changed_by for item in history if item.changed_by is not None}
+    actor_names = (
+        dict(
+            db.query(User.user_id, User.username)
+            .filter(User.user_id.in_(history_actor_ids))
+            .all()
+        )
+        if history_actor_ids
+        else {}
+    )
+    driver = (
+        db.query(Pilot, Staff)
+        .join(Staff, Staff.staff_id == Pilot.staff_id)
+        .filter(Pilot.route_id == route_id)
+        .first()
+    )
+    driver_name = driver[1].name if driver else None
+    driver_pilot_id = driver[0].pilot_id if driver else None
+
+    stops_completed = sum(
+        1 for p in progress_rows.values() if p.is_completed
+    )
+    total_stops = len(stops)
+    progress_percent = (
+        round((stops_completed / total_stops) * 100, 1) if total_stops else 0.0
+    )
+
+    stop_reads = []
+    for stop in stops:
+        p = progress_rows.get(stop.stop_id)
+        stop_reads.append({
+            "stop_id": stop.stop_id,
+            "stop_name": stop.name,
+            "stop_order": stop.stop_order,
+            "stop_type": stop.stop_type,
+            "scheduled_time": stop.stop_time,
+            "arrived_at": p.arrived_at if p else None,
+            "pickup_completed_at": p.pickup_completed_at if p else None,
+            "drop_completed_at": p.drop_completed_at if p else None,
+            "is_completed": bool(p.is_completed) if p else False,
+        })
+
+    return {
+        "route_id": route.route_id,
+        "school_id": route.school_id,
+        "name": route.name,
+        "vehicle": route.vehicle,
+        "driver_name": driver_name,
+        "driver_pilot_id": driver_pilot_id,
+        "status": route.status,
+        "current_stop": (
+            db.query(RouteStop.name).filter(
+                RouteStop.stop_id == route.current_stop_id
+            ).scalar() if route.current_stop_id else None
+        ),
+        "current_stop_id": route.current_stop_id,
+        "delay_reason": route.delay_reason,
+        "last_status_update": route.last_status_update,
+        "actual_started_at": started_at,
+        "actual_completed_at": completed_at,
+        "scheduled_departure": stops[0].stop_time if stops else None,
+        "expected_arrival": stops[-1].stop_time if stops else None,
+        "stops_completed": stops_completed,
+        "total_stops": total_stops,
+        "progress_percent": progress_percent,
+        "stops": stop_reads,
+        "history": [
+            {
+                "history_id": h.history_id,
+                "from_status": h.from_status,
+                "to_status": h.to_status,
+                "action": h.action,
+                "reason": h.reason,
+                "changed_by": h.changed_by,
+                "changed_by_name": actor_names.get(h.changed_by),
+                "changed_at": h.changed_at,
+            }
+            for h in history
+        ],
+    }
+
+
+def list_routes_with_journey(
+    db: Session, school_id: int, staff_id: int | None = None,
+) -> list[dict]:
+    """Routes with journey progress for the enhanced route listing table."""
+    routes = (
+        db.query(Route)
+        .filter(Route.school_id == school_id, Route.is_active.is_(True))
+        .join(Pilot, Pilot.route_id == Route.route_id)
+        .join(Staff, Staff.staff_id == Pilot.staff_id)
+        .filter(
+            Pilot.staff_id == staff_id,
+            Pilot.is_active.is_(True),
+            Staff.is_active.is_(True),
+        )
+        if staff_id is not None
+        else db.query(Route)
+        .filter(Route.school_id == school_id, Route.is_active.is_(True))
+    )
+    routes = (
+        routes
+        .order_by(Route.name)
+        .all()
+    )
+    route_ids = {r.route_id for r in routes}
+    progress_map: dict[int, dict[int, RouteStopProgress]] = {}
+    if route_ids:
+        rows = db.query(RouteStopProgress).filter(
+            RouteStopProgress.route_id.in_(route_ids),
+        ).all()
+        for p in rows:
+            progress_map.setdefault(p.route_id, {})[p.stop_id] = p
+
+    result = []
+    for route in routes:
+        prog = progress_map.get(route.route_id, {})
+        stops = (
+            db.query(RouteStop)
+            .filter(RouteStop.route_id == route.route_id)
+            .all()
+        )
+        total = len(stops)
+        completed = sum(1 for p in prog.values() if p.is_completed)
+        current_stop_name = None
+        if route.current_stop_id:
+            current_stop_name = (
+                db.query(RouteStop.name)
+                .filter(RouteStop.stop_id == route.current_stop_id)
+                .scalar()
+            )
+        driver = (
+            db.query(Pilot, Staff)
+            .join(Staff, Staff.staff_id == Pilot.staff_id)
+            .filter(Pilot.route_id == route.route_id)
+            .first()
+        )
+        driver_name = driver[1].name if driver else None
+        result.append({
+            "route_id": route.route_id,
+            "school_id": route.school_id,
+            "name": route.name,
+            "vehicle": route.vehicle,
+            "driver_name": driver_name,
+            "status": route.status,
+            "current_stop_id": route.current_stop_id,
+            "current_stop": current_stop_name,
+            "stops_completed": completed,
+            "total_stops": total,
+            "delay_reason": route.delay_reason,
+            "last_status_update": route.last_status_update,
+        })
+    return result
+
+
 def add_stop(db: Session, route_id: int, data: dict) -> dict | None:
     name = data["stop_name"]
     if data.get("pickup_time"):
@@ -577,12 +1274,36 @@ def list_route_students(db: Session, route_id: int) -> list[dict]:
     return _enrich_route_students(db, [(route_student, student) for route_student, student in rows])
 
 
-def update_student_status(db: Session, route_id: int, student_id: int, status: str) -> dict | None:
+def get_route_student(db: Session, route_id: int, student_id: int) -> RouteStudent | None:
+    return db.query(RouteStudent).filter(
+        RouteStudent.route_id == route_id,
+        RouteStudent.student_id == student_id,
+    ).first()
+
+
+def update_student_status(
+    db: Session, route_id: int, student_id: int, status: str,
+    actor: int | None = None,
+) -> dict | None:
     rs = db.query(RouteStudent).filter(
         RouteStudent.route_id == route_id, RouteStudent.student_id == student_id
     ).first()
     if rs:
+        previous_status = rs.status
         rs.status = status
+        route = db.query(Route).filter(Route.route_id == route_id).first()
+        if route is not None and actor is not None and previous_status != status:
+            student = db.query(Student).filter(Student.student_id == student_id).first()
+            student_name = student.name if student else f"Student #{student_id}"
+            route.last_status_update = _now()
+            db.add(RouteStatusHistory(
+                route_id=route_id,
+                from_status=route.status,
+                to_status=route.status,
+                action="Update student pickup/drop status",
+                reason=f"{student_name}: {previous_status} -> {status}",
+                changed_by=actor,
+            ))
         db.commit()
         db.refresh(rs)
         student = db.query(Student).filter(Student.student_id == student_id).first()

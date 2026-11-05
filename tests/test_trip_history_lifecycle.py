@@ -63,6 +63,7 @@ ROUTER_SOURCE = ROOT / "services" / "transport_service" / "router.py"
 
 TRIP_TABLES = [
     "route_students",
+    "route_status_history",
     "trip_students",
     "trips",
     "parent_student",
@@ -388,6 +389,19 @@ class TripLifecycleTests(unittest.TestCase):
         row = self._update(trip["trip_id"], 101, {"boarding_status": "picked"})
         self.assertIsNotNone(row["boarding_at"])
 
+    def test_absent_student_outcome_is_persisted_with_server_timestamp(self):
+        trip = self._started_trip()
+        row = self._update(trip["trip_id"], 101, {"boarding_status": "did_not_board"})
+        self.assertEqual(row["boarding_status"], "did_not_board")
+        self.assertIsNotNone(row["boarding_at"])
+
+        stored = self.db.query(TripStudent).filter(
+            TripStudent.trip_id == trip["trip_id"],
+            TripStudent.student_id == 101,
+        ).one()
+        self.assertEqual(stored.boarding_status, "did_not_board")
+        self.assertIsNotNone(stored.boarding_at)
+
     def test_boarding_stop_recorded_when_supplied(self):
         trip = self._started_trip()
         row = self._update(trip["trip_id"], 101, {"boarding_status": "picked", "boarding_stop_id": 1})
@@ -611,7 +625,7 @@ class TripLifecycleTests(unittest.TestCase):
         result = self.router.update_pickup_drop_status(
             route_id=1, student_id=101,
             payload=RouteStudentStatusUpdate(status="picked"),
-            db=self.db, current_user=self.pilot1,
+            db=self.db, school_id=1, current_user=self.admin1,
         )
         self.assertEqual(result["status"], "picked")
         live = self.db.query(RouteStudent).filter(RouteStudent.route_id == 1, RouteStudent.student_id == 101).one()
@@ -775,7 +789,7 @@ class TripLifecycleTests(unittest.TestCase):
         self.router.update_pickup_drop_status(
             route_id=1, student_id=101,
             payload=RouteStudentStatusUpdate(status="picked"),
-            db=self.db, current_user=self.pilot1,
+            db=self.db, school_id=1, current_user=self.admin1,
         )
         live = self.db.query(RouteStudent).filter(
             RouteStudent.route_id == 1, RouteStudent.student_id == 101

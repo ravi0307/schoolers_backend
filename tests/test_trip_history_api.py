@@ -271,6 +271,7 @@ class TripHistoryApiTests(unittest.TestCase):
         rows = self.router.list_route_students(
             route_id=1,
             db=self.db,
+            school_id=1,
             current_user=self._pilot_staff(1),
         )
 

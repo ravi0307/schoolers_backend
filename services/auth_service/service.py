@@ -9,6 +9,7 @@ from sqlalchemy import exists, func, or_
 
 import common.email
 from common.authz import PRIVILEGED_ROLES, SUBMASTER_ROLE, assert_can_manage_privileged
+from common.config import settings
 from common.email_templates import platform_signature, platform_subject, render_email
 from common.exceptions import ConflictError, NotFoundError, UnauthorizedError
 from common.security import (
@@ -209,7 +210,13 @@ def _deliver_reset_token(email: str, raw_token: str, expires_minutes: int = RESE
     """Email the one-time 6-digit reset OTP out of band. Best-effort: a
     delivery failure is logged and swallowed so it can never reveal whether
     the identifier is registered. Sent directly (not via the outbox) so the
-    raw OTP is never persisted to the database at rest."""
+    raw OTP is never persisted to the database at rest.
+
+    When SMTP is unconfigured in development, the OTP is also written to the
+    console log so the forgot-password flow is testable end-to-end without
+    real email credentials. This path is dev-only and never reaches production
+    (SMTP_HOST/SMTP_FROM are required there).
+    """
     subject = platform_subject("Password Reset Request")
     text, html = render_email(
         greeting="Hello,",
@@ -228,7 +235,17 @@ def _deliver_reset_token(email: str, raw_token: str, expires_minutes: int = RESE
         closing="If you did not request this, you can safely ignore this email.",
         signature=platform_signature(),
     )
-    common.email.try_send_email([email], subject, text, html=html)
+    sent = common.email.try_send_email([email], subject, text, html=html)
+    if not sent and settings.ENV == "development":
+        # SMTP unconfigured or down: surface the OTP in the dev logs so the
+        # reset flow can be exercised without a mail relay. Never do this in
+        # production — the OTP must only travel by email there.
+        logger.warning(
+            "DEV: password-reset OTP for %s (expires in %s minutes): %s",
+            email,
+            expires_minutes,
+            raw_token,
+        )
 
 
 def _reset_token_digest(raw_token: str) -> str:

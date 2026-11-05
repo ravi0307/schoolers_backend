@@ -56,9 +56,24 @@ class TicketStatus(str, Enum):
 
 
 class RouteStatus(str, Enum):
-    on_route = "On route"
+    """Journey status of a route (no GPS — stop-based progress only).
+
+    A route's journey lifecycle:
+      Scheduled -> Starting Soon -> Running -> (At Stop | Delayed) -> Completed
+                                                                -> Cancelled (terminal)
+
+    `on_route` is kept as a legacy value for backward compatibility with the
+    reports service (it reads `Route.status == "On route"`). New code should
+    use `running` instead.
+    """
     scheduled = "Scheduled"
-    inactive = "Inactive"
+    starting_soon = "Starting Soon"
+    running = "Running"
+    on_route = "On route"
+    delayed = "Delayed"
+    at_stop = "At Stop"
+    completed = "Completed"
+    cancelled = "Cancelled"
 
 
 class StopType(str, Enum):
