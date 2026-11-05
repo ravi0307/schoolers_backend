@@ -554,10 +554,21 @@ class Route(AuditColumnsMixin, Base):
     # The driver is not stored here: a route's driver is the staff member whose
     # pilots row points at this route. See Pilot.route_id.
     status = Column(String(15), nullable=False, default="Scheduled")
+    # --- Journey tracking (no GPS; stop-based progress only) -----------------
+    current_stop_id = Column(
+        Integer, ForeignKey("route_stops.stop_id", ondelete="SET NULL"), nullable=True
+    )
+    delay_reason = Column(String(255), nullable=True)
+    last_status_update = Column(DateTime, nullable=True)
+    # -------------------------------------------------------------------------
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
     pilot = relationship("Pilot", uselist=False, viewonly=True, back_populates="route")
+    current_stop = relationship(
+        "RouteStop", uselist=False, viewonly=True,
+        foreign_keys=[current_stop_id],
+    )
 
     @property
     def driver_name(self) -> str | None:
@@ -607,6 +618,60 @@ class RouteStudent(AuditColumnsMixin, Base):
     __table_args__ = (
         UniqueConstraint("route_id", "student_id"),
         UniqueConstraint("student_id"),
+    )
+
+
+# ============================================================================
+# 4c. TRANSPORT / ROUTES - JOURNEY TRACKING (no GPS)
+# ============================================================================
+# Journey session state lives on Route (current_stop_id, delay_reason,
+# last_status_update) and on Trip (started_at/ended_at). Stop-wise progress
+# is recorded per (route, stop) in RouteStopProgress; every status change is
+# appended to RouteStatusHistory so the journey trail is never overwritten.
+
+
+class RouteStatusHistory(AuditColumnsMixin, Base):
+    """Append-only audit trail of every route status change.
+
+    Preserves who changed the route's journey status, from what, to what, why,
+    and when — so a completed/cancelled route can never have its history
+    rewritten by a later status edit.
+    """
+
+    __tablename__ = "route_status_history"
+
+    history_id = Column(Integer, primary_key=True)
+    route_id = Column(Integer, ForeignKey("routes.route_id", ondelete="CASCADE"), nullable=False)
+    from_status = Column(String(15), nullable=True)
+    to_status = Column(String(15), nullable=False)
+    action = Column(String(60), nullable=True)
+    reason = Column(String(255), nullable=True)
+    changed_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
+    changed_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+
+class RouteStopProgress(AuditColumnsMixin, Base):
+    """Stop-wise completion for one route's live journey.
+
+    One row per stop on a route. Records when the vehicle arrived at the stop
+    and when pickup/drop were completed there — all stop-based, no GPS.
+    """
+
+    __tablename__ = "route_stop_progress"
+
+    progress_id = Column(Integer, primary_key=True)
+    route_id = Column(Integer, ForeignKey("routes.route_id", ondelete="CASCADE"), nullable=False)
+    stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="CASCADE"), nullable=False)
+    # Links to the day's Trip (journey session) when known; nullable so a
+    # stop's progress survives even if the trip row is archived.
+    trip_id = Column(Integer, ForeignKey("trips.trip_id", ondelete="SET NULL"), nullable=True)
+    arrived_at = Column(DateTime, nullable=True)
+    pickup_completed_at = Column(DateTime, nullable=True)
+    drop_completed_at = Column(DateTime, nullable=True)
+    is_completed = Column(Boolean, nullable=False, default=False, server_default="false")
+
+    __table_args__ = (
+        UniqueConstraint("route_id", "stop_id"),
     )
 
 

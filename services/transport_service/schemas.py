@@ -2,7 +2,7 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from common.enums import BoardingStatus, DropStatus, TripDirection
+from common.enums import BoardingStatus, DropStatus, RouteStatus, TripDirection
 from common.security import validate_password_byte_length
 
 
@@ -220,6 +220,14 @@ class RouteStudentAssign(BaseModel):
 
 class RouteStudentStatusUpdate(BaseModel):
     status: str  # 'pending' | 'picked' | 'dropped'
+    stop_id: int | None = None
+
+    @field_validator("status")
+    @classmethod
+    def _status_must_be_known(cls, value: str) -> str:
+        if value not in {"pending", "picked", "dropped"}:
+            raise ValueError("status must be pending, picked or dropped")
+        return value
 
 
 class ParentPickDropRead(BaseModel):
@@ -406,3 +414,187 @@ class TripReopen(BaseModel):
     @classmethod
     def _reason_not_blank(cls, value: str) -> str:
         return _not_blank(value)
+
+
+# ============================================================================
+# JOURNEY / RUNNING STATUS SCHEMAS (no GPS)
+# ============================================================================
+
+_JOURNEY_STATUSES = {
+    member.value for member in RouteStatus
+}  # type: ignore[name-defined]
+
+
+class JourneyAction(BaseModel):
+    """Base payload for driver journey actions.
+
+    Timestamps are always server-side; the client reports intent and, where
+    applicable, the stop being acted on plus an optional reason.
+    """
+
+    stop_id: int | None = None
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def _delay_requires_reason(self):
+        return self
+
+
+class StartRoute(JourneyAction):
+    """Start a route's journey.
+
+    `mode` chooses "starting_soon" (driver about to depart) or "running"
+    (departing now). Defaults to "running".
+    """
+
+    mode: str = "running"
+
+    @field_validator("mode")
+    @classmethod
+    def _mode_must_be_known(cls, value: str) -> str:
+        if value not in ("starting_soon", "running"):
+            raise ValueError("mode must be 'starting_soon' or 'running'")
+        return value
+
+
+class MarkArrivedAtStop(JourneyAction):
+    """Driver has arrived at a stop (sets the route's current stop)."""
+
+    stop_id: int  # required for this action
+
+
+class MarkPickupCompleted(JourneyAction):
+    """Pickup completed at the current/last-arrived stop."""
+
+    stop_id: int
+
+
+class MarkDropCompleted(JourneyAction):
+    """Drop completed at the current/last-arrived stop."""
+
+    stop_id: int
+
+
+class MarkDelayed(JourneyAction):
+    """Mark the journey delayed. Reason is required."""
+
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        return _not_blank(value)
+
+
+class CompleteRoute(JourneyAction):
+    """Complete the route. Requires all stops to be completed."""
+
+    confirm: bool = False
+
+    @field_validator("confirm")
+    @classmethod
+    def _confirm_must_be_true(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("completing a route requires explicit confirmation")
+        return value
+
+
+class CancelRoute(JourneyAction):
+    """Cancel the journey. Requires confirmation and a reason."""
+
+    confirm: bool = False
+    reason: str
+
+    @field_validator("confirm")
+    @classmethod
+    def _confirm_must_be_true(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("cancelling a journey requires explicit confirmation")
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        return _not_blank(value)
+
+
+class RouteStopProgressRead(BaseModel):
+    """One stop's progress within a route's live journey."""
+
+    stop_id: int
+    stop_name: str
+    stop_order: int | None = None
+    stop_type: str | None = None
+    scheduled_time: str | None = None
+    arrived_at: datetime | None = None
+    pickup_completed_at: datetime | None = None
+    drop_completed_at: datetime | None = None
+    is_completed: bool = False
+
+    class Config:
+        from_attributes = True
+
+
+class RouteStatusHistoryRead(BaseModel):
+    """One entry in a route's status-change audit trail."""
+
+    history_id: int
+    from_status: str | None = None
+    to_status: str
+    action: str | None = None
+    reason: str | None = None
+    changed_by: int | None = None
+    changed_by_name: str | None = None
+    changed_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class RouteJourneyRead(BaseModel):
+    """Full journey view for a route: route fields + stop-wise progress +
+    journey summary. Used by the route details screen (vertical timeline)."""
+
+    route_id: int
+    school_id: int
+    name: str
+    vehicle: str
+    driver_name: str | None = None
+    driver_pilot_id: int | None = None
+    status: str
+    current_stop: str | None = None
+    current_stop_id: int | None = None
+    delay_reason: str | None = None
+    last_status_update: datetime | None = None
+    actual_started_at: datetime | None = None
+    actual_completed_at: datetime | None = None
+    scheduled_departure: str | None = None
+    expected_arrival: str | None = None
+    stops_completed: int = 0
+    total_stops: int = 0
+    progress_percent: float = 0.0
+    stops: list[RouteStopProgressRead] = Field(default_factory=list)
+    history: list[RouteStatusHistoryRead] = Field(default_factory=list)
+
+    class Config:
+        from_attributes = True
+
+
+# Update RouteRead to carry journey fields so the existing route listing can
+# show status badges and progress without a separate endpoint.
+class RouteRead(BaseModel):
+    route_id: int
+    school_id: int
+    name: str
+    vehicle: str
+    driver_name: str | None = None
+    status: str
+    current_stop_id: int | None = None
+    current_stop: str | None = None
+    stops_completed: int = 0
+    total_stops: int = 0
+    delay_reason: str | None = None
+    last_status_update: datetime | None = None
+
+    class Config:
+        from_attributes = True

@@ -6,7 +6,8 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.enums import TripDirection, TripStatus
-from common.exceptions import AppError, NotFoundError
+from common.exceptions import AppError, ForbiddenError, NotFoundError
+from common.models import RouteStop
 import repository as repo
 from schemas import (
     VehicleCreate, VehicleUpdate, VehicleRead,
@@ -16,6 +17,9 @@ from schemas import (
     AdminTripDetailRead, AdminTripRead, ParentTripRead, TripSummaryRead,
     PilotTripDetailRead,
     TripCancel, TripCreate, TripReopen, TripStudentRead, TripStudentUpdate,
+    StartRoute, MarkArrivedAtStop, MarkPickupCompleted, MarkDropCompleted,
+    MarkDelayed, CompleteRoute, CancelRoute, JourneyAction,
+    RouteJourneyRead,
 )
 
 router = APIRouter(prefix="/routes", tags=["transport"])
@@ -124,7 +128,11 @@ def list_routes(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot", "staff")),
 ):
-    return repo.list_routes(db, school_id)
+    return repo.list_routes_with_journey(
+        db,
+        school_id,
+        staff_id=current_user.linked_person_id if current_user.role == "pilot" else None,
+    )
 
 
 @router.post("", response_model=RouteRead, status_code=201)
@@ -164,6 +172,220 @@ def delete_route(
     repo.delete_route(db, route)
 
 
+# --- Journey / running status (no GPS) -------------------------------------
+# Driver-facing journey actions. Identity for a pilot comes from the JWT's
+# linked_person_id (staff_id); an admin may act on any in-school route.
+# Driver authorization is enforced inside the repository helpers.
+
+_JOURNEY_ROLES = ("admin", "pilot")
+
+
+def _authorize_pilot_route(
+    db: Session, school_id: int, route_id: int, current_user: CurrentUser,
+) -> None:
+    if current_user.role == "pilot" and (
+        current_user.linked_person_id is None
+        or not repo._is_driver_assigned(
+            db, school_id, route_id, current_user.linked_person_id
+        )
+    ):
+        raise ForbiddenError("This route is not assigned to you")
+
+
+@router.post("/{route_id}/start", response_model=RouteRead)
+def start_route(
+    route_id: int,
+    payload: StartRoute,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Start a journey: Scheduled -> Starting Soon | Running."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.start_route(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        mode=payload.mode,
+    )
+
+
+@router.post("/{route_id}/arrived", response_model=RouteRead)
+def mark_arrived_at_stop(
+    route_id: int,
+    payload: MarkArrivedAtStop,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Driver has arrived at a stop; sets the route's current stop."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.mark_arrived_at_stop(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        stop_id=payload.stop_id,
+    )
+
+
+@router.post("/{route_id}/pickup-completed", response_model=RouteRead)
+def mark_pickup_completed(
+    route_id: int,
+    payload: MarkPickupCompleted,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Pickup completed at a stop."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.mark_pickup_completed(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        stop_id=payload.stop_id,
+    )
+
+
+@router.post("/{route_id}/drop-completed", response_model=RouteRead)
+def mark_drop_completed(
+    route_id: int,
+    payload: MarkDropCompleted,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Drop completed at a stop."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.mark_drop_completed(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        stop_id=payload.stop_id,
+    )
+
+
+@router.post("/{route_id}/next-stop", response_model=RouteRead)
+def move_to_next_stop(
+    route_id: int,
+    payload: JourneyAction | None = None,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Move to the next stop (status -> Running)."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.move_to_next_stop(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        stop_id=payload.stop_id if payload else None,
+    )
+
+
+@router.post("/{route_id}/delayed", response_model=RouteRead)
+def mark_delayed(
+    route_id: int,
+    payload: MarkDelayed,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Mark the journey delayed with an optional reason."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.mark_delayed(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        reason=payload.reason,
+    )
+
+
+@router.post("/{route_id}/complete", response_model=RouteRead)
+def complete_route(
+    route_id: int,
+    payload: CompleteRoute,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Complete the route (confirmation required; all stops must be done)."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.complete_route(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        confirm=payload.confirm,
+    )
+
+
+@router.post("/{route_id}/cancel", response_model=RouteRead)
+def cancel_route(
+    route_id: int,
+    payload: CancelRoute,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+):
+    """Cancel the journey (confirmation + reason required)."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    return repo.cancel_route(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        staff_id=current_user.linked_person_id,
+        confirm=payload.confirm,
+        reason=payload.reason,
+    )
+
+
+@router.post("/{route_id}/restart", response_model=RouteRead)
+def restart_route(
+    route_id: int,
+    payload: JourneyAction | None = None,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Administrative restart of a completed or cancelled route."""
+    return repo.restart_route(
+        db,
+        school_id=school_id,
+        route_id=route_id,
+        actor=current_user.user_id,
+        reason=payload.reason if payload else None,
+    )
+
+
+@router.get("/{route_id}/journey", response_model=RouteJourneyRead)
+def get_route_journey(
+    route_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
+):
+    """Full journey detail for the route details screen (vertical timeline)."""
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    detail = repo.get_route_journey_detail(db, school_id, route_id)
+    if detail is None:
+        raise NotFoundError("Route not found")
+    return detail
+
+
 @router.post("/{route_id}/stops", response_model=StopRead, status_code=201)
 def add_stop(
     route_id: int,
@@ -178,8 +400,10 @@ def add_stop(
 def list_stops(
     route_id: int,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
 ):
+    _authorize_pilot_route(db, school_id, route_id, current_user)
     return repo.list_stops(db, route_id)
 
 
@@ -231,8 +455,10 @@ def remove_student_from_route(
 def list_route_students(
     route_id: int,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
 ):
+    _authorize_pilot_route(db, school_id, route_id, current_user)
     return repo.list_route_students(db, route_id)
 
 
@@ -242,9 +468,56 @@ def update_pickup_drop_status(
     student_id: int,
     payload: RouteStudentStatusUpdate,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("pilot", "admin")),
 ):
-    rs = repo.update_student_status(db, route_id, student_id, payload.status)
+    _authorize_pilot_route(db, school_id, route_id, current_user)
+    route = repo.get_route(db, school_id, route_id)
+    if route is None:
+        raise NotFoundError("Route not found")
+    if route.status in ("Completed", "Cancelled"):
+        raise AppError(f"Cannot update students on a {route.status.lower()} route")
+    student = repo.get_route_student(db, route_id, student_id)
+    if student is None:
+        raise NotFoundError("Student is not on this route")
+    if current_user.role == "pilot" and payload.status in ("picked", "dropped"):
+        expected_stop = (
+            student.pickup_stop_id if payload.status == "picked"
+            else student.drop_stop_id
+        )
+        at_current_stop = payload.stop_id == route.current_stop_id
+        if (
+            not at_current_stop
+            and payload.stop_id is not None
+            and route.current_stop_id is not None
+        ):
+            stop_rows = db.query(RouteStop).filter(
+                RouteStop.route_id == route_id,
+                RouteStop.stop_id.in_((route.current_stop_id, payload.stop_id)),
+            ).all()
+            stops_by_id = {stop.stop_id: stop for stop in stop_rows}
+            current_stop = stops_by_id.get(route.current_stop_id)
+            activity_stop = stops_by_id.get(payload.stop_id)
+            at_current_stop = bool(
+                current_stop
+                and activity_stop
+                and current_stop.name == activity_stop.name
+                and current_stop.stop_order == activity_stop.stop_order
+            )
+        if route.status != "At Stop" or not at_current_stop:
+            raise AppError("Student pickup or drop can only be recorded at the current stop")
+        if expected_stop is None or payload.stop_id != expected_stop:
+            raise AppError("Student is not scheduled for this activity at the current stop")
+        if payload.status == "picked" and student.status != "pending":
+            raise AppError("This student's pickup has already been recorded")
+        if payload.status == "dropped" and (
+            student.status == "dropped"
+            or (student.pickup_stop_id is not None and student.status != "picked")
+        ):
+            raise AppError("This student's drop cannot be recorded before pickup or more than once")
+    rs = repo.update_student_status(
+        db, route_id, student_id, payload.status, actor=current_user.user_id,
+    )
     if not rs:
         raise NotFoundError("Student is not on this route")
     return rs

@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from common.models import (
     Base, School, SchoolClass, Subject, Staff, Pilot, Student, Parent, ParentStudent,
     Staff, Mark, TimetableEntry, TeacherClassSubject, Period,
-    Media, LeaveRequest, Route, Broadcast,
+    Media, LeaveRequest, Route, Broadcast, RouteStop, RouteStudent,
 )
 
 engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True, future=True)
@@ -250,6 +250,79 @@ for school_id, prefix in [(7, "RPS"), (8, "GVA")]:
 db.commit()
 print("Created routes")
 
+# ---- Route stops (journey scheduling) ----
+for school_id, prefix in [(7, "RPS"), (8, "GVA")]:
+    route = db.query(Route).filter(Route.school_id == school_id).first()
+    if route is None:
+        continue
+    stop_names = [
+        ("North Gate", "07:10", "08:20"),
+        ("Market Square", "07:25", "08:05"),
+        ("Central Park", "07:40", "07:50"),
+        ("School Front Gate", "07:55", "07:35"),
+    ]
+    for order, (name, pickup_time, drop_time) in enumerate(stop_names, start=1):
+        existing_pickup = db.query(RouteStop).filter(
+            RouteStop.route_id == route.route_id,
+            RouteStop.name == name,
+            RouteStop.stop_type == "pickup",
+        ).first()
+        if not existing_pickup:
+            safe_add(RouteStop(
+                route_id=route.route_id, name=name, stop_time=pickup_time,
+                stop_type="pickup", stop_order=order,
+            ))
+        existing_drop = db.query(RouteStop).filter(
+            RouteStop.route_id == route.route_id,
+            RouteStop.name == name,
+            RouteStop.stop_type == "drop",
+        ).first()
+        if not existing_drop:
+            safe_add(RouteStop(
+                route_id=route.route_id, name=name, stop_time=drop_time,
+                stop_type="drop", stop_order=order,
+            ))
+db.commit()
+print("Created route stops")
+
+# ---- Students assigned to routes (with pickup/drop stops) ----
+for school_id, prefix in [(7, "RPS"), (8, "GVA")]:
+    route = db.query(Route).filter(Route.school_id == school_id).first()
+    if route is None:
+        continue
+    stops = (
+        db.query(RouteStop)
+        .filter(RouteStop.route_id == route.route_id, RouteStop.stop_type == "pickup")
+        .order_by(RouteStop.stop_order)
+        .all()
+    )
+    drop_stops = (
+        db.query(RouteStop)
+        .filter(RouteStop.route_id == route.route_id, RouteStop.stop_type == "drop")
+        .order_by(RouteStop.stop_order)
+        .all()
+    )
+    pickup_stop = stops[0] if stops else None
+    drop_stop = drop_stops[0] if drop_stops else None
+    students = (
+        db.query(Student)
+        .filter(Student.school_id == school_id)
+        .limit(3)
+        .all()
+    )
+    for stu in students:
+        existing = db.query(RouteStudent).filter(
+            RouteStudent.route_id == route.route_id, RouteStudent.student_id == stu.student_id
+        ).first()
+        if not existing:
+            safe_add(RouteStudent(
+                route_id=route.route_id, student_id=stu.student_id,
+                status="pending", pickup_stop_id=pickup_stop.stop_id if pickup_stop else None,
+                drop_stop_id=drop_stop.stop_id if drop_stop else None,
+            ))
+db.commit()
+print("Assigned students to routes")
+
 # ---- Broadcasts ----
 for school_id, prefix in [(7, "RPS"), (8, "GVA")]:
     existing = db.query(Broadcast).filter(Broadcast.school_id == school_id).first()
@@ -261,4 +334,4 @@ print("Created broadcasts")
 print("\n=== DONE ===")
 print("School 7: Ravi Public School (Delhi)")
 print("School 8: Green Valley Academy (Mumbai)")
-print("All dummy data seeded: classes, subjects, teachers, students, parents, staff, media, timetable, marks, leave, routes, broadcasts")
+print("All dummy data seeded: classes, subjects, teachers, students, parents, staff, media, timetable, marks, leave, routes with stops, student-route assignments, broadcasts")
