@@ -296,6 +296,65 @@ class AdminTripDetailRead(AdminTripRead):
     students: list[TripStudentRead] = Field(default_factory=list)
 
 
+class VehicleMonitorStudentRead(BaseModel):
+    student_id: int
+    student_name: str
+    class_name: str | None = None
+    pickup_route_stop_id: int | None = None
+    pickup_stop_name: str | None = None
+    drop_route_stop_id: int | None = None
+    drop_stop_name: str | None = None
+    boarding_status: str
+    boarding_at: datetime | None = None
+    boarding_stop_id: int | None = None
+    drop_status: str
+    drop_at: datetime | None = None
+    drop_stop_id: int | None = None
+
+
+class VehicleMonitorStopRead(BaseModel):
+    stop_id: int
+    stop_name: str
+    scheduled_time: str
+    stop_order: int
+    status: str
+    actual_at: datetime | None = None
+    student_count: int
+    completed_count: int
+    pending_count: int
+
+
+class VehicleMonitorTripRead(BaseModel):
+    trip_id: int | None = None
+    trip_date: date
+    route_id: int
+    route_name: str
+    destination_name: str | None = None
+    direction: str
+    status: str
+    vehicle: str | None = None
+    pilot_id: int | None = None
+    pilot_name: str | None = None
+    scheduled_departure: str | None = None
+    expected_arrival: str | None = None
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    cancelled_at: datetime | None = None
+    cancellation_reason: str | None = None
+    current_stop: str | None = None
+    total_stops: int
+    completed_stops: int
+    progress_percent: int
+    last_updated: datetime | None = None
+    total_students: int
+    picked_up_count: int
+    dropped_count: int
+    pending_pickup_count: int
+    pending_drop_count: int
+    stops: list[VehicleMonitorStopRead] = Field(default_factory=list)
+    students: list[VehicleMonitorStudentRead] = Field(default_factory=list)
+
+
 class ParentTripRead(TripSummaryRead):
     """A completed trip as seen by a parent: trip facts + this child's snapshot."""
 

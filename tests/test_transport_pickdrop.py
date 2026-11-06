@@ -470,9 +470,9 @@ class ParentPickdropGuardTests(unittest.TestCase):
         self.assertIn('@router.get("/mine", response_model=list[ParentPickDropRead])', src)
         self.assertIn("current_user.linked_person_id", src)
 
-    def test_status_update_remains_pilot_or_admin_only(self):
+    def test_status_update_is_pilot_only(self):
         roles, _scope = self._roles_and_scope(self._route_by("patch", "/{route_id}/students/{student_id}/status"))
-        self.assertEqual(roles, {("pilot", "admin")})
+        self.assertEqual(roles, {("pilot",)})
         for method in ("post", "delete"):
             with self.assertRaises(AssertionError):
                 self._route_by(method, "/mine")
