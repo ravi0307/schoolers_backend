@@ -493,6 +493,75 @@ class TripHistoryApiTests(unittest.TestCase):
             model = AdminTripRead(**row)
             self.assertEqual(model.trip_id, row["trip_id"])
 
+    def test_admin_history_page_is_school_scoped_and_includes_filtered_summary(self):
+        from services.transport_service.schemas import AdminTripHistoryPageRead
+
+        result = self.router.list_trips(
+            db=self.db,
+            school_id=1,
+            page=1,
+            page_size=2,
+            current_user=self._admin1(),
+        )
+        self.assertEqual([row["trip_id"] for row in result["items"]], [8, 5])
+        self.assertEqual(result["total"], 7)
+        self.assertEqual(result["total_pages"], 4)
+        self.assertEqual(result["summary"], {
+            "total": 7,
+            "completed": 4,
+            "incomplete": 4,
+            "cancelled": 1,
+            "pickup": 6,
+            "drop": 1,
+        })
+        self.assertNotIn("KA-03-AB-9999", result["vehicle_options"])
+        self.assertEqual(result["items"][0]["pending_count"], 0)
+        self.assertEqual(result["items"][1]["student_count"], 2)
+        self.assertEqual(result["items"][1]["pending_count"], 3)
+        page = AdminTripHistoryPageRead(**result)
+        self.assertEqual(page.items[1].route_name, "Route B")
+
+    def test_admin_history_page_applies_vehicle_search_filters_and_sorting(self):
+        result = self.router.list_trips(
+            db=self.db,
+            school_id=1,
+            vehicle="KA-01-CD-5678",
+            search="suresh",
+            sort_by="date",
+            sort_order="asc",
+            page=1,
+            page_size=10,
+            current_user=self._admin1(),
+        )
+        self.assertEqual([row["trip_id"] for row in result["items"]], [6, 5])
+        self.assertEqual(result["summary"]["total"], 2)
+        self.assertEqual(result["summary"]["pickup"], 2)
+
+    def test_admin_history_page_filters_incomplete_student_activity(self):
+        result = self.router.list_trips(
+            db=self.db,
+            school_id=1,
+            status="incomplete",
+            page=1,
+            page_size=20,
+            current_user=self._admin1(),
+        )
+        self.assertEqual(result["summary"]["total"], 4)
+        self.assertEqual(
+            {row["trip_id"] for row in result["items"]},
+            {1, 3, 5, 8},
+        )
+
+    def test_admin_history_page_rejects_another_schools_route_filter(self):
+        with self.assertRaises(AppError):
+            self.router.list_trips(
+                db=self.db,
+                school_id=1,
+                route_id=3,
+                page=1,
+                current_user=self._admin1(),
+            )
+
     # --- Admin detail -----------------------------------------------------
 
     def test_admin_trip_detail_includes_students_and_reopen_fields(self):
@@ -510,6 +579,26 @@ class TripHistoryApiTests(unittest.TestCase):
         self.assertEqual(detail["status"], "cancelled")
         self.assertEqual(detail["cancelled_by"], 10)
         self.assertEqual(detail["cancellation_reason"], "Rain")
+
+    def test_admin_detail_includes_only_trip_linked_stop_progress(self):
+        self.db.add(RouteStopProgress(
+            route_id=1,
+            stop_id=1,
+            trip_id=1,
+            arrived_at=datetime(2026, 9, 1, 7, 38),
+            pickup_completed_at=datetime(2026, 9, 1, 7, 42),
+            is_completed=True,
+        ))
+        self.db.commit()
+        detail = self.router.get_trip_detail(
+            db=self.db, school_id=1, trip_id=1, current_user=self._admin1()
+        )
+        self.assertEqual(len(detail["stop_progress"]), 1)
+        self.assertEqual(detail["stop_progress"][0]["stop_name"], "Koramangala")
+        self.assertEqual(
+            detail["stop_progress"][0]["arrived_at"],
+            datetime(2026, 9, 1, 7, 38),
+        )
 
     def test_admin_detail_validates_against_response_schema(self):
         from services.transport_service.schemas import AdminTripDetailRead
