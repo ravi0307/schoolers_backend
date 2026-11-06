@@ -14,7 +14,7 @@ from schemas import (
     PilotCreate, PilotUpdate, PilotRead,
     RouteCreate, RouteUpdate, RouteRead, StopCreate, StopUpdate, StopRead,
     RouteStudentRead, RouteStudentAssign, RouteStudentStatusUpdate, ParentPickDropRead,
-    AdminTripDetailRead, AdminTripRead, ParentTripRead, TripSummaryRead,
+    AdminTripDetailRead, AdminTripHistoryPageRead, AdminTripRead, ParentTripRead, TripSummaryRead,
     PilotTripDetailRead,
     VehicleMonitorTripRead,
     TripCancel, TripCreate, TripReopen, TripStudentRead, TripStudentUpdate,
@@ -574,7 +574,7 @@ def _validate_date_range(from_date, to_date):
         raise AppError("from_date must not be later than to_date")
 
 
-@trips_router.get("", response_model=list[AdminTripRead])
+@trips_router.get("", response_model=list[AdminTripRead] | AdminTripHistoryPageRead)
 def list_trips(
     from_date: date | None = None,
     to_date: date | None = None,
@@ -582,6 +582,12 @@ def list_trips(
     pilot_id: int | None = None,
     direction: str | None = None,
     status: str | None = None,
+    vehicle: str | None = None,
+    search: str | None = None,
+    page: int | None = None,
+    page_size: int = 20,
+    sort_by: str = "date",
+    sort_order: str = "desc",
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
@@ -589,8 +595,21 @@ def list_trips(
     """Admin trip history. School scope comes from the token, never the client."""
     _require_own_school(school_id, current_user)
     _validate_optional_filter(direction, _DIRECTIONS, "direction")
-    _validate_optional_filter(status, _STATUSES, "status")
+    _validate_optional_filter(
+        status, _STATUSES | ({"incomplete"} if page is not None else set()), "status"
+    )
+    _validate_optional_filter(sort_by, {"date", "route", "pilot", "status"}, "sort_by")
+    _validate_optional_filter(sort_order, {"asc", "desc"}, "sort_order")
     _validate_date_range(from_date, to_date)
+    if page is not None and page < 1:
+        raise AppError("page must be at least 1")
+    if not 1 <= page_size <= 100:
+        raise AppError("page_size must be between 1 and 100")
+    if page is not None:
+        return repo.list_admin_trip_history_page(
+            db, school_id, route_id, pilot_id, direction, status, from_date, to_date,
+            vehicle, search, page, page_size, sort_by, sort_order,
+        )
     return repo.list_trips(
         db, school_id, route_id, pilot_id, direction, status, from_date, to_date
     )

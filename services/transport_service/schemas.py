@@ -320,6 +320,33 @@ class AdminTripRead(TripSummaryRead):
     """Admin-facing summary; adds the server-computed outcome summary string."""
 
     outcome_summary: str = ""
+    student_count: int = 0
+    boarded_count: int = 0
+    did_not_board_count: int = 0
+    dropped_count: int = 0
+    pending_pickup_count: int = 0
+    pending_drop_count: int = 0
+    pending_count: int = 0
+    drop_not_recorded_count: int = 0
+
+
+class AdminTripHistorySummaryRead(BaseModel):
+    total: int = 0
+    completed: int = 0
+    incomplete: int = 0
+    cancelled: int = 0
+    pickup: int = 0
+    drop: int = 0
+
+
+class AdminTripHistoryPageRead(BaseModel):
+    items: list[AdminTripRead] = Field(default_factory=list)
+    total: int = 0
+    page: int
+    page_size: int
+    total_pages: int = 0
+    summary: AdminTripHistorySummaryRead
+    vehicle_options: list[str] = Field(default_factory=list)
 
 
 class TripStudentRead(BaseModel):
@@ -335,9 +362,22 @@ class TripStudentRead(BaseModel):
     drop_stop_id: int | None = None
 
 
+class AdminTripStopProgressRead(BaseModel):
+    stop_id: int
+    stop_name: str
+    stop_order: int | None = None
+    stop_type: str | None = None
+    scheduled_time: str | None = None
+    arrived_at: datetime | None = None
+    pickup_completed_at: datetime | None = None
+    drop_completed_at: datetime | None = None
+    is_completed: bool = False
+
+
 class AdminTripDetailRead(AdminTripRead):
     """Full admin detail: summary + cancellation/reopen history + students."""
 
+    stop_progress: list[AdminTripStopProgressRead] = Field(default_factory=list)
     cancelled_by: int | None = None
     cancellation_reason: str | None = None
     reopened_at: datetime | None = None

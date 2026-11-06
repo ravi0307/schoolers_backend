@@ -1,6 +1,6 @@
 from datetime import date, datetime, timezone
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from common.dependencies import CurrentUser
@@ -1745,6 +1745,190 @@ def _outcome_summary_map(db: Session, trip_ids: list[int]) -> dict[int, str]:
     return result
 
 
+def _trip_activity_summary_map(db: Session, trip_ids: list[int]) -> dict[int, dict[str, int]]:
+    if not trip_ids:
+        return {}
+    result: dict[int, dict[str, int]] = {}
+    for trip_id, status, count in (
+        db.query(TripStudent.trip_id, TripStudent.boarding_status, func.count())
+        .filter(TripStudent.trip_id.in_(trip_ids))
+        .group_by(TripStudent.trip_id, TripStudent.boarding_status)
+        .all()
+    ):
+        item = result.setdefault(trip_id, {})
+        item["student_count"] = item.get("student_count", 0) + count
+        key = {
+            "picked": "boarded_count",
+            "did_not_board": "did_not_board_count",
+            "pending": "pending_pickup_count",
+        }[status]
+        item[key] = count
+    for trip_id, status, count in (
+        db.query(TripStudent.trip_id, TripStudent.drop_status, func.count())
+        .filter(TripStudent.trip_id.in_(trip_ids))
+        .group_by(TripStudent.trip_id, TripStudent.drop_status)
+        .all()
+    ):
+        item = result.setdefault(trip_id, {})
+        item["student_count"] = max(
+            item.get("student_count", 0),
+            sum(item.get(key, 0) for key in (
+                "boarded_count", "did_not_board_count", "pending_pickup_count",
+            )),
+        )
+        key = {
+            "dropped": "dropped_count",
+            "drop_not_recorded": "drop_not_recorded_count",
+            "pending": "pending_drop_count",
+        }[status]
+        item[key] = count
+    for item in result.values():
+        item.setdefault("student_count", 0)
+        item.setdefault("boarded_count", 0)
+        item.setdefault("did_not_board_count", 0)
+        item.setdefault("dropped_count", 0)
+        item.setdefault("pending_pickup_count", 0)
+        item.setdefault("pending_drop_count", 0)
+        item["pending_count"] = item["pending_pickup_count"] + item["pending_drop_count"]
+        item.setdefault("drop_not_recorded_count", 0)
+    return result
+
+
+def _filtered_admin_trip_query(
+    db: Session,
+    school_id: int,
+    route_id: int | None,
+    pilot_id: int | None,
+    direction: str | None,
+    status: str | None,
+    from_date,
+    to_date,
+    vehicle: str | None = None,
+    search: str | None = None,
+):
+    _ensure_filter_exists(db, school_id, route_id, pilot_id)
+    query = _trip_query(db, school_id)
+    if route_id is not None:
+        query = query.filter(Trip.route_id == route_id)
+    if pilot_id is not None:
+        query = query.filter(Trip.pilot_id == pilot_id)
+    if direction is not None:
+        query = query.filter(Trip.direction == direction)
+    if status == "incomplete":
+        has_incomplete_student_activity = db.query(TripStudent.trip_id).filter(
+            TripStudent.trip_id == Trip.trip_id,
+            or_(
+                TripStudent.boarding_status == "pending",
+                TripStudent.drop_status.in_(("pending", "drop_not_recorded")),
+            ),
+        ).exists().correlate(Trip)
+        query = query.filter(or_(
+            Trip.status.in_(("scheduled", "in_progress")),
+            has_incomplete_student_activity,
+        ))
+    elif status is not None:
+        query = query.filter(Trip.status == status)
+    if vehicle:
+        query = query.filter(Trip.vehicle == vehicle)
+    if search:
+        term = f"%{search.strip()}%"
+        query = query.filter(or_(
+            Route.name.ilike(term),
+            Trip.vehicle.ilike(term),
+            Trip.driver_name.ilike(term),
+        ))
+    return _apply_date_filters(query, from_date, to_date)
+
+
+def list_admin_trip_history_page(
+    db: Session,
+    school_id: int,
+    route_id: int | None,
+    pilot_id: int | None,
+    direction: str | None,
+    status: str | None,
+    from_date,
+    to_date,
+    vehicle: str | None,
+    search: str | None,
+    page: int,
+    page_size: int,
+    sort_by: str,
+    sort_order: str,
+) -> dict:
+    query = _filtered_admin_trip_query(
+        db, school_id, route_id, pilot_id, direction, status, from_date, to_date,
+        vehicle, search,
+    )
+    total = query.count()
+    status_counts = dict(query.with_entities(
+        Trip.status, func.count(Trip.trip_id)
+    ).group_by(Trip.status).all())
+    direction_counts = dict(query.with_entities(
+        Trip.direction, func.count(Trip.trip_id)
+    ).group_by(Trip.direction).all())
+    incomplete = query.outerjoin(
+        TripStudent, TripStudent.trip_id == Trip.trip_id
+    ).filter(or_(
+        Trip.status.in_(("scheduled", "in_progress")),
+        TripStudent.boarding_status == "pending",
+        TripStudent.drop_status.in_(("pending", "drop_not_recorded")),
+    )).with_entities(func.count(func.distinct(Trip.trip_id))).scalar() or 0
+
+    sort_columns = {
+        "date": Trip.trip_date,
+        "route": Route.name,
+        "pilot": Trip.driver_name,
+        "status": Trip.status,
+    }
+    sort_column = sort_columns[sort_by]
+    sort_column = sort_column.asc() if sort_order == "asc" else sort_column.desc()
+    rows = (
+        query.order_by(sort_column, Trip.trip_date.desc(), Trip.trip_id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = [_trip_summary_row(trip, route) for trip, route in rows]
+    trip_ids = [item["trip_id"] for item in items]
+    outcomes = _outcome_summary_map(db, trip_ids)
+    activities = _trip_activity_summary_map(db, trip_ids)
+    for item in items:
+        item["outcome_summary"] = outcomes.get(item["trip_id"], "")
+        item.update(activities.get(item["trip_id"], {
+            "student_count": 0,
+            "boarded_count": 0,
+            "did_not_board_count": 0,
+            "dropped_count": 0,
+            "pending_pickup_count": 0,
+            "pending_drop_count": 0,
+            "pending_count": 0,
+            "drop_not_recorded_count": 0,
+        }))
+
+    vehicle_options = [
+        value for (value,) in db.query(Trip.vehicle)
+        .filter(Trip.school_id == school_id, Trip.vehicle.isnot(None), Trip.vehicle != "")
+        .distinct().order_by(Trip.vehicle).all()
+    ]
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+        "summary": {
+            "total": total,
+            "completed": status_counts.get("completed", 0),
+            "incomplete": incomplete,
+            "cancelled": status_counts.get("cancelled", 0),
+            "pickup": direction_counts.get("pickup", 0),
+            "drop": direction_counts.get("drop", 0),
+        },
+        "vehicle_options": vehicle_options,
+    }
+
+
 def list_trips(
     db: Session,
     school_id: int,
@@ -2092,6 +2276,33 @@ def _trip_students(db: Session, trip_id: int) -> list[dict]:
     ]
 
 
+def _trip_stop_progress(db: Session, trip_id: int, route_id: int) -> list[dict]:
+    rows = (
+        db.query(RouteStopProgress, RouteStop)
+        .join(RouteStop, RouteStop.stop_id == RouteStopProgress.stop_id)
+        .filter(
+            RouteStopProgress.trip_id == trip_id,
+            RouteStopProgress.route_id == route_id,
+        )
+        .order_by(RouteStop.stop_order, RouteStop.stop_id)
+        .all()
+    )
+    return [
+        {
+            "stop_id": stop.stop_id,
+            "stop_name": stop.name,
+            "stop_order": stop.stop_order,
+            "stop_type": stop.stop_type,
+            "scheduled_time": stop.stop_time,
+            "arrived_at": progress.arrived_at,
+            "pickup_completed_at": progress.pickup_completed_at,
+            "drop_completed_at": progress.drop_completed_at,
+            "is_completed": progress.is_completed,
+        }
+        for progress, stop in rows
+    ]
+
+
 def get_trip_detail(db: Session, school_id: int, trip_id: int) -> dict | None:
     """Admin detail. Returns None when the trip does not exist in this school
     (the router turns that into a 404 without leaking another school's data)."""
@@ -2110,6 +2321,7 @@ def get_trip_detail(db: Session, school_id: int, trip_id: int) -> dict | None:
             "reopened_by": trip.reopened_by,
             "reopen_reason": trip.reopen_reason,
             "students": _trip_students(db, trip_id),
+            "stop_progress": _trip_stop_progress(db, trip_id, trip.route_id),
         }
     )
     return detail
