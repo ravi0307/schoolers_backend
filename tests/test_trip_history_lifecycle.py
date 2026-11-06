@@ -64,6 +64,7 @@ ROUTER_SOURCE = ROOT / "services" / "transport_service" / "router.py"
 TRIP_TABLES = [
     "route_students",
     "route_status_history",
+    "route_stop_progress",
     "trip_students",
     "trips",
     "parent_student",
