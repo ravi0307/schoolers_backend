@@ -950,7 +950,7 @@ class JourneyRouterTests(unittest.TestCase):
             db=self.session, school_id=1, current_user=self.pilot1,
         )
         detail = self.router.get_route_journey(
-            route_id=1, db=self.session, school_id=1, current_user=self.parent1,
+            route_id=1, db=self.session, school_id=1, current_user=self.admin,
         )
         self.assertEqual(detail["route_id"], 1)
         self.assertEqual(len(detail["stops"]), 3)
@@ -962,7 +962,7 @@ class JourneyRouterTests(unittest.TestCase):
             db=self.session, school_id=1, current_user=self.pilot1,
         )
         rows = self.router.list_routes(
-            db=self.session, school_id=1, current_user=self.parent1,
+            db=self.session, school_id=1, current_user=self.admin,
         )
         models = [RouteRead(**row) for row in rows]
         by_id = {m.route_id: m for m in models}
@@ -1012,13 +1012,12 @@ class JourneyGuardTests(unittest.TestCase):
         func = self._route_by("post", "/{route_id}/restart")
         self.assertEqual(self._roles_of(func), {("admin",)})
 
-    def test_journey_detail_is_readable_by_parent_admin_pilot(self):
+    def test_journey_detail_is_readable_by_admin_and_pilot_only(self):
         func = self._route_by("get", "/{route_id}/journey")
-        roles = self._roles_of(func)
-        self.assertIn(("parent", "admin", "pilot"), roles)
+        self.assertEqual(self._roles_of(func), {("admin", "pilot")})
 
-    def test_list_routes_readable_by_parent_admin_pilot_staff(self):
+    def test_list_routes_excludes_parent_school_wide_access(self):
         func = self._route_by("get", "")
         self.assertEqual(
-            self._roles_of(func), {("parent", "admin", "pilot", "staff")},
+            self._roles_of(func), {("admin", "pilot", "staff")},
         )

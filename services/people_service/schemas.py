@@ -289,6 +289,7 @@ class StudentRead(BaseModel):
     student_id: int
     school_id: int
     class_id: int
+    class_name: str | None = None
     admission_no: str
     roll_number: str | None = None
     name: str

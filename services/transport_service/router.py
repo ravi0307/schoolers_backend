@@ -20,7 +20,7 @@ from schemas import (
     TripCancel, TripCreate, TripReopen, TripStudentRead, TripStudentUpdate,
     StartRoute, MarkArrivedAtStop, MarkPickupCompleted, MarkDropCompleted,
     MarkDelayed, CompleteRoute, CancelRoute, JourneyAction,
-    RouteJourneyRead,
+    RouteJourneyRead, ParentVehicleStatusRead,
 )
 
 router = APIRouter(prefix="/routes", tags=["transport"])
@@ -30,7 +30,7 @@ router = APIRouter(prefix="/routes", tags=["transport"])
 def list_vehicles(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
 ):
     return repo.list_vehicles(db, school_id)
 
@@ -65,7 +65,7 @@ def get_vehicle(
     vehicle_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
 ):
     vehicle = repo.get_vehicle(db, school_id, vehicle_id)
     if not vehicle:
@@ -127,7 +127,7 @@ def get_pilot(
 def list_routes(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot", "staff")),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot", "staff")),
 ):
     return repo.list_routes_with_journey(
         db,
@@ -377,7 +377,7 @@ def get_route_journey(
     route_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
 ):
     """Full journey detail for the route details screen (vertical timeline)."""
     _authorize_pilot_route(db, school_id, route_id, current_user)
@@ -402,7 +402,7 @@ def list_stops(
     route_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
 ):
     _authorize_pilot_route(db, school_id, route_id, current_user)
     return repo.list_stops(db, route_id)
@@ -457,7 +457,7 @@ def list_route_students(
     route_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "admin", "pilot")),
+    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
 ):
     _authorize_pilot_route(db, school_id, route_id, current_user)
     return repo.list_route_students(db, route_id)
@@ -537,6 +537,20 @@ def my_pickdrop_status(
     if parent_id is None:
         return []
     return repo.list_children_pickdrop(db, school_id, parent_id)
+
+
+@router.get("/mine/{student_id}/vehicle-status", response_model=ParentVehicleStatusRead)
+def my_child_vehicle_status(
+    student_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    """Current journey and activity for exactly one child linked to this parent."""
+    _require_own_school(school_id, current_user)
+    return repo.get_parent_vehicle_status(
+        db, school_id, current_user.linked_person_id, student_id
+    )
 
 
 trips_router = APIRouter(prefix="/trips", tags=["transport"])

@@ -249,6 +249,56 @@ class ParentPickDropRead(BaseModel):
     stops: list[StopRead] = Field(default_factory=list)
 
 
+class ParentJourneyStopRead(BaseModel):
+    stop_id: int
+    stop_name: str
+    stop_order: int
+    pickup_time: str | None = None
+    drop_time: str | None = None
+    arrived_at: datetime | None = None
+    pickup_completed_at: datetime | None = None
+    drop_completed_at: datetime | None = None
+    is_current: bool = False
+    is_completed: bool = False
+    is_child_pickup: bool = False
+    is_child_drop: bool = False
+
+
+class ParentJourneyActivityRead(BaseModel):
+    stop_id: int | None = None
+    stop_name: str | None = None
+    scheduled_time: str | None = None
+    actual_at: datetime | None = None
+    status: str
+    journey_date: date
+
+
+class ParentVehicleStatusRead(BaseModel):
+    student_id: int
+    student_name: str
+    class_name: str | None = None
+    journey_date: date
+    has_transport_assignment: bool
+    route_id: int | None = None
+    route_name: str | None = None
+    vehicle: str | None = None
+    pilot_name: str | None = None
+    status: str | None = None
+    current_stop_id: int | None = None
+    current_stop: str | None = None
+    scheduled_departure: str | None = None
+    expected_arrival: str | None = None
+    actual_started_at: datetime | None = None
+    actual_completed_at: datetime | None = None
+    last_updated: datetime | None = None
+    total_stops: int = 0
+    completed_stops: int = 0
+    progress_percent: int = 0
+    pickup: ParentJourneyActivityRead
+    drop: ParentJourneyActivityRead
+    stops: list[ParentJourneyStopRead] = Field(default_factory=list)
+
+
 class TripSummaryRead(BaseModel):
     """Base read model for a historical trip. Shared by admin, pilot and parent."""
 
