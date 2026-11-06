@@ -89,6 +89,8 @@ def seed(db):
             User(user_id=4, school_id=1, role="pilot", username="pilot2", password_hash="x"),
             User(user_id=5, school_id=2, role="pilot", username="pilot3", password_hash="x"),
             User(user_id=6, school_id=1, role="parent", username="parent1", password_hash="x"),
+            User(user_id=7, school_id=1, role="subadmin", username="subadmin1", password_hash="x"),
+            User(user_id=8, school_id=2, role="subadmin", username="subadmin2", password_hash="x"),
             School(school_id=1, name="School One", address="1 Main Rd", pincode="560001",
                    city="Bengaluru", state="KA", country="India",
                    primary_contact="+9199", primary_email="one@example.com"),
@@ -201,6 +203,8 @@ class TripLifecycleTests(unittest.TestCase):
         seed(self.db)
         self.admin1 = CurrentUser(user_id=1, role="admin", school_id=1, linked_person_id=None)
         self.admin2 = CurrentUser(user_id=2, role="admin", school_id=2, linked_person_id=None)
+        self.subadmin1 = CurrentUser(user_id=7, role="subadmin", school_id=1, linked_person_id=None)
+        self.subadmin2 = CurrentUser(user_id=8, role="subadmin", school_id=2, linked_person_id=None)
         self.pilot1 = CurrentUser(user_id=3, role="pilot", school_id=1, linked_person_id=1)
         self.pilot2 = CurrentUser(user_id=4, role="pilot", school_id=1, linked_person_id=2)
         self.pilot3 = CurrentUser(user_id=5, role="pilot", school_id=2, linked_person_id=3)
@@ -250,7 +254,7 @@ class TripLifecycleTests(unittest.TestCase):
     def _update(self, trip_id, student_id, payload, by=None):
         from services.transport_service.schemas import TripStudentUpdate
 
-        by = by or self.admin1
+        by = by or self.pilot1
         return self.router.update_trip_student(
             trip_id=trip_id, student_id=student_id, payload=TripStudentUpdate(**payload),
             db=self.db, school_id=by.school_id, current_user=by,
@@ -265,6 +269,10 @@ class TripLifecycleTests(unittest.TestCase):
         detail = self._create()
         self.assertEqual(detail["status"], "scheduled")
         self.assertIsNotNone(detail["trip_id"])
+
+    def test_subadmin_can_create_school_trip(self):
+        detail = self._create(by=self.subadmin1)
+        self.assertEqual(self._db_trip(detail["trip_id"]).school_id, 1)
 
     def test_owning_pilot_can_create_trip(self):
         detail = self._create(by=self.pilot1)
@@ -467,7 +475,33 @@ class TripLifecycleTests(unittest.TestCase):
         with self.assertRaises(ForbiddenError):
             self._update(trip["trip_id"], 101, {"boarding_status": "picked"}, by=self.pilot2)
         with self.assertRaises(NotFoundError):
-            self._update(trip["trip_id"], 103, {"boarding_status": "picked"}, by=self.admin1)  # not on roster
+            self._update(trip["trip_id"], 103, {"boarding_status": "picked"}, by=self.pilot1)  # not on roster
+
+    def test_admin_cannot_mutate_trip_student_outcomes(self):
+        trip = self._started_trip()
+        with self.assertRaises(ForbiddenError):
+            self._update(trip["trip_id"], 101, {"boarding_status": "picked"}, by=self.admin1)
+
+    def test_admin_cannot_mutate_legacy_route_student_status(self):
+        from services.transport_service.schemas import RouteStudentStatusUpdate
+
+        route = self.db.query(Route).filter(Route.route_id == 1).one()
+        route.status = "At Stop"
+        route.current_stop_id = 1
+        route_student = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        ).one()
+        route_student.pickup_stop_id = 1
+        self.db.commit()
+        with self.assertRaises(ForbiddenError):
+            self.router.update_pickup_drop_status(
+                route_id=1,
+                student_id=101,
+                payload=RouteStudentStatusUpdate(status="picked", stop_id=1),
+                db=self.db,
+                school_id=1,
+                current_user=self.admin1,
+            )
 
     # --- COMPLETE (26-28) --------------------------------------------------
 
@@ -481,12 +515,28 @@ class TripLifecycleTests(unittest.TestCase):
         done = self._complete(trip["trip_id"])
         self.assertIsNotNone(done["ended_at"])
 
-    def test_complete_does_not_finalize_pending_outcomes(self):
+    def test_complete_rejects_pending_required_pickups(self):
         trip = self._started_trip()
+        route_student = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        ).one()
+        route_student.pickup_stop_id = 1
+        self.db.commit()
+        with self.assertRaisesRegex(AppError, "required pickup activities are pending"):
+            self._complete(trip["trip_id"])
+        self.assertEqual(self._db_trip(trip["trip_id"]).status, "in_progress")
+
+    def test_complete_succeeds_after_required_pickups_are_recorded(self):
+        trip = self._started_trip()
+        route_student = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        ).one()
+        route_student.pickup_stop_id = 1
+        self.db.commit()
+        self._update(trip["trip_id"], 101, {"boarding_status": "did_not_board"})
         done = self._complete(trip["trip_id"])
-        rows = {s["student_id"]: s for s in done["students"]}
-        self.assertEqual(rows[101]["boarding_status"], "pending")
-        self.assertEqual(rows[101]["drop_status"], "pending")
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["students"][0]["boarding_status"], "did_not_board")
 
     def test_invalid_transition_to_complete_rejected(self):
         trip = self._create()
@@ -612,6 +662,83 @@ class TripLifecycleTests(unittest.TestCase):
         with self.assertRaises(NotFoundError):
             self.router.get_trip_detail(db=self.db, school_id=2, trip_id=self._create()["trip_id"], current_user=self.admin2)
 
+    def test_monitoring_is_school_scoped_and_includes_stop_progress(self):
+        trip = self._started_trip()
+        self.db.add(RouteStop(
+            stop_id=4, route_id=1, name="Koramangala North", stop_time="08:10",
+            stop_type="pickup", stop_order=2,
+        ))
+        assigned = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        ).one()
+        assigned.pickup_stop_id = 1
+        assigned.drop_stop_id = 2
+        second_student = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 102
+        ).one()
+        second_student.pickup_stop_id = 4
+        self.db.commit()
+        self._update(
+            trip["trip_id"], 101,
+            {"boarding_status": "picked", "boarding_stop_id": 1},
+        )
+
+        rows = self.router.vehicle_monitoring(
+            trip_date=trip["trip_date"], db=self.db, school_id=1,
+            current_user=self.subadmin1,
+        )
+        pickup = next(row for row in rows if row["trip_id"] == trip["trip_id"])
+        self.assertEqual(pickup["route_name"], "Route A")
+        self.assertEqual(pickup["status"], "in_progress")
+        self.assertEqual(pickup["current_stop"], "Koramangala North")
+        self.assertEqual(pickup["completed_stops"], 1)
+        self.assertEqual(pickup["pending_pickup_count"], 1)
+        self.assertEqual(pickup["students"][0]["boarding_status"], "picked")
+
+        other_school_rows = self.router.vehicle_monitoring(
+            trip_date=trip["trip_date"], db=self.db, school_id=2,
+            current_user=self.subadmin2,
+        )
+        self.assertTrue(all(row["route_id"] == 3 for row in other_school_rows))
+        self.assertNotIn(trip["trip_id"], {row["trip_id"] for row in other_school_rows})
+
+    def test_admin_and_subadmin_cannot_override_their_school_scope(self):
+        from services.transport_service.schemas import TripCreate
+
+        with self.assertRaises(ForbiddenError):
+            self.router.vehicle_monitoring(
+                trip_date=date(2026, 9, 1), db=self.db, school_id=2,
+                current_user=self.admin1,
+            )
+        with self.assertRaises(ForbiddenError):
+            self.router.vehicle_monitoring(
+                trip_date=date(2026, 9, 1), db=self.db, school_id=1,
+                current_user=self.subadmin2,
+            )
+        with self.assertRaises(ForbiddenError):
+            self.router.create_trip(
+                payload=TripCreate(route_id=3, trip_date=date(2026, 9, 1)),
+                db=self.db, school_id=2, current_user=self.subadmin1,
+            )
+
+        trip = self._create()
+        with self.assertRaises(ForbiddenError):
+            self.router.start_trip(
+                trip_id=trip["trip_id"], db=self.db, school_id=2,
+                current_user=self.admin1,
+            )
+
+    def test_scheduled_monitoring_uses_trip_creation_as_last_updated(self):
+        trip = self._create()
+        stored = self.db.query(Trip).filter(Trip.trip_id == trip["trip_id"]).one()
+
+        rows = self.router.vehicle_monitoring(
+            trip_date=trip["trip_date"], db=self.db, school_id=1,
+            current_user=self.admin1,
+        )
+        pickup = next(row for row in rows if row["trip_id"] == trip["trip_id"])
+        self.assertEqual(pickup["last_updated"], stored.created_at)
+
     # --- COMPATIBILITY (43-45) ----------------------------------------------
 
     def test_routes_mine_unchanged(self):
@@ -621,11 +748,19 @@ class TripLifecycleTests(unittest.TestCase):
     def test_routestudent_patch_unchanged_and_does_not_create_history(self):
         from services.transport_service.schemas import RouteStudentStatusUpdate
 
+        route = self.db.query(Route).filter(Route.route_id == 1).one()
+        route.status = "At Stop"
+        route.current_stop_id = 1
+        route_student = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        ).one()
+        route_student.pickup_stop_id = 1
+        self.db.commit()
         before = self.db.query(Trip).count()
         result = self.router.update_pickup_drop_status(
             route_id=1, student_id=101,
-            payload=RouteStudentStatusUpdate(status="picked"),
-            db=self.db, school_id=1, current_user=self.admin1,
+            payload=RouteStudentStatusUpdate(status="picked", stop_id=1),
+            db=self.db, school_id=1, current_user=self.pilot1,
         )
         self.assertEqual(result["status"], "picked")
         live = self.db.query(RouteStudent).filter(RouteStudent.route_id == 1, RouteStudent.student_id == 101).one()
@@ -644,7 +779,7 @@ class TripLifecycleTests(unittest.TestCase):
             "complete_trip": {"admin", "pilot"},
             "cancel_trip": {"admin", "pilot"},
             "reopen_trip": {"admin"},
-            "update_trip_student": {"admin", "pilot"},
+            "update_trip_student": {"pilot"},
         }
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in write_functions:
@@ -715,7 +850,7 @@ class TripLifecycleTests(unittest.TestCase):
         trip = self._started_trip()
         row = self.router.update_trip_student(
             trip_id=trip["trip_id"], student_id=101, payload=forged,
-            db=self.db, school_id=1, current_user=self.admin1,
+            db=self.db, school_id=1, current_user=self.pilot1,
         )
         self.assertGreater(row["boarding_at"], datetime(2024, 1, 1),
                            "boarding_at must be the server's recording time, not a forged value")
@@ -786,10 +921,18 @@ class TripLifecycleTests(unittest.TestCase):
         from services.transport_service.schemas import RouteStudentStatusUpdate
 
         trip = self._started_trip(route_id=1)
+        route = self.db.query(Route).filter(Route.route_id == 1).one()
+        route.status = "At Stop"
+        route.current_stop_id = 1
+        route_student = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        ).one()
+        route_student.pickup_stop_id = 1
+        self.db.commit()
         self.router.update_pickup_drop_status(
             route_id=1, student_id=101,
-            payload=RouteStudentStatusUpdate(status="picked"),
-            db=self.db, school_id=1, current_user=self.admin1,
+            payload=RouteStudentStatusUpdate(status="picked", stop_id=1),
+            db=self.db, school_id=1, current_user=self.pilot1,
         )
         live = self.db.query(RouteStudent).filter(
             RouteStudent.route_id == 1, RouteStudent.student_id == 101

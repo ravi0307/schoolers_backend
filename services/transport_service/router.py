@@ -16,6 +16,7 @@ from schemas import (
     RouteStudentRead, RouteStudentAssign, RouteStudentStatusUpdate, ParentPickDropRead,
     AdminTripDetailRead, AdminTripRead, ParentTripRead, TripSummaryRead,
     PilotTripDetailRead,
+    VehicleMonitorTripRead,
     TripCancel, TripCreate, TripReopen, TripStudentRead, TripStudentUpdate,
     StartRoute, MarkArrivedAtStop, MarkPickupCompleted, MarkDropCompleted,
     MarkDelayed, CompleteRoute, CancelRoute, JourneyAction,
@@ -469,8 +470,10 @@ def update_pickup_drop_status(
     payload: RouteStudentStatusUpdate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("pilot", "admin")),
+    current_user: CurrentUser = Depends(require_role("pilot")),
 ):
+    if current_user.role != "pilot":
+        raise ForbiddenError("Only the assigned Pilot may record student activities")
     _authorize_pilot_route(db, school_id, route_id, current_user)
     route = repo.get_route(db, school_id, route_id)
     if route is None:
@@ -542,6 +545,11 @@ _DIRECTIONS = {member.value for member in TripDirection}
 _STATUSES = {member.value for member in TripStatus}
 
 
+def _require_own_school(school_id: int, current_user: CurrentUser) -> None:
+    if current_user.school_id != school_id:
+        raise ForbiddenError("You can only access journeys belonging to your school")
+
+
 def _validate_optional_filter(value, allowed, label):
     if value is not None and value not in allowed:
         raise AppError(f"Invalid {label}: '{value}'")
@@ -565,12 +573,25 @@ def list_trips(
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     """Admin trip history. School scope comes from the token, never the client."""
+    _require_own_school(school_id, current_user)
     _validate_optional_filter(direction, _DIRECTIONS, "direction")
     _validate_optional_filter(status, _STATUSES, "status")
     _validate_date_range(from_date, to_date)
     return repo.list_trips(
         db, school_id, route_id, pilot_id, direction, status, from_date, to_date
     )
+
+
+@trips_router.get("/monitoring", response_model=list[VehicleMonitorTripRead])
+def vehicle_monitoring(
+    trip_date: date,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Current-date (or selected-date) vehicle monitoring, strictly school scoped."""
+    _require_own_school(school_id, current_user)
+    return repo.list_vehicle_monitoring(db, school_id, trip_date)
 
 
 @trips_router.get("/mine", response_model=list[TripSummaryRead])
@@ -584,6 +605,7 @@ def my_trips(
     """Pilot history. The pilot identity is derived from the token's linked
     staff record only; the endpoint accepts no pilot_id that could spoof
     another pilot's trips."""
+    _require_own_school(school_id, current_user)
     _validate_date_range(from_date, to_date)
     staff_id = current_user.linked_person_id
     if staff_id is None:
@@ -603,6 +625,7 @@ def my_trip_detail(
     row -> pilot); no pilot_id/route_id/school_id is accepted from the client.
     Another pilot's same-school trip is 403; a cross-school trip is 404, the
     same isolation used by every other transport read."""
+    _require_own_school(school_id, current_user)
     detail = repo.get_pilot_trip_detail(db, school_id, trip_id, current_user)
     if detail is None:
         raise NotFoundError("Trip not found")
@@ -621,6 +644,7 @@ def parent_child_trips(
     """Parent view of one of their own children's completed trips. Only the
     requested child's rows are returned; siblings and non-completed trips are
     filtered in SQL, and a student the parent does not own is refused."""
+    _require_own_school(school_id, current_user)
     _validate_date_range(from_date, to_date)
     return repo.list_child_completed_trips(
         db, school_id, current_user.linked_person_id, student_id, from_date, to_date
@@ -635,6 +659,7 @@ def get_trip_detail(
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     """Admin detail for one in-school trip; any other school's trip is 404."""
+    _require_own_school(school_id, current_user)
     trip = repo.get_trip_detail(db, school_id, trip_id)
     if trip is None:
         raise NotFoundError("Trip not found")
@@ -655,6 +680,7 @@ def create_trip(
     """Create the day's trip for a route. Snapshots (pilot, driver_name,
     vehicle) are taken from the route's own records; route students become the
     historical trip roster. A duplicate route/day/direction is a 409."""
+    _require_own_school(school_id, current_user)
     return repo.create_trip(db, school_id, current_user, payload.model_dump())
 
 
@@ -666,6 +692,7 @@ def start_trip(
     current_user: CurrentUser = Depends(require_role("admin", "pilot")),
 ):
     """scheduled -> in_progress; records started_at (server time)."""
+    _require_own_school(school_id, current_user)
     trip = repo.transition_trip(db, school_id, trip_id, current_user, "in_progress")
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
@@ -679,6 +706,7 @@ def complete_trip(
 ):
     """in_progress -> completed; records ended_at (server time). Pending
     TripStudent outcomes are left pending - finalization stays explicit."""
+    _require_own_school(school_id, current_user)
     trip = repo.transition_trip(db, school_id, trip_id, current_user, "completed")
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
@@ -693,6 +721,7 @@ def cancel_trip(
 ):
     """Cancel a scheduled or in-progress trip; records cancelled_at/by/reason.
     The actor is the authenticated user, never client-supplied."""
+    _require_own_school(school_id, current_user)
     trip = repo.transition_trip(
         db, school_id, trip_id, current_user, "cancelled",
         reason=payload.cancellation_reason,
@@ -711,6 +740,7 @@ def reopen_trip(
     """cancelled -> in_progress on the SAME row (the uniqueness constraint on
     route/date/direction survives). Admin-only: reopening a cancelled trip is
     a correction of an administrative decision."""
+    _require_own_school(school_id, current_user)
     trip = repo.transition_trip(
         db, school_id, trip_id, current_user, "in_progress",
         reason=payload.reopen_reason, allow_pilot=False,
@@ -725,10 +755,11 @@ def update_trip_student(
     payload: TripStudentUpdate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+    current_user: CurrentUser = Depends(require_role("pilot")),
 ):
     """Record one student's boarding/drop outcome on an in-progress trip.
     Stops are validated against the trip's route; timestamps are server time."""
+    _require_own_school(school_id, current_user)
     return repo.update_trip_student(
         db, school_id, trip_id, student_id, current_user, payload.model_dump()
     )

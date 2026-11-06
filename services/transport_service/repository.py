@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from common.dependencies import CurrentUser
 from common.authz import is_school_admin
 from common.models import (
-    Parent, ParentStudent, Pilot, Route, RouteStop, RouteStudent,
+    Parent, ParentStudent, Pilot, Route, RouteStop, RouteStudent, School,
     RouteStatusHistory, RouteStopProgress, SchoolClass, Staff, Student,
     Trip, TripStudent, User, Vehicle,
 )
@@ -1523,6 +1523,292 @@ def list_trips(
     return summaries
 
 
+def list_vehicle_monitoring(db: Session, school_id: int, trip_date: date) -> list[dict]:
+    """Build school-scoped, direction-specific monitoring rows for one date."""
+    routes = (
+        db.query(Route)
+        .filter(
+            Route.school_id == school_id,
+            Route.is_active.is_(True),
+            Route.vehicle.isnot(None),
+            Route.vehicle != "",
+        )
+        .order_by(Route.name)
+        .all()
+    )
+    if not routes:
+        return []
+
+    destination_name = db.query(School.name).filter(
+        School.school_id == school_id
+    ).scalar()
+    route_ids = {route.route_id for route in routes}
+    stops_by_route = stops_for_routes(db, route_ids)
+    route_progress_by_stop = {}
+    if trip_date == date.today():
+        for progress in db.query(RouteStopProgress).filter(
+            RouteStopProgress.route_id.in_(route_ids)
+        ).all():
+            route_progress_by_stop[(progress.route_id, progress.stop_id)] = progress
+    roster_pairs = (
+        db.query(RouteStudent, Student)
+        .join(Student, Student.student_id == RouteStudent.student_id)
+        .filter(RouteStudent.route_id.in_(route_ids))
+        .order_by(RouteStudent.route_id, Student.name)
+        .all()
+    )
+    roster_by_route: dict[int, list[dict]] = {}
+    for roster in _enrich_route_students(db, roster_pairs):
+        roster_by_route.setdefault(roster["route_id"], []).append(roster)
+
+    trips = (
+        db.query(Trip)
+        .filter(Trip.school_id == school_id, Trip.route_id.in_(route_ids), Trip.trip_date == trip_date)
+        .all()
+    )
+    trips_by_route_direction = {
+        (trip.route_id, trip.direction): trip for trip in trips
+    }
+    trip_student_rows = (
+        db.query(TripStudent, Student)
+        .join(Student, Student.student_id == TripStudent.student_id)
+        .filter(TripStudent.trip_id.in_([trip.trip_id for trip in trips]))
+        .all()
+    ) if trips else []
+    outcomes_by_trip: dict[int, dict[int, dict]] = {}
+    for outcome, student in trip_student_rows:
+        outcomes_by_trip.setdefault(outcome.trip_id, {})[outcome.student_id] = {
+            "student_name": student.name,
+            "boarding_status": outcome.boarding_status,
+            "boarding_at": outcome.boarding_at,
+            "boarding_stop_id": outcome.boarding_stop_id,
+            "drop_status": outcome.drop_status,
+            "drop_at": outcome.drop_at,
+            "drop_stop_id": outcome.drop_stop_id,
+        }
+
+    result = []
+    for route in routes:
+        grouped_stops = stops_by_route.get(route.route_id, [])
+        route_roster = roster_by_route.get(route.route_id, [])
+        directions = {
+            direction
+            for direction, stop_id_key in (
+                ("pickup", "pickup_stop_id"),
+                ("drop", "drop_stop_id"),
+            )
+            if any(stop.get(stop_id_key) is not None for stop in grouped_stops)
+        }
+        directions.update(
+            trip.direction for trip in trips if trip.route_id == route.route_id
+        )
+
+        for direction in sorted(directions):
+            is_pickup = direction == "pickup"
+            stop_id_key = "pickup_stop_id" if is_pickup else "drop_stop_id"
+            time_key = "pickup_time" if is_pickup else "drop_time"
+            order_key = "pickup_order" if is_pickup else "drop_order"
+            status_key = "boarding_status" if is_pickup else "drop_status"
+            time_value_key = "boarding_at" if is_pickup else "drop_at"
+            recorded_stop_key = "boarding_stop_id" if is_pickup else "drop_stop_id"
+            complete_statuses = {"picked", "did_not_board"} if is_pickup else {
+                "dropped", "drop_not_recorded"
+            }
+            trip = trips_by_route_direction.get((route.route_id, direction))
+            trip_outcomes = outcomes_by_trip.get(trip.trip_id, {}) if trip else {}
+            roster = [
+                student for student in route_roster
+                if student.get(stop_id_key) is not None
+                and (trip is None or student["student_id"] in trip_outcomes)
+            ]
+            selected_stops = sorted(
+                (stop for stop in grouped_stops if stop.get(stop_id_key) is not None),
+                key=lambda stop: (stop.get(order_key) or 0, stop["stop_id"]),
+            )
+
+            stop_rows = []
+            activity_times = []
+            for index, stop in enumerate(selected_stops):
+                assigned = [
+                    student for student in roster
+                    if student.get(stop_id_key) == stop[stop_id_key]
+                ]
+                students_at_stop = []
+                for student in assigned:
+                    outcome = trip_outcomes.get(student["student_id"], {})
+                    activity_status = outcome.get(status_key, "pending")
+                    actual_at = outcome.get(time_value_key)
+                    actual_stop_id = outcome.get(recorded_stop_key)
+                    students_at_stop.append({
+                        "student": student,
+                        "outcome": outcome,
+                        "activity_status": activity_status,
+                        "actual_at": actual_at,
+                        "actual_stop_id": actual_stop_id,
+                    })
+                completed_count = sum(
+                    row["activity_status"] in complete_statuses
+                    for row in students_at_stop
+                )
+                pending_count = len(students_at_stop) - completed_count
+                is_complete = (
+                    bool(trip and trip.status in ("in_progress", "completed"))
+                    if not students_at_stop
+                    else pending_count == 0
+                )
+                actual_times = [
+                    row["actual_at"] for row in students_at_stop if row["actual_at"]
+                ]
+                actual_at = min(actual_times) if actual_times else None
+                route_progress = route_progress_by_stop.get(
+                    (route.route_id, stop[stop_id_key])
+                )
+                if (
+                    route_progress
+                    and route_progress.arrived_at
+                    and (trip is None or trip.started_at is None or route_progress.arrived_at >= trip.started_at)
+                ):
+                    actual_at = min(
+                        [value for value in (actual_at, route_progress.arrived_at) if value]
+                    )
+                if actual_at:
+                    activity_times.append(actual_at)
+                stop_rows.append({
+                    "stop_id": stop[stop_id_key],
+                    "stop_name": stop["stop_name"],
+                    "scheduled_time": stop.get(time_key) or "",
+                    "stop_order": stop.get(order_key) or index + 1,
+                    "status": "completed" if is_complete else "upcoming",
+                    "actual_at": actual_at,
+                    "student_count": len(students_at_stop),
+                    "completed_count": completed_count,
+                    "pending_count": pending_count,
+                })
+
+            completed_stops = sum(stop["status"] == "completed" for stop in stop_rows)
+            if trip and trip.status == "in_progress":
+                pending_indices = [
+                    index for index, stop in enumerate(stop_rows)
+                    if stop["status"] != "completed"
+                ]
+                current_index = pending_indices[0] if pending_indices else None
+                latest_actual = max(activity_times) if activity_times else None
+                if latest_actual:
+                    latest_index = max(
+                        (
+                            index for index, stop in enumerate(stop_rows)
+                            if stop["actual_at"] is not None
+                        ),
+                        key=lambda index: (stop_rows[index]["actual_at"], index),
+                        default=None,
+                    )
+                    if latest_index is not None and stop_rows[latest_index]["status"] != "completed":
+                        current_index = latest_index
+                current_stop = (
+                    stop_rows[current_index]["stop_name"]
+                    if current_index is not None else None
+                )
+                for index, stop in enumerate(stop_rows):
+                    if stop["status"] != "completed":
+                        stop["status"] = "current" if index == current_index else "upcoming"
+            else:
+                current_stop = None
+
+            students = []
+            for student in roster:
+                outcome = trip_outcomes.get(student["student_id"], {})
+                students.append({
+                    "student_id": student["student_id"],
+                    "student_name": outcome.get("student_name") or student["student_name"],
+                    "class_name": student.get("class_name"),
+                    "pickup_route_stop_id": student.get("pickup_stop_id"),
+                    "pickup_stop_name": student.get("pickup_stop_name"),
+                    "drop_route_stop_id": student.get("drop_stop_id"),
+                    "drop_stop_name": student.get("drop_stop_name"),
+                    "boarding_status": outcome.get("boarding_status", "pending"),
+                    "boarding_at": outcome.get("boarding_at"),
+                    "boarding_stop_id": outcome.get("boarding_stop_id"),
+                    "drop_status": outcome.get("drop_status", "pending"),
+                    "drop_at": outcome.get("drop_at"),
+                    "drop_stop_id": outcome.get("drop_stop_id"),
+                })
+
+            scheduled_times = [stop["scheduled_time"] for stop in stop_rows if stop["scheduled_time"]]
+            pending_pickups = sum(
+                student["boarding_status"] == "pending" for student in students
+            )
+            pending_drops = sum(
+                student["drop_status"] == "pending" for student in students
+            )
+            status = trip.status if trip else "scheduled"
+            if trip_date == date.today() and route.status == "Starting Soon":
+                status = "starting_soon"
+            if (
+                trip
+                and trip.status == "in_progress"
+                and trip_date == date.today()
+                and route.last_status_update
+                and (trip.started_at is None or route.last_status_update >= trip.started_at)
+            ):
+                if route.status == "Delayed":
+                    status = "delayed"
+                elif route.status == "At Stop":
+                    status = "at_stop"
+            total_stops = len(stop_rows)
+            last_updated = max(
+                [
+                    value for value in [
+                        trip.started_at if trip else None,
+                        trip.ended_at if trip else None,
+                        trip.cancelled_at if trip else None,
+                        trip.created_at if trip else None,
+                        route.last_status_update if trip_date == date.today() else None,
+                        *activity_times,
+                    ] if value is not None
+                ],
+                default=None,
+            )
+            result.append({
+                "trip_id": trip.trip_id if trip else None,
+                "trip_date": trip_date,
+                "route_id": route.route_id,
+                "route_name": route.name,
+                "destination_name": destination_name,
+                "direction": direction,
+                "status": status,
+                "vehicle": trip.vehicle if trip else route.vehicle,
+                "pilot_id": trip.pilot_id if trip else (
+                    route.pilot.pilot_id if route.pilot is not None else None
+                ),
+                "pilot_name": trip.driver_name if trip else route.driver_name,
+                "scheduled_departure": scheduled_times[0] if scheduled_times else None,
+                "expected_arrival": scheduled_times[-1] if scheduled_times else None,
+                "started_at": trip.started_at if trip else None,
+                "ended_at": trip.ended_at if trip else None,
+                "cancelled_at": trip.cancelled_at if trip else None,
+                "cancellation_reason": trip.cancellation_reason if trip else None,
+                "current_stop": current_stop,
+                "total_stops": total_stops,
+                "completed_stops": completed_stops,
+                "progress_percent": (
+                    round(completed_stops * 100 / total_stops) if total_stops else 0
+                ),
+                "last_updated": last_updated,
+                "total_students": len(students),
+                "picked_up_count": sum(
+                    student["boarding_status"] == "picked" for student in students
+                ),
+                "dropped_count": sum(
+                    student["drop_status"] == "dropped" for student in students
+                ),
+                "pending_pickup_count": pending_pickups,
+                "pending_drop_count": pending_drops,
+                "stops": stop_rows,
+                "students": students,
+            })
+    return result
+
+
 def _trip_students(db: Session, trip_id: int) -> list[dict]:
     """All of a trip's students in one joined query (no per-student N+1)."""
     rows = (
@@ -1779,6 +2065,8 @@ def _authorize_trip(db: Session, trip: Trip, current_user: CurrentUser, allow_pi
     currently-assigned route. Ownership checks BOTH the snapshot pilot_id (who
     was driving when the trip was created) and the live route assignment, so a
     reassigned driver cannot touch an old trip."""
+    if current_user.school_id != trip.school_id:
+        raise ForbiddenError("You can only access journeys belonging to your school")
     if is_school_admin(current_user.role):
         return
     if current_user.role == "pilot" and allow_pilot:
@@ -1800,7 +2088,9 @@ def create_trip(db: Session, school_id: int, current_user, data: dict) -> dict:
     trip_date = data["trip_date"]
     direction = data.get("direction", "pickup")
 
-    if current_user.role not in ("admin", "pilot"):
+    if current_user.school_id != school_id:
+        raise ForbiddenError("You can only create journeys for your school")
+    if not is_school_admin(current_user.role) and current_user.role != "pilot":
         raise ForbiddenError(f"Role '{current_user.role}' cannot create trips")
 
     route = (
@@ -1904,6 +2194,34 @@ def transition_trip(
     if trip is None:
         raise NotFoundError("Trip not found")
     _authorize_trip(db, trip, current_user, allow_pilot=allow_pilot)
+    if target == "completed":
+        status_column = (
+            TripStudent.boarding_status
+            if trip.direction == "pickup"
+            else TripStudent.drop_status
+        )
+        assigned_stop_column = (
+            RouteStudent.pickup_stop_id
+            if trip.direction == "pickup"
+            else RouteStudent.drop_stop_id
+        )
+        pending = (
+            db.query(TripStudent.student_id)
+            .join(
+                RouteStudent,
+                (RouteStudent.route_id == trip.route_id)
+                & (RouteStudent.student_id == TripStudent.student_id),
+            )
+            .filter(
+                TripStudent.trip_id == trip.trip_id,
+                assigned_stop_column.isnot(None),
+                status_column == "pending",
+            )
+            .first()
+        )
+        if pending is not None:
+            activity = "pickup" if trip.direction == "pickup" else "drop"
+            raise AppError(f"Cannot complete trip while required {activity} activities are pending")
     return apply_transition(db, trip, target, current_user.user_id, reason=reason)
 
 
@@ -1952,6 +2270,8 @@ def update_trip_student(
     trip = _get_trip(db, school_id, trip_id)
     if trip is None:
         raise NotFoundError("Trip not found")
+    if current_user.role != "pilot":
+        raise ForbiddenError("Only the assigned Pilot may record student activities")
     _authorize_trip(db, trip, current_user)
     if trip.status != "in_progress":
         raise AppError("Student outcomes can only be recorded while the trip is in progress")
