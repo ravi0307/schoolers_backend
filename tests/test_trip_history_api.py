@@ -15,7 +15,7 @@ media-test convention) with the same bare-import of the transport service.
 import ast
 import sys
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
@@ -31,6 +31,7 @@ from common.models import (
     Route,
     RouteStop,
     RouteStudent,
+    RouteStopProgress,
     School,
     SchoolClass,
     Staff,
@@ -49,6 +50,7 @@ GATEWAY_SOURCE = ROOT / "gateway" / "main.py"
 TRIP_TABLES = [
     "route_students",
     "trip_students",
+    "route_stop_progress",
     "trips",
     "parent_student",
     "students",
@@ -286,7 +288,7 @@ class TripHistoryApiTests(unittest.TestCase):
             ],
         )
 
-    def test_route_roster_fallback_endpoint_allows_parent_admin_and_pilot(self):
+    def test_route_roster_endpoint_does_not_expose_other_children_to_parents(self):
         source = ROUTER_SOURCE.read_text()
         tree = ast.parse(source)
         endpoint = next(
@@ -297,9 +299,139 @@ class TripHistoryApiTests(unittest.TestCase):
         guard_defaults = [ast.unparse(default) for default in endpoint.args.defaults]
 
         self.assertTrue(
-            any("require_role('parent', 'admin', 'pilot')" in default for default in guard_defaults),
-            "route-roster fallback must remain readable by parent, admin, and pilot",
+            any("require_role('admin', 'pilot')" in default for default in guard_defaults),
+            "route rosters must remain restricted to admins and assigned pilots",
         )
+
+    def test_parent_transport_endpoint_is_child_scoped_and_read_only(self):
+        source = ROUTER_SOURCE.read_text()
+        tree = ast.parse(source)
+        endpoint = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "my_child_vehicle_status"
+        )
+        decorators = [ast.unparse(item) for item in endpoint.decorator_list]
+        defaults = [ast.unparse(item) for item in endpoint.args.defaults]
+        self.assertTrue(any("router.get(" in item for item in decorators))
+        self.assertTrue(any("require_role('parent')" in item for item in defaults))
+        self.assertFalse(any("router.post(" in item or "router.patch(" in item for item in decorators))
+
+    def test_parent_cannot_list_school_routes_vehicles_or_other_route_details(self):
+        source = ROUTER_SOURCE.read_text()
+        tree = ast.parse(source)
+        guarded = {
+            "list_routes", "list_vehicles", "get_vehicle", "get_route_journey",
+            "list_stops", "list_route_students",
+        }
+        endpoints = {
+            node.name: [ast.unparse(default) for default in node.args.defaults]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name in guarded
+        }
+        self.assertEqual(set(endpoints), guarded)
+        for name, defaults in endpoints.items():
+            role_guard = next(item for item in defaults if "require_role" in item)
+            self.assertNotIn("'parent'", role_guard, f"{name} must not expose school-wide route data")
+
+    def test_parent_can_read_only_own_child_vehicle_status(self):
+        self.db.add(RouteStudent(
+            route_id=1, student_id=101, status="pending",
+            pickup_stop_id=1, drop_stop_id=2,
+        ))
+        self.db.commit()
+        now = datetime.combine(date.today(), datetime.min.time()).replace(hour=7, minute=20)
+        route = self.db.query(Route).filter(Route.route_id == 1).one()
+        route.status = "At Stop"
+        route.current_stop_id = 1
+        route.last_status_update = now
+        self.db.add(Trip(
+            trip_id=99, school_id=1, route_id=1, trip_date=date.today(),
+            direction="pickup", status="in_progress", pilot_id=1,
+            driver_name="Ramesh", vehicle="KA-01-AB-1234", started_at=now,
+        ))
+        self.db.flush()
+        self.db.add(TripStudent(
+            trip_id=99, student_id=101, boarding_status="picked",
+            boarding_at=now, boarding_stop_id=1, drop_status="pending",
+        ))
+        self.db.add(RouteStopProgress(
+            route_id=1, stop_id=1, trip_id=99, arrived_at=now,
+            pickup_completed_at=now, is_completed=True,
+        ))
+        self.db.commit()
+
+        payload = self.router.my_child_vehicle_status(
+            student_id=101, db=self.db, school_id=1, current_user=self._parent(10)
+        )
+        from services.transport_service.schemas import ParentVehicleStatusRead
+        response = ParentVehicleStatusRead(**payload)
+
+        self.assertEqual(response.student_name, "Aarav Rao")
+        self.assertEqual(response.class_name, "Grade 5")
+        self.assertEqual(response.route_name, "Route A")
+        self.assertEqual(response.status, "At Stop")
+        self.assertEqual(response.current_stop, "Koramangala")
+        self.assertEqual(response.pickup.status, "picked_up")
+        self.assertEqual(response.pickup.actual_at, now)
+        self.assertTrue(response.stops[0].is_child_pickup)
+        self.assertEqual(response.completed_stops, 1)
+        self.assertNotIn("students", response.model_dump())
+        self.assertEqual(response.actual_started_at, now)
+
+    def test_parent_vehicle_status_rejects_another_parents_or_cross_school_child(self):
+        with self.assertRaises(ForbiddenError):
+            self.router.my_child_vehicle_status(
+                student_id=103, db=self.db, school_id=1, current_user=self._parent(10)
+            )
+        with self.assertRaises(ForbiddenError):
+            self.router.my_child_vehicle_status(
+                student_id=201, db=self.db, school_id=1, current_user=self._parent(10)
+            )
+
+    def test_parent_vehicle_status_rejects_mismatched_school_scope(self):
+        with self.assertRaises(ForbiddenError):
+            self.router.my_child_vehicle_status(
+                student_id=101, db=self.db, school_id=2, current_user=self._parent(10)
+            )
+
+    def test_parent_vehicle_status_reports_no_assignment_for_owned_child(self):
+        payload = self.router.my_child_vehicle_status(
+            student_id=104, db=self.db, school_id=1, current_user=self._parent(12)
+        )
+        self.assertFalse(payload["has_transport_assignment"])
+        self.assertEqual(payload["student_name"], "Deepti Nair")
+        self.assertEqual(payload["pickup"]["status"], "pending")
+        self.assertEqual(payload["stops"], [])
+
+    def test_parent_vehicle_status_does_not_reuse_previous_day_stop(self):
+        self.db.add(RouteStudent(
+            route_id=1, student_id=101, status="pending",
+            pickup_stop_id=1, drop_stop_id=2,
+        ))
+        route = self.db.query(Route).filter(Route.route_id == 1).one()
+        route.status = "At Stop"
+        route.current_stop_id = 1
+        route.last_status_update = datetime.combine(
+            date.today() - timedelta(days=1), datetime.min.time()
+        )
+        self.db.add(Trip(
+            trip_id=99, school_id=1, route_id=1, trip_date=date.today(),
+            direction="pickup", status="in_progress", pilot_id=1,
+            driver_name="Ramesh", vehicle="KA-01-AB-1234",
+        ))
+        self.db.add(TripStudent(
+            trip_id=99, student_id=101, boarding_status="pending",
+            drop_status="pending",
+        ))
+        self.db.commit()
+
+        payload = self.router.my_child_vehicle_status(
+            student_id=101, db=self.db, school_id=1, current_user=self._parent(10)
+        )
+
+        self.assertEqual(payload["status"], "Running")
+        self.assertIsNone(payload["current_stop"])
+        self.assertFalse(any(stop["is_current"] for stop in payload["stops"]))
 
     # --- Admin list -------------------------------------------------------
 

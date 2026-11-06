@@ -703,10 +703,15 @@ def _parent_for_student(db: Session, student_id: int) -> Parent | None:
 
 def student_response(db: Session, student: Student) -> dict:
     parent = _parent_for_student(db, student.student_id)
+    class_name = db.query(SchoolClass.name).filter(
+        SchoolClass.class_id == student.class_id,
+        SchoolClass.school_id == student.school_id,
+    ).scalar()
     return {
         "student_id": student.student_id,
         "school_id": student.school_id,
         "class_id": student.class_id,
+        "class_name": class_name,
         "admission_no": student.admission_no,
         "roll_number": student.roll_number,
         "name": student.name,

@@ -1387,6 +1387,265 @@ def list_children_pickdrop(db: Session, school_id: int, parent_id: int) -> list[
     return result
 
 
+def get_parent_vehicle_status(
+    db: Session, school_id: int, parent_id: int | None, student_id: int,
+) -> dict:
+    """Return one linked child's transport view without exposing route rosters."""
+    if parent_id is None:
+        raise ForbiddenError("User is not linked to a parent account")
+    owned = (
+        db.query(ParentStudent.student_id)
+        .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+        .filter(
+            ParentStudent.parent_id == parent_id,
+            ParentStudent.student_id == student_id,
+            Parent.school_id == school_id,
+        )
+        .first()
+    )
+    student = (
+        db.query(Student)
+        .filter(
+            Student.student_id == student_id,
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+        )
+        .first()
+    )
+    if owned is None or student is None:
+        raise ForbiddenError("You do not have access to this student's transport status")
+
+    class_name = db.query(SchoolClass.name).filter(
+        SchoolClass.class_id == student.class_id,
+        SchoolClass.school_id == school_id,
+    ).scalar()
+    today = date.today()
+    result = {
+        "student_id": student.student_id,
+        "student_name": student.name,
+        "class_name": class_name,
+        "journey_date": today,
+        "has_transport_assignment": False,
+        "status": None,
+        "pickup": {
+            "status": "pending", "journey_date": today,
+        },
+        "drop": {
+            "status": "pending", "journey_date": today,
+        },
+        "stops": [],
+    }
+
+    assignment = (
+        db.query(RouteStudent, Route)
+        .join(Route, Route.route_id == RouteStudent.route_id)
+        .filter(
+            RouteStudent.student_id == student_id,
+            Route.school_id == school_id,
+            Route.is_active.is_(True),
+        )
+        .first()
+    )
+    if assignment is None:
+        return result
+
+    route_student, route = assignment
+    result.update({
+        "has_transport_assignment": True,
+        "route_id": route.route_id,
+        "route_name": route.name,
+        "vehicle": route.vehicle,
+        "status": (
+            route.status
+            if route.last_status_update and route.last_status_update.date() == today
+            else "Scheduled"
+        ),
+        "current_stop_id": (
+            route.current_stop_id
+            if route.last_status_update and route.last_status_update.date() == today
+            else None
+        ),
+        "last_updated": (
+            route.last_status_update
+            if route.last_status_update and route.last_status_update.date() == today
+            else None
+        ),
+    })
+    driver = (
+        db.query(Pilot, Staff)
+        .join(Staff, Staff.staff_id == Pilot.staff_id)
+        .filter(
+            Pilot.route_id == route.route_id,
+            Pilot.is_active.is_(True),
+            Staff.is_active.is_(True),
+        )
+        .first()
+    )
+    result["pilot_name"] = driver[1].name if driver else None
+
+    stops = (
+        db.query(RouteStop)
+        .filter(RouteStop.route_id == route.route_id)
+        .order_by(RouteStop.stop_order, RouteStop.stop_id)
+        .all()
+    )
+    stop_by_id = {stop.stop_id: stop for stop in stops}
+    progress_by_stop = {
+        progress.stop_id: progress
+        for progress in db.query(RouteStopProgress)
+        .filter(RouteStopProgress.route_id == route.route_id)
+        .all()
+        if any(
+            timestamp is not None and timestamp.date() == today
+            for timestamp in (
+                progress.arrived_at,
+                progress.pickup_completed_at,
+                progress.drop_completed_at,
+            )
+        )
+    }
+    grouped = _group_stops_by_name(stops)
+    stop_rows = []
+    for stop in grouped:
+        ids = [stop["pickup_stop_id"], stop["drop_stop_id"]]
+        progress = [progress_by_stop[sid] for sid in ids if sid in progress_by_stop]
+        stop_rows.append({
+            "stop_id": stop["stop_id"],
+            "stop_name": stop["stop_name"],
+            "stop_order": min(
+                order for order in (stop["pickup_order"], stop["drop_order"])
+                if order is not None
+            ) if stop["pickup_order"] is not None or stop["drop_order"] is not None else 0,
+            "pickup_time": stop["pickup_time"],
+            "drop_time": stop["drop_time"],
+            "arrived_at": max(
+                (item.arrived_at for item in progress if item.arrived_at is not None),
+                default=None,
+            ),
+            "pickup_completed_at": max(
+                (item.pickup_completed_at for item in progress if item.pickup_completed_at is not None),
+                default=None,
+            ),
+            "drop_completed_at": max(
+                (item.drop_completed_at for item in progress if item.drop_completed_at is not None),
+                default=None,
+            ),
+            "is_current": (
+                result["current_stop_id"] is not None
+                and result["current_stop_id"] in ids
+            ),
+            "is_completed": any(item.is_completed for item in progress),
+            "is_child_pickup": (
+                route_student.pickup_stop_id is not None
+                and route_student.pickup_stop_id in ids
+            ),
+            "is_child_drop": (
+                route_student.drop_stop_id is not None
+                and route_student.drop_stop_id in ids
+            ),
+        })
+    stop_rows.sort(key=lambda item: (item["stop_order"], item["stop_id"]))
+    result["stops"] = stop_rows
+    completed = sum(1 for stop in stop_rows if stop["is_completed"])
+    result["total_stops"] = len(stop_rows)
+    result["completed_stops"] = completed
+    result["progress_percent"] = round(completed / len(stop_rows) * 100) if stop_rows else 0
+    current = stop_by_id.get(result["current_stop_id"])
+    result["current_stop"] = current.name if current else None
+    first_stop = next((stop for stop in stops if stop.stop_type == "pickup"), None)
+    final_stop = max(stops, key=lambda stop: stop.stop_order, default=None)
+    result["scheduled_departure"] = first_stop.stop_time if first_stop else None
+    result["expected_arrival"] = final_stop.stop_time if final_stop else None
+    pickup_stop = stop_by_id.get(route_student.pickup_stop_id)
+    drop_stop = stop_by_id.get(route_student.drop_stop_id)
+    pickup_trip = None
+    drop_trip = None
+    trips = (
+        db.query(Trip, TripStudent)
+        .join(TripStudent, TripStudent.trip_id == Trip.trip_id)
+        .filter(
+            Trip.school_id == school_id,
+            Trip.route_id == route.route_id,
+            Trip.trip_date == today,
+            TripStudent.student_id == student_id,
+        )
+        .all()
+    )
+    for trip, trip_student in trips:
+        if trip.direction == "pickup":
+            pickup_trip = (trip, trip_student)
+        elif trip.direction == "drop":
+            drop_trip = (trip, trip_student)
+    current_pair = max(
+        (pair for pair in (pickup_trip, drop_trip) if pair),
+        key=lambda pair: (
+            {"in_progress": 3, "scheduled": 2, "completed": 1, "cancelled": 0}.get(pair[0].status, -1),
+            pair[0].trip_id,
+        ),
+        default=None,
+    )
+    current_trip = current_pair[0] if current_pair else None
+    if current_trip:
+        result["status"] = {
+            "scheduled": "Scheduled",
+            "in_progress": (
+                result["status"]
+                if result["status"] in {"Starting Soon", "Delayed", "At Stop"}
+                else "Running"
+            ),
+            "completed": "Completed",
+            "cancelled": "Cancelled",
+        }.get(current_trip.status, result["status"])
+
+    def activity(stop, pair, direction):
+        trip, outcome = pair if pair else (None, None)
+        status = "pending"
+        actual_at = None
+        stop_id = stop.stop_id if stop else None
+        if trip is not None and trip.status == "cancelled":
+            status = "cancelled"
+        elif outcome is not None and direction == "pickup":
+            stop_id = outcome.boarding_stop_id or stop_id
+            actual_at = outcome.boarding_at
+            status = {
+                "picked": "picked_up",
+                "did_not_board": "missed",
+            }.get(outcome.boarding_status, "pending")
+        elif outcome is not None:
+            stop_id = outcome.drop_stop_id or stop_id
+            actual_at = outcome.drop_at
+            status = {
+                "dropped": "dropped",
+                "drop_not_recorded": "missed",
+            }.get(outcome.drop_status, "pending")
+        activity_stop = stop_by_id.get(stop_id)
+        return {
+            "stop_id": stop_id,
+            "stop_name": activity_stop.name if activity_stop else None,
+            "scheduled_time": stop.stop_time if stop else None,
+            "actual_at": actual_at,
+            "status": status,
+            "journey_date": trip.trip_date if trip else today,
+        }
+
+    result["pickup"] = activity(pickup_stop, pickup_trip, "pickup")
+    result["drop"] = activity(drop_stop, drop_trip, "drop")
+    result["actual_started_at"] = current_trip.started_at if current_trip else None
+    result["actual_completed_at"] = current_trip.ended_at if current_trip else None
+    event_times = [
+        result["last_updated"],
+        result["pickup"]["actual_at"],
+        result["drop"]["actual_at"],
+        *(
+            timestamp
+            for progress in progress_by_stop.values()
+            for timestamp in (progress.arrived_at, progress.pickup_completed_at, progress.drop_completed_at)
+        ),
+    ]
+    result["last_updated"] = max((value for value in event_times if value), default=None)
+    return result
+
+
 def _trip_summary_row(trip: Trip, route: Route) -> dict:
     """Common trip-row shape shared by admin, pilot and parent responses."""
     return {
