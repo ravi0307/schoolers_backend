@@ -14,13 +14,17 @@ from sqlalchemy.orm import sessionmaker
 from common.audit import set_current_actor
 from common.dependencies import CurrentUser
 from common.exceptions import ConflictError, NotFoundError
-from common.models import Base, LeaveRequest, School
+from common.models import Base, LeaveRequest, School, Staff, User
 from services.leave_service.schemas import LeaveRequestReview
 
 ROOT = Path(__file__).resolve().parent.parent
 _ENGINES = []
 
-LEAVE_TABLES = [t for t in Base.metadata.sorted_tables if t.name in ("schools", "leave_requests")]
+LEAVE_TABLES = [
+    t
+    for t in Base.metadata.sorted_tables
+    if t.name in ("schools", "leave_requests", "users", "staff", "parents")
+]
 
 
 def seed(db):
@@ -239,6 +243,71 @@ class LeaveReviewRepositoryTests(unittest.TestCase):
         repo.set_status(self.session, row, "Approved", remark="Cover arranged")
         rows = {r.leave_id: r for r in repo.list_for_school(self.session, 1)}
         self.assertEqual(rows[row.leave_id].review_remark, "Cover arranged")
+
+    def test_review_exposes_actual_reviewer_name_and_timestamp(self):
+        repo = self._repo()
+        self.session.add(
+            Staff(
+                staff_id=501,
+                school_id=1,
+                name="Meera Nair",
+                role="Admin",
+                person_type="admin",
+            )
+        )
+        self.session.add(
+            User(
+                user_id=901,
+                school_id=1,
+                role="admin",
+                username="meera.nair",
+                password_hash="x",
+                linked_person_id=501,
+            )
+        )
+        self.session.commit()
+        row = make_request(self.session)
+        set_current_actor(901)
+        try:
+            out = repo.set_status(self.session, row, "Approved", remark="Cover arranged")
+        finally:
+            set_current_actor(None)
+
+        self.assertEqual(out.reviewed_by, "Meera Nair")
+        self.assertIsNotNone(out.reviewed_at)
+
+        listed = {r.leave_id: r for r in repo.list_for_school(self.session, 1)}
+        self.assertEqual(listed[row.leave_id].reviewed_by, "Meera Nair")
+        self.assertEqual(listed[row.leave_id].reviewed_at, out.reviewed_at)
+
+    def test_admin_account_without_linked_person_uses_username(self):
+        repo = self._repo()
+        self.session.add(
+            User(
+                user_id=902,
+                school_id=1,
+                role="admin",
+                username="blue.horizon",
+                password_hash="x",
+                linked_person_id=None,
+            )
+        )
+        self.session.commit()
+        row = make_request(self.session)
+        set_current_actor(902)
+        try:
+            out = repo.set_status(self.session, row, "Rejected", remark="Exams week")
+        finally:
+            set_current_actor(None)
+
+        self.assertEqual(out.reviewed_by, "blue.horizon")
+
+    def test_rows_without_an_audit_actor_keep_reviewer_blank(self):
+        repo = self._repo()
+        row = make_request(self.session, status="Approved", review_remark="Seeded")
+        listed = {r.leave_id: r for r in repo.list_for_school(self.session, 1)}
+        self.assertIsNone(listed[row.leave_id].reviewed_by)
+        self.assertIsNone(listed[row.leave_id].reviewed_at)
 
 
 class LeaveReviewContractTests(unittest.TestCase):

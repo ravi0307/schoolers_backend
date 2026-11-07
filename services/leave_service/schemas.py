@@ -24,6 +24,8 @@ class LeaveRequestRead(BaseModel):
     reason: str | None
     status: str
     created_at: datetime | None = None
+    reviewed_at: datetime | None = None
+    reviewed_by: str | None = None
     review_remark: str | None = None
 
     class Config:

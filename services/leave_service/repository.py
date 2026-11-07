@@ -1,7 +1,7 @@
 from sqlalchemy.orm import Session
 
 from common.audit import bulk_modified_columns
-from common.models import LeaveRequest, ParentStudent, Staff, Student
+from common.models import LeaveRequest, Parent, ParentStudent, Staff, Student, User
 from common.exceptions import ConflictError
 
 
@@ -10,6 +10,46 @@ _REVIEW_TRANSITIONS = {
     "Approved": set(),
     "Rejected": set(),
 }
+
+
+def _reviewer_names(db: Session, user_ids: set[int]) -> dict[int, str]:
+    """Resolve a display name for each audit actor id.
+
+    The users table stores no name of its own, so prefer the linked staff or
+    parent row and fall back to the username. Accounts with no linked person
+    (for example the school's own admin login) legitimately resolve to their
+    username.
+    """
+    if not user_ids:
+        return {}
+    names: dict[int, str] = {}
+    for user in db.query(User).filter(User.user_id.in_(user_ids)).all():
+        name = None
+        if user.linked_person_id is not None:
+            if user.role == "parent":
+                row = db.query(Parent.name).filter(Parent.parent_id == user.linked_person_id).first()
+            else:
+                row = db.query(Staff.name).filter(Staff.staff_id == user.linked_person_id).first()
+            if row:
+                name = row[0]
+        names[user.user_id] = name or user.username
+    return names
+
+
+def _attach_reviewer_info(db: Session, leaves: list[LeaveRequest]) -> list[LeaveRequest]:
+    """Add response-only reviewer fields from the audit columns.
+
+    ``modified_by`` / ``modified_at`` are stamped by the audit layer on the
+    approve/reject update. Historical rows written directly by the seed have
+    no actor, so they stay NULL instead of inventing a reviewer.
+    """
+    actor_ids = {leave.modified_by for leave in leaves if leave.modified_by is not None}
+    names = _reviewer_names(db, actor_ids)
+    for leave in leaves:
+        name = names.get(leave.modified_by) if leave.modified_by is not None else None
+        leave.reviewed_by = name
+        leave.reviewed_at = leave.modified_at if name else None
+    return leaves
 
 
 def create(db: Session, school_id: int, data: dict) -> LeaveRequest:
@@ -24,7 +64,8 @@ def list_for_school(db: Session, school_id: int, status: str | None = None) -> l
     q = db.query(LeaveRequest).filter(LeaveRequest.school_id == school_id, LeaveRequest.is_active.is_(True))
     if status:
         q = q.filter(LeaveRequest.status == status)
-    return q.order_by(LeaveRequest.created_at.desc()).all()
+    rows = q.order_by(LeaveRequest.created_at.desc()).all()
+    return _attach_reviewer_info(db, rows)
 
 
 def list_for_requester_names(
@@ -129,4 +170,4 @@ def set_status(
 
     db.commit()
     db.refresh(leave)
-    return leave
+    return _attach_reviewer_info(db, [leave])[0]
