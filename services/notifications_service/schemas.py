@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel
 
 
@@ -12,6 +13,7 @@ class NotificationRead(BaseModel):
     type: str
     message: str
     status: str
+    sent_at: datetime | None = None
     email_recipients: list[str] = []
 
     class Config:
@@ -26,5 +28,6 @@ class NotificationRead(BaseModel):
             type=notification.type,
             message=notification.message,
             status=notification.status,
+            sent_at=notification.sent_at,
             email_recipients=recipients,
         )
