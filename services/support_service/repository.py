@@ -61,6 +61,7 @@ def _summary_dict(ticket: SupportTicket, school_name: str | None, message_count:
         "created_by": ticket.created_by,
         "created_by_name": ticket.created_by_name,
         "subject": ticket.subject,
+        "category": ticket.category,
         "status": ticket.status,
         "created_at": ticket.created_at,
         "updated_at": ticket.modified_at,
@@ -76,6 +77,7 @@ def create_ticket(db: Session, current_user, data: dict) -> SupportTicket:
         created_by=current_user.user_id,
         created_by_name=name,
         subject=data["subject"],
+        category=data.get("category"),
         status="Open",
     )
     db.add(ticket)
@@ -100,8 +102,9 @@ def list_tickets(
     db: Session,
     status: str | None = None,
     school_id: int | None = None,
+    category: str | None = None,
 ) -> list[dict]:
-    """Newest-first tickets, optionally narrowed by status and/or school."""
+    """Newest-first tickets, optionally narrowed by status, school, or category."""
     count_sq = (
         db.query(func.count(SupportTicketMessage.message_id))
         .filter(SupportTicketMessage.ticket_id == SupportTicket.ticket_id)
@@ -116,6 +119,8 @@ def list_tickets(
         q = q.filter(SupportTicket.status == status)
     if school_id is not None:
         q = q.filter(SupportTicket.school_id == school_id)
+    if category:
+        q = q.filter(SupportTicket.category == category)
     rows = q.order_by(SupportTicket.created_at.desc(), SupportTicket.ticket_id.desc()).all()
     return [_summary_dict(ticket, name, count) for ticket, name, count in rows]
 

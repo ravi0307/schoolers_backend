@@ -1266,6 +1266,7 @@ class SupportTicket(AuditColumnsMixin, Base):
     created_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     created_by_name = Column(String(100), nullable=False)
     subject = Column(String(200), nullable=False)
+    category = Column(String(60), nullable=True)
     status = Column(String(20), nullable=False, default="Open", server_default="Open")
     created_at = Column(DateTime, server_default=func.now())
 

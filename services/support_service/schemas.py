@@ -17,6 +17,7 @@ class SupportTicketCreate(BaseModel):
     """Opening a ticket: a subject, the issue itself, and any screenshots/docs."""
 
     subject: str = Field(min_length=3, max_length=200)
+    category: str | None = None
     body: str = Field(min_length=1)
     attachments: list[str] = Field(default_factory=list)
 
@@ -80,6 +81,7 @@ class SupportTicketRead(BaseModel):
     created_by: int | None
     created_by_name: str
     subject: str
+    category: str | None
     status: str
     created_at: datetime | None
     updated_at: datetime | None
