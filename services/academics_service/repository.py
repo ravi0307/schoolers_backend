@@ -118,10 +118,21 @@ def subject_name_taken(db: Session, school_id: int, name: str, exclude_id: int |
     return query.first() is not None
 
 
-def create_subject(db: Session, school_id: int, name: str) -> Subject:
+def create_subject(
+    db: Session,
+    school_id: int,
+    name: str,
+    code: str | None = None,
+    description: str | None = None,
+) -> Subject:
     if subject_name_taken(db, school_id, name):
         raise ConflictError("A subject with this name already exists for this school")
-    subject = Subject(school_id=school_id, name=name)
+    subject = Subject(
+        school_id=school_id,
+        name=name,
+        code=code,
+        description=description,
+    )
     db.add(subject)
     db.commit()
     db.refresh(subject)
@@ -132,7 +143,12 @@ def update_subject(db: Session, subject: Subject, data: dict) -> Subject:
     name = data.get("name")
     if name and subject_name_taken(db, subject.school_id, name, exclude_id=subject.subject_id):
         raise ConflictError("A subject with this name already exists for this school")
-    subject.name = name
+    if name is not None:
+        subject.name = name
+    if "code" in data:
+        subject.code = data["code"]
+    if "description" in data:
+        subject.description = data["description"]
     db.commit()
     db.refresh(subject)
     return subject

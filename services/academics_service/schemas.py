@@ -17,22 +17,68 @@ def _clean_subject_name(value: str) -> str:
     return name
 
 
+def _clean_subject_code(value: str | None) -> str | None:
+    if value is None:
+        return None
+    code = value.strip().upper()
+    if not code:
+        return None
+    if len(code) > 20:
+        raise ValueError("Subject code must be 20 characters or fewer")
+    return code
+
+
+def _clean_subject_description(value: str | None) -> str | None:
+    if value is None:
+        return None
+    desc = value.strip()
+    if not desc:
+        return None
+    if len(desc) > 200:
+        raise ValueError("Subject description must be 200 characters or fewer")
+    return desc
+
+
 class SubjectCreate(BaseModel):
     name: str
+    code: str | None = None
+    description: str | None = None
 
     @field_validator("name")
     @classmethod
     def normalize_name(cls, value: str) -> str:
         return _clean_subject_name(value)
+
+    @field_validator("code")
+    @classmethod
+    def normalize_code(cls, value: str | None) -> str | None:
+        return _clean_subject_code(value)
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str | None) -> str | None:
+        return _clean_subject_description(value)
 
 
 class SubjectUpdate(BaseModel):
-    name: str
+    name: str | None = None
+    code: str | None = None
+    description: str | None = None
 
     @field_validator("name")
     @classmethod
     def normalize_name(cls, value: str) -> str:
         return _clean_subject_name(value)
+
+    @field_validator("code")
+    @classmethod
+    def normalize_code(cls, value: str | None) -> str | None:
+        return _clean_subject_code(value)
+
+    @field_validator("description")
+    @classmethod
+    def normalize_description(cls, value: str | None) -> str | None:
+        return _clean_subject_description(value)
 
 
 class ClassCreate(BaseModel):
@@ -74,6 +120,8 @@ class SubjectRead(BaseModel):
     subject_id: int
     school_id: int
     name: str
+    code: str | None = None
+    description: str | None = None
     is_active: bool
     classes_assigned: int = 0
 

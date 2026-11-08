@@ -89,7 +89,7 @@ def create_subject(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
-    return repo.create_subject(db, school_id, payload.name)
+    return repo.create_subject(db, school_id, payload.name, payload.code, payload.description)
 
 
 @router.patch("/subjects/{subject_id}", response_model=SubjectRead)
