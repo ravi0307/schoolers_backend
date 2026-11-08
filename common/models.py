@@ -97,6 +97,8 @@ class Subject(AuditColumnsMixin, Base):
     subject_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     name = Column(String(40), nullable=False)
+    code = Column(String(20), nullable=True)
+    description = Column(String(200), nullable=True)
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
     __table_args__ = (UniqueConstraint("school_id", "name"),)

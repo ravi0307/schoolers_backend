@@ -82,9 +82,24 @@ def delete_class(db: Session, cls: SchoolClass) -> None:
 
 
 def list_subjects(db: Session, school_id: int) -> list[Subject]:
-    return db.query(Subject).filter(
-        Subject.school_id == school_id
-    ).order_by(Subject.is_active.desc(), Subject.name).all()
+    # Count how many active classes each subject is offered in (classes_assigned
+    # is a computed, non-stored field exposed on SubjectRead).
+    class_counts = dict(
+        db.query(ClassSubject.subject_id, func.count(ClassSubject.class_id))
+        .join(SchoolClass, SchoolClass.class_id == ClassSubject.class_id)
+        .filter(SchoolClass.is_active.is_(True))
+        .group_by(ClassSubject.subject_id)
+        .all()
+    )
+    rows = (
+        db.query(Subject)
+        .filter(Subject.school_id == school_id)
+        .order_by(Subject.is_active.desc(), Subject.name)
+        .all()
+    )
+    for subject in rows:
+        subject.classes_assigned = class_counts.get(subject.subject_id, 0)
+    return rows
 
 
 def get_subject(db: Session, school_id: int, subject_id: int) -> Subject | None:
@@ -103,10 +118,21 @@ def subject_name_taken(db: Session, school_id: int, name: str, exclude_id: int |
     return query.first() is not None
 
 
-def create_subject(db: Session, school_id: int, name: str) -> Subject:
+def create_subject(
+    db: Session,
+    school_id: int,
+    name: str,
+    code: str | None = None,
+    description: str | None = None,
+) -> Subject:
     if subject_name_taken(db, school_id, name):
         raise ConflictError("A subject with this name already exists for this school")
-    subject = Subject(school_id=school_id, name=name)
+    subject = Subject(
+        school_id=school_id,
+        name=name,
+        code=code,
+        description=description,
+    )
     db.add(subject)
     db.commit()
     db.refresh(subject)
@@ -117,7 +143,12 @@ def update_subject(db: Session, subject: Subject, data: dict) -> Subject:
     name = data.get("name")
     if name and subject_name_taken(db, subject.school_id, name, exclude_id=subject.subject_id):
         raise ConflictError("A subject with this name already exists for this school")
-    subject.name = name
+    if name is not None:
+        subject.name = name
+    if "code" in data:
+        subject.code = data["code"]
+    if "description" in data:
+        subject.description = data["description"]
     db.commit()
     db.refresh(subject)
     return subject

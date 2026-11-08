@@ -22,6 +22,8 @@ import services.academics_service.repository as academics_repo
 
 TABLES = [
     "subjects",
+    "classes",
+    "class_subjects",
     "timetable_entries",
     "marks",
     "teacher_class_subjects",
