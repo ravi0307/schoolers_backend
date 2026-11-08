@@ -31,7 +31,6 @@ ALLOWED_DOCUMENT_TYPES = {
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
     "image/jpeg": ".jpg",
     "image/png": ".png",
-    "application/octet-stream": ".bin",
 }
 
 ALLOWED_VIDEO_TYPES = {
