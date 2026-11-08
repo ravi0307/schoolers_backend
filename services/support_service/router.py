@@ -43,15 +43,16 @@ def list_tickets(
         default=None,
         description="Master-only: narrow the inbox to one school.",
     ),
+    category: str | None = Query(default=None, description="Filter by ticket category."),
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("admin", "master")),
 ):
     """The caller's queue: an admin's own school, or every school for master-like."""
     if is_master_like(current_user.role):
-        return repo.list_tickets(db, status=status, school_id=school_id)
+        return repo.list_tickets(db, status=status, school_id=school_id, category=category)
     if current_user.school_id is None:
         return []
-    return repo.list_tickets(db, status=status, school_id=current_user.school_id)
+    return repo.list_tickets(db, status=status, school_id=current_user.school_id, category=category)
 
 
 @router.get("/tickets/{ticket_id}", response_model=SupportTicketDetail)
