@@ -82,9 +82,24 @@ def delete_class(db: Session, cls: SchoolClass) -> None:
 
 
 def list_subjects(db: Session, school_id: int) -> list[Subject]:
-    return db.query(Subject).filter(
-        Subject.school_id == school_id
-    ).order_by(Subject.is_active.desc(), Subject.name).all()
+    # Count how many active classes each subject is offered in (classes_assigned
+    # is a computed, non-stored field exposed on SubjectRead).
+    class_counts = dict(
+        db.query(ClassSubject.subject_id, func.count(ClassSubject.class_id))
+        .join(SchoolClass, SchoolClass.class_id == ClassSubject.class_id)
+        .filter(SchoolClass.is_active.is_(True))
+        .group_by(ClassSubject.subject_id)
+        .all()
+    )
+    rows = (
+        db.query(Subject)
+        .filter(Subject.school_id == school_id)
+        .order_by(Subject.is_active.desc(), Subject.name)
+        .all()
+    )
+    for subject in rows:
+        subject.classes_assigned = class_counts.get(subject.subject_id, 0)
+    return rows
 
 
 def get_subject(db: Session, school_id: int, subject_id: int) -> Subject | None:

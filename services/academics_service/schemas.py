@@ -75,6 +75,7 @@ class SubjectRead(BaseModel):
     school_id: int
     name: str
     is_active: bool
+    classes_assigned: int = 0
 
     class Config:
         from_attributes = True
