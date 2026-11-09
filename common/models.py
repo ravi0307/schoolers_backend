@@ -1140,7 +1140,7 @@ class WebsiteVersion(AuditColumnsMixin, Base):
     version_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     version_number = Column(Integer, nullable=False)
-    content = Column(JSONB, nullable=False)
+    content = Column(JSON, nullable=False)
     published_at = Column(DateTime, server_default=func.now(), nullable=False)
 
     __table_args__ = (
