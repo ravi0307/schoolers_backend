@@ -1113,6 +1113,40 @@ class WebsiteQuery(AuditColumnsMixin, Base):
     email = Column(String(254), nullable=False)
     message = Column(Text, nullable=False)
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    # Admin review state for the contact-form workflow. 'open' until the
+    # school responds (then 'responded') or marks it done ('resolved'); the
+    # school's reply text lives alongside so the admin list can show it.
+    review_status = Column(String(12), nullable=False, default="open", server_default="open")
+    response_body = Column(Text)
+    responded_at = Column(DateTime)
+
+    __table_args__ = (
+        CheckConstraint("review_status IN ('open', 'responded', 'resolved')"),
+        Index("ix_website_queries_school_status", "school_id", "review_status"),
+    )
+
+
+class WebsiteVersion(AuditColumnsMixin, Base):
+    """Immutable snapshot of a school website at the moment of publication.
+
+    The builder's working draft lives on `website_builder_sites.draft`; every
+    `POST /builder/publish` freezes the current draft into its own numbered
+    row here. Versions are numbered per school (1, 2, 3, ...) in deploy order,
+    so the admin "version history" panel can list, preview and restore
+    deployments server-side instead of in per-browser localStorage.
+    """
+    __tablename__ = "website_versions"
+
+    version_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    version_number = Column(Integer, nullable=False)
+    content = Column(JSONB, nullable=False)
+    published_at = Column(DateTime, server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "version_number"),
+        Index("ix_website_versions_school_number", "school_id", "version_number"),
+    )
 
 
 # ============================================================================

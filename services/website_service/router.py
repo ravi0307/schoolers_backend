@@ -1,4 +1,6 @@
 import re
+from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, UploadFile
 from fastapi.responses import FileResponse
@@ -9,9 +11,9 @@ from common.database import get_db
 from common.dependencies import CurrentUser, require_role, require_school_scope
 from common.exceptions import AppError, NotFoundError
 from common.storage import (
+    ALLOWED_IMAGE_TYPES,
+    get_upload_dir,
     media_type_for_filename,
-    resolve_upload_path,
-    save_image,
 )
 import repository as repo
 from schemas import (
@@ -20,6 +22,9 @@ from schemas import (
     WebsiteBuilderState,
     WebsiteQueryCreate,
     WebsiteQueryRead,
+    WebsiteQueryResponseRequest,
+    WebsiteVersionList,
+    WebsiteVersionRead,
 )
 
 router = APIRouter(prefix="/website", tags=["website-builder"])
@@ -32,6 +37,19 @@ WEBSITE_IMAGE_TYPES = {
     "image/webp": b"RIFF",
 }
 WEBSITE_ASSET_NAME = re.compile(r"website_\d+_\d{8}_\d{6}_\d+\.(?:jpg|png|gif|webp)")
+WEBSITE_ASSET_DIR = "website-assets"
+
+
+def _website_asset_dir() -> Path:
+    """Directory holding images uploaded from the website builder.
+
+    Builder images are referenced by the public site, so they live outside the
+    per-school category layout and are served by filename only. The school id is
+    embedded in the filename for traceability and collision safety.
+    """
+    directory = get_upload_dir() / WEBSITE_ASSET_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
 
 
 def _site_state(site) -> WebsiteBuilderState:
@@ -50,6 +68,7 @@ def _published_response(site) -> PublishedWebsite:
         school_name=content["school_name"],
         canvas_size=content["canvas_size"],
         canvas_background=content.get("canvas_background", "#ffffff"),
+        settings=content.get("settings", {}),
         nodes=content["nodes"],
         testimonials=content["testimonials"],
         published_at=site.published_at,
@@ -87,6 +106,9 @@ def publish_builder(
     site = repo.publish_site(db, school_id)
     if site is None:
         raise NotFoundError("Save a website draft before publishing")
+    # Every publish freezes the draft into a numbered, immutable version so
+    # the admin history panel is server-side and shared across browsers.
+    repo.record_version(db, school_id, site.draft)
     return _published_response(site)
 
 
@@ -105,29 +127,83 @@ async def upload_builder_asset(
         raise AppError("Image must be 5 MB or smaller")
     if not _matches_image_signature(content_type, data, signature):
         raise AppError("The uploaded file does not match its image type")
-    try:
-        filename = save_image(data, content_type, filename_prefix=f"website_{school_id}")
-    except ValueError as exc:
-        raise AppError(str(exc)) from exc
+    extension = ALLOWED_IMAGE_TYPES.get(content_type)
+    if extension is None:
+        raise AppError("Only JPEG, PNG, GIF, and WebP images are allowed")
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"website_{school_id}_{timestamp}{extension}"
+    (_website_asset_dir() / filename).write_bytes(data)
     return {"url": f"/api/v1/website/builder/assets/{filename}"}
 
 @router.get("/queries", response_model=list[WebsiteQueryRead])
 def get_website_queries(
+    status: str | None = None,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
-    return repo.list_website_queries(db, school_id)
+    return repo.list_website_queries_by_status(db, school_id, status)
+
+
+@router.patch("/queries/{query_id}/status", response_model=WebsiteQueryRead)
+def respond_to_website_query(
+    query_id: int,
+    payload: WebsiteQueryResponseRequest,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    query = repo.respond_to_website_query(db, school_id, query_id, payload.status, payload.response)
+    if query is None:
+        raise NotFoundError("Website query not found for this school")
+    return query
+
+
+@router.get("/testimonials", response_model=list[dict])
+def get_testimonials(
+    status: str = "live",
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    if status not in {"live", "pending", "rejected"}:
+        raise NotFoundError("Unknown testimonial status")
+    return repo.list_testimonials(db, school_id, status)
+
+
+@router.get("/versions", response_model=WebsiteVersionList)
+def list_website_versions(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    versions = [
+        WebsiteVersionRead(
+            version_number=version.version_number,
+            content=version.content,
+            published_at=version.published_at,
+            modified_at=version.modified_at,
+        )
+        for version in repo.list_versions(db, school_id)
+    ]
+    site = repo.get_site(db, school_id)
+    active_number = None
+    if site is not None and site.published:
+        active_number = versions[0].version_number if versions else None
+    return WebsiteVersionList(
+        versions=versions,
+        active_version_number=active_number,
+        current_published_at=site.published_at if site else None,
+    )
 
 
 @router.get("/builder/assets/{filename}")
 def serve_builder_asset(filename: str):
     if not WEBSITE_ASSET_NAME.fullmatch(filename):
         raise NotFoundError("Image not found")
-    try:
-        path = resolve_upload_path(filename)
-    except FileNotFoundError:
-        raise NotFoundError("Image not found") from None
+    path = _website_asset_dir() / filename
+    if not path.is_file():
+        raise NotFoundError("Image not found")
     return FileResponse(path, media_type=media_type_for_filename(filename))
 
 
