@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -28,11 +28,14 @@ router = APIRouter(tags=["academics"])
 # ---- Classes ----
 @router.get("/classes", response_model=list[ClassRead])
 def list_classes(
+    search: str | None = Query(default=None),
+    teacher_id: int | None = Query(default=None),
+    sort_by: str = Query(default="name"),
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin", "staff")),
 ):
-    return repo.list_classes(db, school_id)
+    return repo.list_classes(db, school_id, search=search, teacher_id=teacher_id, sort_by=sort_by)
 
 
 @router.post("/classes", response_model=ClassRead, status_code=201)

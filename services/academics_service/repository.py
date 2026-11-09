@@ -18,8 +18,30 @@ from common.holidays import (
 from common.exceptions import AppError, ConflictError, NotFoundError
 
 
-def list_classes(db: Session, school_id: int) -> list[SchoolClass]:
-    return db.query(SchoolClass).filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)).order_by(SchoolClass.name).all()
+def list_classes(
+    db: Session,
+    school_id: int,
+    search: str | None = None,
+    teacher_id: int | None = None,
+    sort_by: str = "name",
+) -> list[SchoolClass]:
+    query = db.query(SchoolClass).filter(
+        SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)
+    )
+    if search:
+        like = f"%{search}%"
+        query = query.filter(SchoolClass.name.ilike(like))
+    if teacher_id:
+        query = query.filter(SchoolClass.class_teacher_staff_id == teacher_id)
+    if sort_by == "name":
+        query = query.order_by(SchoolClass.name.asc())
+    elif sort_by == "students":
+        query = query.order_by(SchoolClass.student_count.desc(), SchoolClass.name.asc())
+    elif sort_by == "teacher":
+        query = query.outerjoin(Staff, Staff.staff_id == SchoolClass.class_teacher_staff_id).order_by(Staff.name.asc().nullslast(), SchoolClass.name.asc())
+    else:
+        query = query.order_by(SchoolClass.name.asc())
+    return query.all()
 
 
 def get_class(db: Session, school_id: int, class_id: int) -> SchoolClass | None:
