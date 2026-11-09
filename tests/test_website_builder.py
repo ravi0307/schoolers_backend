@@ -8,7 +8,11 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from common.exceptions import NotFoundError
-from services.website_service.schemas import WebsiteBuilderContent, WebsiteQueryCreate
+from services.website_service.schemas import (
+    WebsiteBuilderContent,
+    WebsiteQueryCreate,
+    WebsiteQueryResponseRequest,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_DIR = ROOT / "services" / "website_service"
@@ -76,6 +80,40 @@ class WebsiteBuilderSchemaTests(unittest.TestCase):
         self.assertEqual(serialized["nodes"][1]["profileMotto"], "Learn together")
         self.assertEqual(serialized["testimonials"][0]["id"], "live-1")
 
+    def test_builder_settings_round_trip_without_touching_the_section_schema(self):
+        content = WebsiteBuilderContent.model_validate({
+            "school_name": "Sunrise School",
+            "canvas_size": {"width": 1200, "height": 1900},
+            "settings": {
+                "tagline": "Learning together",
+                "logoUrl": "/api/v1/website/builder/assets/logo.png",
+                "accentColor": "#0f766e",
+                "contactEmail": "hello@sunrise.example",
+            },
+            "nodes": [{
+                "id": "hero",
+                "type": "banner",
+                "sectionType": "hero",
+                "order": 1,
+                "visible": True,
+                "title": "Hero",
+                "x": 0,
+                "y": 10,
+                "width": 100,
+                "height": 30,
+                "props": {"heading": "A place to belong"},
+            }],
+            "testimonials": [],
+            "pending_testimonials": [],
+        })
+
+        serialized = content.as_json()
+        self.assertEqual(serialized["settings"]["accentColor"], "#0f766e")
+        self.assertEqual(serialized["nodes"][0]["sectionType"], "hero")
+        self.assertEqual(serialized["nodes"][0]["props"]["heading"], "A place to belong")
+        self.assertEqual(serialized["nodes"][0]["order"], 1)
+        self.assertTrue(serialized["nodes"][0]["visible"])
+
     def test_canvas_document_rejects_invalid_dimensions_and_node_types(self):
         with self.assertRaises(ValidationError):
             WebsiteBuilderContent.model_validate({
@@ -111,6 +149,47 @@ class WebsiteBuilderSchemaTests(unittest.TestCase):
                 "testimonials": [],
                 "pending_testimonials": [],
             })
+
+    def test_query_response_payload_requires_written_text_for_responded(self):
+        response = WebsiteQueryResponseRequest(status="responded", response="  Come visit us.  ")
+        self.assertEqual((response.status, response.response), ("responded", "Come visit us."))
+
+        with self.assertRaises(ValidationError):
+            WebsiteQueryResponseRequest(status="responded", response="   ")
+
+        resolved = WebsiteQueryResponseRequest(status="resolved")
+        self.assertIsNone(resolved.response)
+
+        with self.assertRaises(ValidationError):
+            WebsiteQueryResponseRequest(status="archived", response="nope")
+
+    def test_draft_document_round_trips_rejected_testimonials(self):
+        content = WebsiteBuilderContent.model_validate({
+            "school_name": "Sunrise School",
+            "canvas_size": {"width": 1200, "height": 1900},
+            "nodes": [],
+            "testimonials": [{"id": "live-1", "name": "Parent", "role": "Parent", "quote": "Great"}],
+            "pending_testimonials": [],
+            "rejected_testimonials": [{
+                "id": "declined-1",
+                "name": "Anonymous",
+                "role": "Parent",
+                "quote": "Not suitable for publication",
+            }],
+        })
+
+        serialized = content.as_json()
+        self.assertEqual(serialized["rejected_testimonials"][0]["id"], "declined-1")
+        self.assertEqual(serialized["testimonials"][0]["id"], "live-1")
+
+        without_declines = WebsiteBuilderContent.model_validate({
+            "school_name": "Sunrise School",
+            "canvas_size": {"width": 1200, "height": 1900},
+            "nodes": [],
+            "testimonials": [],
+            "pending_testimonials": [],
+        })
+        self.assertEqual(without_declines.rejected_testimonials, [])
 
     def test_school_identity_and_block_style_fields_round_trip(self):
         content = WebsiteBuilderContent.model_validate({
@@ -312,9 +391,11 @@ class WebsiteBuilderPersistenceTests(unittest.TestCase):
 
         site.published = payload.as_json()
         site.published_at = datetime.now(timezone.utc)
-        with patch.object(self.router.repo, "publish_site", return_value=site) as publish:
+        with patch.object(self.router.repo, "publish_site", return_value=site) as publish, \
+                patch.object(self.router.repo, "record_version") as record:
             response = self.router.publish_builder(db, 17, current_user)
         publish.assert_called_once_with(db, 17)
+        record.assert_called_once_with(db, 17, site.draft)
         self.assertEqual(response.school_id, 17)
         self.assertEqual(response.nodes, [])
 
@@ -381,14 +462,169 @@ class WebsiteBuilderPersistenceTests(unittest.TestCase):
             email="taylor@example.com",
             message="Admissions details, please.",
             created_at=datetime.now(timezone.utc),
+            review_status="open",
+            response_body=None,
+            responded_at=None,
         )]
         db = object()
         current_user = SimpleNamespace(user_id=1, role="admin", school_id=17)
-        with patch.object(self.router.repo, "list_website_queries", return_value=queries) as list_queries:
-            response = self.router.get_website_queries(db, 17, current_user)
-        list_queries.assert_called_once_with(db, 17)
+        with patch.object(self.router.repo, "list_website_queries_by_status", return_value=queries) as list_queries:
+            response = self.router.get_website_queries(None, db, 17, current_user)
+        list_queries.assert_called_once_with(db, 17, None)
         self.assertEqual(response[0].school_id, 17)
         self.assertEqual(response[0].email, "taylor@example.com")
+
+    def test_publish_records_an_immutable_numbered_version(self):
+        draft = {"school_name": "Sunrise School", "nodes": [], "testimonials": []}
+        db = _FakeSession(SimpleNamespace(
+            school_id=17,
+            draft=draft,
+            published=None,
+            published_at=None,
+        ))
+        db.versions = []
+
+        first = self.repository.record_version(db, 17, draft)
+        self.assertEqual(first.version_number, 1)
+        self.assertEqual(db.commit_count, 1)
+
+        draft["nodes"].append({"id": "second-release"})
+        second = self.repository.record_version(db, 17, draft)
+        self.assertEqual(second.version_number, 2)
+
+        # Restoring an old version must not mutate the frozen snapshot.
+        first.content["nodes"].append({"id": "tamper"})
+        self.assertEqual(second.content["nodes"], [{"id": "second-release"}])
+        ordered = self.repository.list_versions(db, 17)
+        self.assertEqual([version.version_number for version in ordered], [2, 1])
+
+    def test_responding_to_a_query_stores_the_reply_and_ignores_other_schools(self):
+        db = _FakeSession()
+        query = self.repository.create_website_query(db, 17, {
+            "name": "Taylor Morgan",
+            "email": "taylor@example.com",
+            "message": "Admissions details, please.",
+        })
+
+        responded = self.repository.respond_to_website_query(db, 17, query.query_id, "responded", " Do visit us! ")
+        self.assertEqual(responded.review_status, "responded")
+        self.assertEqual(responded.response_body, "Do visit us!")
+        self.assertIsNotNone(responded.responded_at)
+
+        resolved = self.repository.respond_to_website_query(db, 17, query.query_id, "resolved", None)
+        self.assertEqual(resolved.review_status, "resolved")
+        self.assertEqual(resolved.response_body, "Do visit us!")
+        db.queries = []
+        self.assertIsNone(
+            self.repository.respond_to_website_query(db, 18, query.query_id, "resolved", None)
+        )
+
+    def test_testimonial_listing_reads_stored_documents_by_state(self):
+        site = SimpleNamespace(
+            school_id=17,
+            draft={
+                "school_name": "Sunrise School",
+                "testimonials": [{"id": "live-1", "name": "Parent", "role": "Parent", "quote": "Live"}],
+                "pending_testimonials": [{"id": "pending-1", "name": "Meera", "role": "Parent", "quote": "Pending"}],
+                "rejected_testimonials": [{"id": "rejected-1", "name": "Anon", "role": "Parent", "quote": "Nope"}],
+            },
+            published={
+                "school_name": "Sunrise School",
+                "testimonials": [{"id": "live-1", "name": "Parent", "role": "Parent", "quote": "Live"}],
+                "pending_testimonials": [{"id": "pending-1", "name": "Meera", "role": "Parent", "quote": "Pending"}],
+                "rejected_testimonials": [{"id": "rejected-1", "name": "Anon", "role": "Parent", "quote": "Nope"}],
+            },
+            published_at=datetime.now(timezone.utc),
+        )
+        db = _FakeSession(site)
+        db.site.published = None
+        self.assertEqual(len(self.repository.list_testimonials(db, 17, "live")), 1)
+        self.assertEqual(self.repository.list_testimonials(db, 17, "pending")[0]["id"], "pending-1")
+        self.assertEqual(self.repository.list_testimonials(db, 17, "rejected")[0]["quote"], "Nope")
+
+        empty_db = _FakeSession()
+        self.assertEqual(self.repository.list_testimonials(empty_db, 99, "live"), [])
+
+    def test_publish_handler_freezes_the_draft_into_a_version(self):
+        content = {
+            "school_name": "Sunrise School",
+            "canvas_size": {"width": 1200, "height": 1900},
+            "canvas_background": "#ffffff",
+            "nodes": [],
+            "testimonials": [],
+            "pending_testimonials": [],
+            "rejected_testimonials": [],
+        }
+        site = SimpleNamespace(
+            school_id=17,
+            draft=dict(content),
+            published=dict(content),
+            published_at=datetime.now(timezone.utc),
+        )
+        db = object()
+        with patch.object(self.router.repo, "publish_site", return_value=site) as publish, \
+                patch.object(self.router.repo, "record_version") as record:
+            published = self.router.publish_builder(db, 17, SimpleNamespace(role="admin", school_id=17))
+        self.assertEqual(published.school_id, 17)
+        publish.assert_called_once_with(db, 17)
+        record.assert_called_once_with(db, 17, site.draft)
+
+    def test_version_listing_returns_newest_first_with_the_active_snapshot(self):
+        site = SimpleNamespace(
+            school_id=17,
+            published={"school_name": "Sunrise School", "canvas_size": {"width": 1200, "height": 1900}, "nodes": [{"id": "live"}], "testimonials": []},
+            published_at=datetime.now(timezone.utc),
+        )
+        versions = [
+            SimpleNamespace(version_number=2, content={"school_name": "Sunrise School", "nodes": [{"id": "live"}]}, published_at=datetime.now(timezone.utc), modified_at=None),
+            SimpleNamespace(version_number=1, content={"school_name": "Sunrise School", "nodes": []}, published_at=datetime(2026, 1, 1, tzinfo=timezone.utc), modified_at=None),
+        ]
+        db = object()
+        with patch.object(self.router.repo, "list_versions", return_value=versions) as list_versions, \
+                patch.object(self.router.repo, "get_site", return_value=site) as get_site:
+            listing = self.router.list_website_versions(db, 17, SimpleNamespace(role="admin", school_id=17))
+        list_versions.assert_called_once_with(db, 17)
+        get_site.assert_called_once_with(db, 17)
+        self.assertEqual([version.version_number for version in listing.versions], [2, 1])
+        self.assertEqual(listing.active_version_number, 2)
+        self.assertIsNotNone(listing.current_published_at)
+
+    def test_query_response_endpoint_persists_school_scoped_transitions(self):
+        query = SimpleNamespace(query_id=23, school_id=17, status="responded")
+        db = object()
+        current_user = SimpleNamespace(user_id=1, role="admin", school_id=17)
+        payload = WebsiteQueryResponseRequest(
+            status="responded",
+            response="We would love to have you visit.",
+        )
+        with patch.object(self.router.repo, "respond_to_website_query", return_value=query) as respond:
+            response = self.router.respond_to_website_query(23, payload, db, 17, current_user)
+        respond.assert_called_once_with(db, 17, 23, "responded", "We would love to have you visit.")
+        self.assertEqual(response, query)
+
+        with patch.object(self.router.repo, "respond_to_website_query", return_value=None):
+            with self.assertRaises(NotFoundError):
+                self.router.respond_to_website_query(24, payload, db, 17, current_user)
+
+    def test_queries_endpoint_filters_by_review_status(self):
+        db = object()
+        current_user = SimpleNamespace(user_id=1, role="admin", school_id=17)
+        with patch.object(self.router.repo, "list_website_queries_by_status", return_value=[]) as list_queries:
+            self.router.get_website_queries("responded", db, 17, current_user)
+        list_queries.assert_called_once_with(db, 17, "responded")
+
+    def test_testimonial_endpoint_serves_stored_documents_by_state(self):
+        db = object()
+        current_user = SimpleNamespace(user_id=1, role="admin", school_id=17)
+        with patch.object(self.router.repo, "list_testimonials", return_value=[{"id": "live-1"}]) as list_testimonials:
+            served = self.router.get_testimonials("pending", db, 17, current_user)
+        list_testimonials.assert_called_once_with(db, 17, "pending")
+        self.assertEqual(served, [{"id": "live-1"}])
+
+        with patch.object(self.router.repo, "list_testimonials") as list_testimonials:
+            with self.assertRaises(NotFoundError):
+                self.router.get_testimonials("archived", db, 17, current_user)
+        list_testimonials.assert_not_called()
 
     def test_upload_rejects_mismatched_image_signatures_and_unknown_asset_names(self):
         matches = self.router._matches_image_signature
@@ -403,14 +639,50 @@ class WebsiteBuilderPersistenceTests(unittest.TestCase):
 
 
 class _FakeQuery:
-    def __init__(self, db):
+    def __init__(self, db, model=None):
         self.db = db
+        self.model = model
+        self._conditions = []
+
+    def _scoped_rows(self, rows):
+        # Emulate school-scoped filters: every condition on a `school_id`
+        # column narrows the row set to the authenticated school.
+        for condition in self._conditions:
+            column = getattr(condition, "left", None)
+            operator = getattr(condition, "right", None)
+            if getattr(column, "key", None) == "school_id":
+                expected = getattr(operator, "value", None)
+                if expected is None:
+                    expected = operator
+                rows = [row for row in rows if getattr(row, "school_id", None) == expected]
+        return rows
+
+    def _model_rows(self):
+        name = getattr(self.model, "__name__", "")
+        if name == "WebsiteQuery":
+            return self._scoped_rows(list(getattr(self.db, "queries", [])))
+        if name == "WebsiteVersion":
+            versions = list(getattr(self.db, "versions", []))
+            return sorted(versions, key=lambda version: -version.version_number)
+        return [self.db.site] if self.db.site is not None else []
 
     def filter(self, *_conditions):
+        self._conditions = list(_conditions)
+        return self
+
+    def order_by(self, *_order):
         return self
 
     def first(self):
-        return self.db.site
+        rows = self._model_rows()
+        if not rows:
+            return None
+        if getattr(self.model, "__name__", "") == "WebsiteVersion":
+            return max(rows, key=lambda version: version.version_number)
+        return rows[0]
+
+    def all(self):
+        return self._model_rows()
 
 
 class _FakeSession:
@@ -418,12 +690,21 @@ class _FakeSession:
         self.site = site
         self.commit_count = 0
         self.refresh_count = 0
+        self.queries = []
+        self.versions = []
 
     def query(self, _model):
-        return _FakeQuery(self)
+        return _FakeQuery(self, _model)
 
     def add(self, site):
-        self.site = site
+        name = type(site).__name__
+        if name == "WebsiteQuery":
+            self.queries.append(site)
+            self.site = site
+        elif name == "WebsiteVersion":
+            self.versions.append(site)
+        else:
+            self.site = site
 
     def commit(self):
         self.commit_count += 1

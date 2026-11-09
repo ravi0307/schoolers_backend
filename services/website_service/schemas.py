@@ -80,6 +80,10 @@ class BuilderTestimonial(BaseModel):
 class WebsiteBuilderContent(BaseModel):
     school_name: str = Field(min_length=1, max_length=150)
     canvas_size: CanvasSize
+    # Free-form presentation settings owned by the builder (tagline, logo,
+    # accent colour, contact details, footer/social links). Kept as a document
+    # so the section schema can evolve without a database migration.
+    settings: dict[str, Any] = Field(default_factory=dict)
     canvas_background: str = Field(
         default="#ffffff",
         max_length=80,
@@ -88,6 +92,10 @@ class WebsiteBuilderContent(BaseModel):
     nodes: list[BuilderNode] = Field(max_length=100)
     testimonials: list[BuilderTestimonial] = Field(max_length=500)
     pending_testimonials: list[BuilderTestimonial] = Field(max_length=500)
+    # Quotes the school declined during moderation. Kept in the draft (never
+    # in the published snapshot) so a rejected quote can be approved later
+    # without the family submitting it again.
+    rejected_testimonials: list[BuilderTestimonial] = Field(default_factory=list, max_length=500)
 
     def as_json(self) -> dict[str, Any]:
         return self.model_dump(by_alias=True, exclude_none=True)
@@ -119,6 +127,35 @@ class WebsiteQueryRead(BaseModel):
     email: str
     message: str
     created_at: datetime
+    review_status: str = "open"
+    response_body: str | None = None
+    responded_at: datetime | None = None
+
+
+class WebsiteQueryResponseRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    status: Literal["responded", "resolved"]
+    response: str | None = Field(default=None, max_length=5000)
+
+    @model_validator(mode="after")
+    def require_response_text(self):
+        if self.status == "responded" and not (self.response and self.response.strip()):
+            raise ValueError("A written response is required to mark a query as responded")
+        return self
+
+
+class WebsiteVersionRead(BaseModel):
+    version_number: int
+    content: dict[str, Any]
+    published_at: datetime
+    modified_at: datetime | None = None
+
+
+class WebsiteVersionList(BaseModel):
+    versions: list[WebsiteVersionRead]
+    active_version_number: int | None = None
+    current_published_at: datetime | None = None
 
 
 class PublishedWebsite(BaseModel):
@@ -126,6 +163,7 @@ class PublishedWebsite(BaseModel):
     school_name: str
     canvas_size: dict[str, int]
     canvas_background: str = "#ffffff"
+    settings: dict[str, Any] = Field(default_factory=dict)
     nodes: list[dict[str, Any]]
     testimonials: list[dict[str, Any]]
     published_at: datetime
