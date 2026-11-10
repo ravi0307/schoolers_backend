@@ -3,9 +3,12 @@ from datetime import date, datetime, time, timedelta
 from sqlalchemy.orm import Session
 
 from common.models import TimetableEntry, Period, SchoolClass, Staff, Subject
-from common.exceptions import NotFoundError
+from common.exceptions import ConflictError, NotFoundError
 from common.holidays import holidays_in_range
 from common.week import monday_of, week_dates
+
+
+DAY_ORDER = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
 def subject_in_school(db: Session, school_id: int, subject_id: int) -> bool:
@@ -97,21 +100,97 @@ def get_entry(db: Session, entry_id: int, school_id: int | None = None) -> Timet
     return query.first()
 
 
+def _to_minutes(value: time) -> int:
+    return value.hour * 60 + value.minute
+
+
+def _display_time(value: time) -> str:
+    """``time(8, 0)`` -> ``8:00 AM`` (no leading zero, matching the UI)."""
+    return value.strftime("%I:%M %p").lstrip("0")
+
+
+def _resolve_bounds(
+    start: time | None, end: time | None, period: Period | None
+) -> tuple[time | None, time | None]:
+    """Use an entry's own times, falling back to its period's template."""
+    if period is not None:
+        period_start, period_end = _parse_period_times(period.period_time)
+        start = start or period_start
+        end = end or period_end
+    return start, end
+
+
+def _entry_bounds(entry: TimetableEntry, period: Period | None) -> tuple[time | None, time | None]:
+    return _resolve_bounds(entry.period_start_time, entry.period_end_time, period)
+
+
+def _assert_slot_available(
+    db: Session,
+    *,
+    school_id: int,
+    class_id: int,
+    day_of_week: str,
+    start: time | None,
+    end: time | None,
+    teacher_id: int | None,
+    exclude_entry_id: int | None = None,
+    period_by_id: dict[int, Period] | None = None,
+) -> None:
+    """Reject a slot that doubles up a class or a teacher at the same time.
+
+    A class may only have one period at a time on a day. A teacher may only be
+    in one class at a time. Both are checked here rather than trusted from the
+    client, because the browser's in-memory index can be stale and the API is
+    reachable directly.
+    """
+    if start is None or end is None:
+        raise ConflictError("The period must have a start and an end time")
+    if _to_minutes(end) <= _to_minutes(start):
+        raise ConflictError("The end time must be later than the start time")
+
+    query = db.query(TimetableEntry).filter(
+        TimetableEntry.school_id == school_id,
+        TimetableEntry.day_of_week == day_of_week,
+    )
+    if exclude_entry_id is not None:
+        query = query.filter(TimetableEntry.entry_id != exclude_entry_id)
+    periods = period_by_id or {p.period_id: p for p in db.query(Period).all()}
+
+    start_minutes = _to_minutes(start)
+    end_minutes = _to_minutes(end)
+    for other in query.all():
+        other_start, other_end = _entry_bounds(other, periods.get(other.period_id))
+        if other_start is None or other_end is None:
+            continue
+        if not (
+            start_minutes < _to_minutes(other_end)
+            and end_minutes > _to_minutes(other_start)
+        ):
+            continue
+        if other.class_id == class_id:
+            raise ConflictError(
+                f"This class already has a period on {day_of_week} from "
+                f"{_display_time(other_start)} to {_display_time(other_end)}"
+            )
+        if teacher_id is not None and other.staff_id == teacher_id:
+            raise ConflictError(
+                f"This teacher is already teaching on {day_of_week} from "
+                f"{_display_time(other_start)} to {_display_time(other_end)}"
+            )
+
+
 def create_week_period(
     db: Session,
     class_id: int,
-    period_time: str,
+    period_time: str | None,
     school_id: int,
     created_by: int | None = None,
     subject_id: int | None = None,
     teacher_id: int | None = None,
     day_of_week: str | None = None,
+    period_id: int | None = None,
 ) -> list[TimetableEntry]:
-    school_class = db.query(SchoolClass).filter(
-        SchoolClass.class_id == class_id,
-        SchoolClass.school_id == school_id,
-        SchoolClass.is_active.is_(True),
-    ).first()
+    school_class = get_class_in_school(db, class_id, school_id)
     if not school_class:
         return []
 
@@ -123,16 +202,54 @@ def create_week_period(
     if teacher_id is not None and not teacher_in_school(db, school_id, teacher_id):
         raise NotFoundError("Teacher not found for this school")
 
-    last_period = db.query(Period).order_by(Period.period_no.desc()).first()
-    period = Period(
-        period_no=(last_period.period_no + 1 if last_period else 1),
-        period_time=period_time,
-    )
-    db.add(period)
-    db.flush()
+    if day_of_week is not None and day_of_week not in DAY_ORDER:
+        raise NotFoundError("Unknown day of week")
 
-    period_start_time, period_end_time = _parse_period_times(period_time)
-    days = (day_of_week,) if day_of_week else ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    period = None
+    if period_id is not None:
+        period = db.query(Period).filter(Period.period_id == period_id).first()
+        if period is None:
+            raise NotFoundError("Period not found")
+        # The row's time is shared by every class, so reuse it verbatim.
+        period_time = period.period_time
+
+    if period is None:
+        if not period_time:
+            raise ConflictError("A period time is required to create a new period")
+        last_period = db.query(Period).order_by(Period.period_no.desc()).first()
+        period = Period(
+            period_no=(last_period.period_no + 1 if last_period else 1),
+            period_time=period_time,
+        )
+        db.add(period)
+        db.flush()
+
+    period_start_time, period_end_time = _parse_period_times(period.period_time)
+    if period_start_time is None or period_end_time is None:
+        raise ConflictError("Period time must look like '9:00 AM - 9:45 AM'")
+
+    days = (day_of_week,) if day_of_week else DAY_ORDER
+    period_by_id = {p.period_id: p for p in db.query(Period).all()}
+    for day in days:
+        duplicate = db.query(TimetableEntry.entry_id).filter(
+            TimetableEntry.school_id == school_id,
+            TimetableEntry.class_id == class_id,
+            TimetableEntry.day_of_week == day,
+            TimetableEntry.period_id == period.period_id,
+        ).first()
+        if duplicate is not None:
+            raise ConflictError(f"This class already has a period in the {day} slot")
+        _assert_slot_available(
+            db,
+            school_id=school_id,
+            class_id=class_id,
+            day_of_week=day,
+            start=period_start_time,
+            end=period_end_time,
+            teacher_id=teacher_id,
+            period_by_id=period_by_id,
+        )
+
     entries = [
         TimetableEntry(
             school_id=school_id,
@@ -163,14 +280,58 @@ def update_entry(
     period_end_time,
     school_id: int,
     is_holiday_override: bool | None = None,
+    *,
+    clear_subject: bool = False,
+    clear_teacher: bool = False,
 ) -> TimetableEntry:
+    """Update one slot.
+
+    A ``None`` value means "leave this field alone"; ``clear_subject`` and
+    ``clear_teacher`` are how a caller asks to unassign it. Without them the
+    UI could not turn a lesson into a break or drop a teacher, because ``None``
+    is already the "unchanged" sentinel.
+    """
     if subject_id is not None:
         if not subject_in_school(db, school_id, subject_id):
             raise NotFoundError("Subject not found for this school")
-        entry.subject_id = subject_id
     if teacher_id is not None:
         if not teacher_in_school(db, school_id, teacher_id):
             raise NotFoundError("Teacher not found for this school")
+
+    if clear_teacher:
+        resulting_teacher = None
+    elif teacher_id is not None:
+        resulting_teacher = teacher_id
+    else:
+        resulting_teacher = entry.staff_id
+
+    # Validate the *resulting* slot, not just the fields that changed: moving
+    # the start time can make an unchanged end time invalid, and swapping the
+    # teacher can collide with another class.
+    period = db.query(Period).filter(Period.period_id == entry.period_id).first()
+    resolved_start, resolved_end = _resolve_bounds(
+        period_start_time if period_start_time is not None else entry.period_start_time,
+        period_end_time if period_end_time is not None else entry.period_end_time,
+        period,
+    )
+    _assert_slot_available(
+        db,
+        school_id=school_id,
+        class_id=entry.class_id,
+        day_of_week=entry.day_of_week,
+        start=resolved_start,
+        end=resolved_end,
+        teacher_id=resulting_teacher,
+        exclude_entry_id=entry.entry_id,
+    )
+
+    if clear_subject:
+        entry.subject_id = None
+    elif subject_id is not None:
+        entry.subject_id = subject_id
+    if clear_teacher:
+        entry.staff_id = None
+    elif teacher_id is not None:
         entry.staff_id = teacher_id
     if period_start_time is not None:
         entry.period_start_time = period_start_time
@@ -198,3 +359,124 @@ def delete_entry(db: Session, entry: TimetableEntry) -> None:
     """Hard-delete a timetable entry. Returns the entry id for confirmation."""
     db.delete(entry)
     db.commit()
+
+
+def clear_class_schedule(db: Session, class_id: int, school_id: int) -> int:
+    """Remove every entry for one class, keeping the shared period rows.
+
+    Periods are global templates shared by every class, so deleting them here
+    would silently remove another class's row. Only the class's entries go.
+    """
+    deleted = db.query(TimetableEntry).filter(
+        TimetableEntry.school_id == school_id,
+        TimetableEntry.class_id == class_id,
+    ).delete(synchronize_session=False)
+    db.commit()
+    return int(deleted or 0)
+
+
+def copy_class_schedule(
+    db: Session,
+    class_id: int,
+    source_class_id: int,
+    school_id: int,
+    created_by: int | None = None,
+) -> dict:
+    """Copy a source class's weekly template onto a target class.
+
+    Existing target slots win, and a copy never introduces a teacher clash:
+    a row whose teacher is already teaching somewhere else at that time is
+    skipped and reported instead of being written. That makes the operation
+    safe to repeat and safe to run over a partly-filled timetable.
+    """
+    if class_id == source_class_id:
+        raise ConflictError("Choose a different class to copy from")
+
+    source_entries = db.query(TimetableEntry).filter(
+        TimetableEntry.school_id == school_id,
+        TimetableEntry.class_id == source_class_id,
+    ).all()
+    target_entries = db.query(TimetableEntry).filter(
+        TimetableEntry.school_id == school_id,
+        TimetableEntry.class_id == class_id,
+    ).all()
+    target_slots = {(entry.day_of_week, entry.period_id) for entry in target_entries}
+    periods = {period.period_id: period for period in db.query(Period).all()}
+
+    copied = 0
+    skipped_existing = 0
+    skipped_conflicts = 0
+    teacher_cleared = 0
+    for entry in source_entries:
+        slot = (entry.day_of_week, entry.period_id)
+        if slot in target_slots:
+            skipped_existing += 1
+            continue
+        start, end = _entry_bounds(entry, periods.get(entry.period_id))
+        # Class overlap is a real conflict: the target already teaches at that
+        # time on that day, so this row cannot fit and is skipped.
+        try:
+            _assert_slot_available(
+                db,
+                school_id=school_id,
+                class_id=class_id,
+                day_of_week=entry.day_of_week,
+                start=start,
+                end=end,
+                teacher_id=None,
+                period_by_id=periods,
+            )
+        except ConflictError:
+            skipped_conflicts += 1
+            continue
+
+        # A source teacher is by definition already teaching the source class
+        # at this time, so copying the teacher would double-book them. Keep the
+        # subject and time, clear the teacher, and let the admin assign a free
+        # one. This is why copying is useful rather than instantly conflicting.
+        teacher_id = entry.staff_id
+        if teacher_id is not None:
+            try:
+                _assert_slot_available(
+                    db,
+                    school_id=school_id,
+                    class_id=class_id,
+                    day_of_week=entry.day_of_week,
+                    start=start,
+                    end=end,
+                    teacher_id=teacher_id,
+                    period_by_id=periods,
+                )
+            except ConflictError:
+                teacher_id = None
+                teacher_cleared += 1
+
+        db.add(
+            TimetableEntry(
+                school_id=school_id,
+                class_id=class_id,
+                day_of_week=entry.day_of_week,
+                period_id=entry.period_id,
+                subject_id=entry.subject_id,
+                staff_id=teacher_id,
+                period_start_time=entry.period_start_time,
+                period_end_time=entry.period_end_time,
+                created_by=created_by,
+                is_holiday_override=entry.is_holiday_override,
+            )
+        )
+        # Flush so the next slot's conflict check can see this row even when
+        # the session is configured with autoflush disabled (as the tests are).
+        db.flush()
+        target_slots.add(slot)
+        copied += 1
+
+    db.commit()
+    return {
+        "class_id": class_id,
+        "source_class_id": source_class_id,
+        "copied": copied,
+        "skipped_existing": skipped_existing,
+        "skipped_conflicts": skipped_conflicts,
+        "teacher_cleared": teacher_cleared,
+    }

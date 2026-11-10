@@ -63,10 +63,43 @@ def create_week_period(
         payload.subject_id,
         payload.teacher_id,
         payload.day_of_week,
+        payload.period_id,
     )
     if not entries:
         raise NotFoundError("Class not found")
     return entries
+
+
+@router.delete("/class/{class_id}/schedule")
+def clear_class_schedule(
+    class_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Remove the class's weekly entries, leaving the shared period rows."""
+    if not repo.get_class_in_school(db, class_id, school_id):
+        raise NotFoundError("Class not found")
+    deleted = repo.clear_class_schedule(db, class_id, school_id)
+    return {"class_id": class_id, "deleted": deleted}
+
+
+@router.post("/class/{class_id}/copy-from/{source_class_id}")
+def copy_class_schedule(
+    class_id: int,
+    source_class_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Copy one class's weekly template onto another, skipping filled slots."""
+    if not repo.get_class_in_school(db, class_id, school_id):
+        raise NotFoundError("Class not found")
+    if not repo.get_class_in_school(db, source_class_id, school_id):
+        raise NotFoundError("Source class not found")
+    return repo.copy_class_schedule(
+        db, class_id, source_class_id, school_id, current_user.user_id
+    )
 
 
 @router.get("/entry/{entry_id}", response_model=TimetableEntryRead)
@@ -97,6 +130,9 @@ def update_entry(
     entry = repo.get_entry(db, entry_id, school_id)
     if not entry:
         raise NotFoundError("Timetable entry not found")
+    # An explicit JSON null is how the drawer says "unassign", so use the set
+    # of fields the client actually sent instead of the (also-None) defaults.
+    sent = payload.model_fields_set
     return repo.update_entry(
         db,
         entry,
@@ -106,6 +142,8 @@ def update_entry(
         payload.period_end_time,
         school_id,
         payload.is_holiday_override,
+        clear_subject="subject_id" in sent and payload.subject_id is None,
+        clear_teacher="teacher_id" in sent and payload.teacher_id is None,
     )
 
 
