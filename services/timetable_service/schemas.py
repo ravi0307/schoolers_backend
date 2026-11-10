@@ -50,10 +50,26 @@ class TimetableEntryUpdate(BaseModel):
 
 
 class TimetableWeekCreate(BaseModel):
-    period_time: str
+    """Add one timetable slot.
+
+    ``period_id`` reuses an existing (global) period row, which is what the
+    grid does when an admin fills an empty cell: every class shares the same
+    Monday-to-Friday rows, so creating a fresh period for each cell would
+    scatter one time slot across many period numbers. A caller that really is
+    introducing a new time slot omits ``period_id`` and sends ``period_time``.
+    """
+
+    period_time: str | None = None
+    period_id: int | None = None
     subject_id: int | None = None
     teacher_id: int | None = None
     day_of_week: Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] | None = None
+
+    @model_validator(mode="after")
+    def validate_period_reference(self):
+        if self.period_id is None and not (self.period_time and self.period_time.strip()):
+            raise ValueError("Provide a period_id or a period_time")
+        return self
 
 
 class TimetableDayRead(BaseModel):

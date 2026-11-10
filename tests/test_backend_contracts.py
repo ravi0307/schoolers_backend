@@ -445,11 +445,13 @@ class BackendContractTests(unittest.TestCase):
             'router.api_route(',
             'router.patch("/entry/{entry_id}/clear-override"',
             'router.delete("/entry/{entry_id}"',
+            'router.delete("/class/{class_id}/schedule"',
+            'router.post("/class/{class_id}/copy-from/{source_class_id}"',
         )
         for marker in writes:
             self.assertIn(marker, router)
         # Every write endpoint must be admin-only — no teacher-grade writes.
-        self.assertEqual(router.count('require_role("admin")'), 4)
+        self.assertEqual(router.count('require_role("admin")'), len(writes))
         self.assertNotIn('require_role("teacher", "admin")', router)
         # Reads stay open to parents, teachers, and admins: the class list, the
         # class week view, the effective single-date schedule, and the
