@@ -65,18 +65,28 @@ def group_consecutive_holidays(rows: list[Holiday]) -> list[list[Holiday]]:
     return groups
 
 
-def list_holidays(db: Session, school_id: int) -> list[Holiday]:
+def list_holidays(
+    db: Session,
+    school_id: int,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    category: str | None = None,
+) -> list[Holiday]:
     """Every holiday for a school, soonest first.
 
     A pure read: unlike the old recurring template there are no placeholder rows
     to backfill, so an empty result genuinely means the school has no holidays.
+    The optional bounds are inclusive and filter on the stored date, so a span
+    that crosses a bound is still returned by the day that falls inside it.
     """
-    return (
-        db.query(Holiday)
-        .filter(Holiday.school_id == school_id)
-        .order_by(Holiday.holiday_date, Holiday.occasion)
-        .all()
-    )
+    query = db.query(Holiday).filter(Holiday.school_id == school_id)
+    if start_date is not None:
+        query = query.filter(Holiday.holiday_date >= start_date)
+    if end_date is not None:
+        query = query.filter(Holiday.holiday_date <= end_date)
+    if category is not None:
+        query = query.filter(Holiday.category == category)
+    return query.order_by(Holiday.holiday_date, Holiday.occasion).all()
 
 
 def holidays_in_range(

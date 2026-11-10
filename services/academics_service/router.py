@@ -5,11 +5,12 @@ from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_examinations_enabled, require_school_scope, CurrentUser
-from common.exceptions import ConflictError, NotFoundError
+from common.exceptions import AppError, ConflictError, NotFoundError
 import repository as repo
 from schemas import (
     ClassCreate, ClassUpdate, ClassRead, SubjectRead, SubjectCreate, SubjectUpdate,
     PeriodRead, PeriodUpdate, HolidayRead, HolidayCreate, HolidayUpdate,
+    HolidayConflictsRead, HOLIDAY_CATEGORIES,
     AcademicYearCreate, AcademicYearUpdate, AcademicYearRead,
     AcademicPeriodCreate, AcademicPeriodUpdate, AcademicPeriodRead,
     AcademicEventCreate, AcademicEventUpdate, AcademicEventRead,
@@ -167,11 +168,55 @@ def update_period(
 # ---- Holidays ----
 @router.get("/holidays", response_model=list[HolidayRead])
 def list_holidays(
+    year_id: int | None = Query(default=None),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    category: str | None = Query(default=None),
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin")),
 ):
-    return repo.list_holidays(db, school_id)
+    """The school's holidays, optionally narrowed by year, dates or category.
+
+    Every bound is inclusive, so a holiday that crosses a bound is returned by
+    the day that falls inside it. Without parameters this is the same full list
+    earlier clients already received.
+    """
+    if category is not None and category not in HOLIDAY_CATEGORIES:
+        raise AppError("Unknown holiday category", status_code=422)
+    if start_date is not None and end_date is not None and end_date < start_date:
+        raise AppError("end_date cannot be before start_date", status_code=400)
+    return repo.list_holidays(
+        db,
+        school_id,
+        year_id=year_id,
+        start_date=start_date,
+        end_date=end_date,
+        category=category,
+    )
+
+
+@router.get("/holidays/conflicts", response_model=HolidayConflictsRead)
+def holiday_conflicts(
+    start_date: date = Query(...),
+    end_date: date | None = Query(default=None),
+    exclude_holiday_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "teacher")),
+):
+    """Report holidays, academic events and examination sessions in a span.
+
+    Read-only and advisory: nothing is deleted or rescheduled. The portal calls
+    this before saving a holiday so the administrator can review an overlap with
+    an examination or school event and decide explicitly.
+    """
+    last = end_date or start_date
+    if last < start_date:
+        raise AppError("end_date cannot be before start_date", status_code=400)
+    return repo.holiday_conflicts(
+        db, school_id, start_date, last, exclude_holiday_id=exclude_holiday_id
+    )
 
 
 @router.post("/holidays", response_model=list[HolidayRead], status_code=201)
@@ -187,7 +232,13 @@ def create_holiday(
     exactly how wide the break ended up. A one-day request still returns one row.
     """
     return repo.create_holiday_range(
-        db, school_id, payload.occasion, payload.holiday_date, payload.end_date
+        db,
+        school_id,
+        payload.occasion,
+        payload.holiday_date,
+        payload.end_date,
+        payload.category,
+        payload.description,
     )
 
 
@@ -208,7 +259,13 @@ def update_holiday(
     if holiday is None:
         raise NotFoundError("Holiday not found")
     return repo.update_holiday_range(
-        db, holiday, payload.occasion, payload.holiday_date, payload.end_date
+        db,
+        holiday,
+        payload.occasion,
+        payload.holiday_date,
+        payload.end_date,
+        payload.category,
+        payload.description,
     )
 
 

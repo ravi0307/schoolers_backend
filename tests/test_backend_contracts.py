@@ -454,10 +454,12 @@ class BackendContractTests(unittest.TestCase):
         self.assertEqual(router.count('require_role("admin")'), len(writes))
         self.assertNotIn('require_role("teacher", "admin")', router)
         # Reads stay open to parents, teachers, and admins: the class list, the
-        # class week view, and the single-entry lookup.
+        # class week view, the effective single-date schedule, and the
+        # single-entry lookup.
         reads = (
             'router.get("/class/{class_id}"',
             'router.get("/class/{class_id}/week"',
+            'router.get("/class/{class_id}/day"',
             'router.get("/entry/{entry_id}"',
         )
         for marker in reads:

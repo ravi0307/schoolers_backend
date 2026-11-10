@@ -146,11 +146,28 @@ class PeriodUpdate(BaseModel):
     period_end_time: time | None = None
 
 
+HolidayCategory = Literal[
+    "national", "religious", "school_event", "vacation", "other"
+]
+
+# Categories the portal offers, in display order. Kept server-side so the API
+# rejects an unknown value instead of storing a label the UI cannot render.
+HOLIDAY_CATEGORIES = (
+    "national",
+    "religious",
+    "school_event",
+    "vacation",
+    "other",
+)
+
+
 class HolidayRead(BaseModel):
     holiday_id: int
     school_id: int
     occasion: str
     holiday_date: date
+    category: str | None = None
+    description: str | None = None
 
     class Config:
         from_attributes = True
@@ -181,8 +198,22 @@ class HolidayCreate(BaseModel):
     occasion: str
     holiday_date: date
     end_date: date | None = None
+    category: HolidayCategory = "other"
+    description: str | None = None
 
     _validate_occasion = field_validator("occasion")(_clean_occasion)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 500:
+            raise ValueError("Description must be 500 characters or fewer")
+        return cleaned
 
     @model_validator(mode="after")
     def _end_is_not_before_start(self):
@@ -205,11 +236,25 @@ class HolidayUpdate(BaseModel):
     occasion: str | None = None
     holiday_date: date | None = None
     end_date: date | None = None
+    category: HolidayCategory | None = None
+    description: str | None = None
 
     @field_validator("occasion")
     @classmethod
     def _known_occasion(cls, value: str | None) -> str | None:
         return None if value is None else _clean_occasion(value)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 500:
+            raise ValueError("Description must be 500 characters or fewer")
+        return cleaned
 
     @model_validator(mode="after")
     def _end_is_not_before_start(self):
@@ -223,6 +268,47 @@ class HolidayUpdate(BaseModel):
         return self
 
 
+class HolidayConflictHoliday(BaseModel):
+    """Another holiday that already covers part of the requested span."""
+
+    holiday_id: int
+    occasion: str
+    start_date: date
+    end_date: date
+    category: str | None = None
+
+
+class HolidayConflictEvent(BaseModel):
+    event_id: int
+    title: str
+    event_type: str
+    start_date: date
+    end_date: date
+
+
+class HolidayConflictSession(BaseModel):
+    session_id: int
+    examination: str
+    class_name: str | None = None
+    subject_name: str | None = None
+    date: date
+    start_time: time
+    end_time: time
+
+
+class HolidayConflictsRead(BaseModel):
+    """Everything a holiday span would overlap.
+
+    Advisory only: creating a holiday never edits or deletes these records.
+    The admin portal shows the list and asks for an explicit acknowledgement
+    before submitting, so an examination is never silently hidden.
+    """
+
+    start_date: date
+    end_date: date
+    holidays: list[HolidayConflictHoliday] = []
+    academic_events: list[HolidayConflictEvent] = []
+    examination_sessions: list[HolidayConflictSession] = []
 
 
 def _clean_year_name(value: str) -> str:
