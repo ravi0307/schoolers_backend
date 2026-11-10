@@ -21,6 +21,7 @@ from common.models import (
     AcademicYear,
     ClassEnrollment,
     PromotionBatch,
+    Attendance,
 )
 from common.audit import bulk_modified_columns
 from common.exceptions import AppError, ConflictError, NotFoundError
@@ -701,38 +702,85 @@ def _parent_for_student(db: Session, student_id: int) -> Parent | None:
     )
 
 
-def student_response(db: Session, student: Student) -> dict:
-    parent = _parent_for_student(db, student.student_id)
-    class_name = db.query(SchoolClass.name).filter(
-        SchoolClass.class_id == student.class_id,
-        SchoolClass.school_id == student.school_id,
-    ).scalar()
-    return {
-        "student_id": student.student_id,
-        "school_id": student.school_id,
-        "class_id": student.class_id,
-        "class_name": class_name,
-        "admission_no": student.admission_no,
-        "roll_number": student.roll_number,
-        "name": student.name,
-        "date_of_birth": student.date_of_birth,
-        "gender": student.gender,
-        "photo_url": student.photo_url,
-        "aadhaar_number": student.aadhaar_number,
-        "birth_certificate_number": student.birth_certificate_number,
-        "documents": student.documents or [],
-        "present_today": student.present_today,
-        "parent_id": parent.parent_id if parent else None,
-        "parent_name": parent.name if parent else None,
-        "parent_phone": parent.phone if parent else None,
-        "parent_email": parent.email if parent else None,
-        "parent_address": parent.address if parent else None,
-        "parent_emergency_number": parent.emergency_number if parent else None,
-    }
+def student_response(db: Session, student: Student, attendance_date=None) -> dict:
+    return student_responses(db, [student], attendance_date)[0]
 
 
-def student_responses(db: Session, students: list[Student]) -> list[dict]:
-    return [student_response(db, student) for student in students]
+def student_responses(db: Session, students: list[Student], attendance_date=None) -> list[dict]:
+    """Serialise students with one batched lookup per relation.
+
+    The list endpoint used to call a per-student helper, which produced an
+    N+1 query pattern on schools with hundreds of students. Class names,
+    parents, and attendance are now fetched for the whole page at once.
+    """
+    if not students:
+        return []
+
+    student_ids = [student.student_id for student in students]
+    class_ids = {student.class_id for student in students if student.class_id}
+    class_names = {}
+    if class_ids:
+        class_names = dict(
+            db.query(SchoolClass.class_id, SchoolClass.name)
+            .filter(SchoolClass.class_id.in_(class_ids))
+            .all()
+        )
+
+    parents: dict[int, Parent] = {}
+    parent_rows = (
+        db.query(ParentStudent.student_id, Parent)
+        .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+        .filter(
+            ParentStudent.student_id.in_(student_ids),
+            Parent.is_active.is_(True),
+        )
+        .order_by(ParentStudent.student_id, Parent.parent_id)
+        .all()
+    )
+    for student_id, parent in parent_rows:
+        parents.setdefault(student_id, parent)
+
+    attendance_status: dict[int, str | None] = {}
+    if attendance_date is not None:
+        attendance_rows = (
+            db.query(Attendance.student_id, Attendance.status)
+            .filter(
+                Attendance.student_id.in_(student_ids),
+                Attendance.date == attendance_date,
+            )
+            .all()
+        )
+        for student_id, status in attendance_rows:
+            if student_id not in attendance_status:
+                attendance_status[student_id] = (status or "").lower() or None
+
+    responses = []
+    for student in students:
+        parent = parents.get(student.student_id)
+        responses.append({
+            "student_id": student.student_id,
+            "school_id": student.school_id,
+            "class_id": student.class_id,
+            "class_name": class_names.get(student.class_id),
+            "admission_no": student.admission_no,
+            "roll_number": student.roll_number,
+            "name": student.name,
+            "date_of_birth": student.date_of_birth,
+            "gender": student.gender,
+            "photo_url": student.photo_url,
+            "aadhaar_number": student.aadhaar_number,
+            "birth_certificate_number": student.birth_certificate_number,
+            "documents": student.documents or [],
+            "present_today": student.present_today,
+            "attendance_status": attendance_status.get(student.student_id),
+            "parent_id": parent.parent_id if parent else None,
+            "parent_name": parent.name if parent else None,
+            "parent_phone": parent.phone if parent else None,
+            "parent_email": parent.email if parent else None,
+            "parent_address": parent.address if parent else None,
+            "parent_emergency_number": parent.emergency_number if parent else None,
+        })
+    return responses
 
 
 def create_student_parent(
@@ -846,8 +894,14 @@ def list_students(
     search: str | None = None,
     class_id: int | None = None,
     unassigned_only: bool = False,
-) -> list[Student]:
-    q = db.query(Student).filter(Student.school_id == school_id, Student.is_active.is_(True))
+    page: int = 1,
+    page_size: int = 25,
+    attendance_date=None,
+    include_inactive: bool = False,
+) -> tuple[list[Student], int]:
+    q = db.query(Student).filter(Student.school_id == school_id)
+    if not include_inactive:
+        q = q.filter(Student.is_active.is_(True))
     if class_id:
         q = q.filter(Student.class_id == class_id)
     if unassigned_only:
@@ -856,8 +910,61 @@ def list_students(
         )
     if search:
         like = f"%{search}%"
-        q = q.filter(or_(Student.name.ilike(like), Student.admission_no.ilike(like)))
-    return q.order_by(Student.name).all()
+        q = q.filter(
+            or_(
+                Student.name.ilike(like),
+                Student.admission_no.ilike(like),
+                Student.roll_number.ilike(like),
+            )
+        )
+    total = q.count()
+    rows = (
+        q.order_by(Student.name)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return rows, total
+
+
+def students_summary(db: Session, school_id: int, the_date=None) -> dict:
+    """Return summary counts for the student dashboard.
+
+    Attendance status is evaluated from the Attendance table for `the_date`
+    (defaults to today), so unmarked students are distinguished from present
+    and absent rather than being lumped into present.
+    """
+    from datetime import date as _date
+    if the_date is None:
+        the_date = _date.today()
+    base = db.query(Student).filter(Student.school_id == school_id)
+    total_students = base.count()
+    active_students = base.filter(Student.is_active.is_(True)).count()
+
+    present = (
+        db.query(Attendance.student_id)
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(Student.school_id == school_id, Student.is_active.is_(True), Attendance.date == the_date, Attendance.status.ilike("present"))
+        .distinct()
+        .count()
+    )
+    absent = (
+        db.query(Attendance.student_id)
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(Student.school_id == school_id, Student.is_active.is_(True), Attendance.date == the_date, Attendance.status.ilike("absent"))
+        .distinct()
+        .count()
+    )
+    marked = present + absent
+    not_marked_today = max(active_students - marked, 0)
+
+    return {
+        "total_students": total_students,
+        "active_students": active_students,
+        "present_today": present,
+        "absent_today": absent,
+        "not_marked_today": not_marked_today,
+    }
 
 
 def get_student(db: Session, school_id: int, student_id: int) -> Student | None:
