@@ -62,10 +62,45 @@ class TimetableDayRead(BaseModel):
     day_of_week: str
     date: date
     is_holiday: bool
+    #: Inverse of ``is_holiday`` with a name that reads naturally in an API
+    #: response ("is this a working day?"). Kept alongside the holiday flag so
+    #: clients written against the older payload keep working.
+    is_school_day: bool = True
     #: The holiday's name, so the column can say *why* it is red rather than
     #: just "HOLIDAY". None on an ordinary day.
     holiday_name: str | None = None
     entries: list[TimetableEntryRead]
+
+
+class CalendarEventRead(BaseModel):
+    event_id: int
+    title: str
+    event_type: str
+    start_date: date
+    end_date: date
+
+
+class TimetableDateRead(BaseModel):
+    """The effective timetable for one requested calendar date.
+
+    ``regular_entries`` is the recurring weekday template and is always
+    returned untouched. ``active_entries`` is what may actually run that day:
+    empty during a school holiday unless an entry is explicitly marked as a
+    holiday override (an extra class), so a client never mistakes a paused
+    lesson for a live one. Academic events are reported separately and are never
+    modified by a holiday.
+    """
+
+    class_id: int
+    school_id: int
+    date: date
+    day_of_week: str
+    is_holiday: bool
+    is_school_day: bool
+    holiday_name: str | None = None
+    academic_events: list[CalendarEventRead] = []
+    regular_entries: list[TimetableEntryRead]
+    active_entries: list[TimetableEntryRead]
 
 
 class TimetableWeekRead(BaseModel):
