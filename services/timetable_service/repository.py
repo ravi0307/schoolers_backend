@@ -2,10 +2,12 @@ from datetime import date, datetime, time, timedelta
 
 from sqlalchemy.orm import Session
 
-from common.models import TimetableEntry, Period, SchoolClass, Staff, Subject
+from common.models import (
+    AcademicEvent, TimetableEntry, Period, SchoolClass, Staff, Subject,
+)
 from common.exceptions import NotFoundError
 from common.holidays import holidays_in_range
-from common.week import monday_of, week_dates
+from common.week import DAY_ABBREVIATIONS, monday_of, week_dates
 
 
 def subject_in_school(db: Session, school_id: int, subject_id: int) -> bool:
@@ -77,6 +79,7 @@ def get_class_week(
                 "day_of_week": abbreviation,
                 "date": day_date,
                 "is_holiday": occasion is not None,
+                "is_school_day": occasion is None,
                 "holiday_name": occasion,
                 "entries": [e for e in entries if e.day_of_week == abbreviation],
             }
@@ -87,6 +90,68 @@ def get_class_week(
         "week_start": start,
         "week_end": start + timedelta(days=6),
         "days": days,
+    }
+
+
+def get_class_day(
+    db: Session,
+    class_id: int,
+    school_id: int,
+    day_date: date,
+) -> dict:
+    """Resolve the effective timetable for one calendar date.
+
+    The recurring weekday template is always returned as ``regular_entries``;
+    a holiday does not delete or rewrite it. ``active_entries`` is the subset
+    that may actually run: everything on an ordinary day, and only explicit
+    holiday overrides on a closed day. Academic events are reported alongside
+    the schedule but are never altered here.
+    """
+    abbreviation = DAY_ABBREVIATIONS[day_date.weekday()]
+    entries = [
+        entry
+        for entry in get_class_timetable(db, class_id, school_id)
+        if entry.day_of_week == abbreviation
+    ]
+    occasion = holidays_in_range(db, school_id, day_date, day_date).get(day_date)
+    is_holiday = occasion is not None
+
+    events = (
+        db.query(AcademicEvent)
+        .filter(
+            AcademicEvent.school_id == school_id,
+            AcademicEvent.is_active.is_(True),
+            AcademicEvent.start_date <= day_date,
+            AcademicEvent.end_date >= day_date,
+        )
+        .order_by(AcademicEvent.start_date, AcademicEvent.title)
+        .all()
+    )
+
+    active = [
+        entry for entry in entries
+        if not is_holiday or entry.is_holiday_override
+    ]
+    return {
+        "class_id": class_id,
+        "school_id": school_id,
+        "date": day_date,
+        "day_of_week": abbreviation,
+        "is_holiday": is_holiday,
+        "is_school_day": not is_holiday,
+        "holiday_name": occasion,
+        "academic_events": [
+            {
+                "event_id": event.event_id,
+                "title": event.title,
+                "event_type": event.event_type,
+                "start_date": event.start_date,
+                "end_date": event.end_date,
+            }
+            for event in events
+        ],
+        "regular_entries": entries,
+        "active_entries": active,
     }
 
 

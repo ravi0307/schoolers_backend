@@ -233,10 +233,33 @@ def update_period(
     return period
 
 
-def list_holidays(db: Session, school_id: int) -> list[Holiday]:
-    """The school's holidays, soonest first. A pure read: an empty list means
-    the school genuinely has no holidays recorded."""
-    return list_holiday_rows(db, school_id)
+def list_holidays(
+    db: Session,
+    school_id: int,
+    year_id: int | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    category: str | None = None,
+) -> list[Holiday]:
+    """The school's holidays, soonest first, optionally filtered.
+
+    ``year_id`` is resolved to the year's own start/end so a holiday that
+    crosses an academic-year boundary is returned by both years: the closure is
+    a property of the dates, not of a single year row.
+    """
+    if year_id is not None:
+        year = get_year(db, school_id, year_id)
+        if year is None:
+            raise NotFoundError("Academic year not found")
+        start_date = year.start_date if start_date is None else max(start_date, year.start_date)
+        end_date = year.end_date if end_date is None else min(end_date, year.end_date)
+    return list_holiday_rows(
+        db,
+        school_id,
+        start_date=start_date,
+        end_date=end_date,
+        category=category,
+    )
 
 
 def get_holiday(db: Session, school_id: int, holiday_id: int) -> Holiday | None:
@@ -294,9 +317,16 @@ def _describe_taken(days: list[date]) -> str:
 
 
 def create_holiday(
-    db: Session, school_id: int, occasion: str, holiday_date: date
+    db: Session,
+    school_id: int,
+    occasion: str,
+    holiday_date: date,
+    category: str | None = None,
+    description: str | None = None,
 ) -> Holiday:
-    return create_holiday_range(db, school_id, occasion, holiday_date, holiday_date)[0]
+    return create_holiday_range(
+        db, school_id, occasion, holiday_date, holiday_date, category, description
+    )[0]
 
 
 def create_holiday_range(
@@ -305,11 +335,15 @@ def create_holiday_range(
     occasion: str,
     holiday_date: date,
     end_date: date | None = None,
+    category: str | None = None,
+    description: str | None = None,
 ) -> list[Holiday]:
     """Record ``occasion`` on every day from ``holiday_date`` to ``end_date``.
 
     Stored one row per day because that is what the timetable resolves against,
-    so a multi-day break needs no timetable change to take effect.
+    so a multi-day break needs no timetable change to take effect. The category
+    and description are copied onto every row of the span so any single date can
+    be rendered without grouping first.
 
     All or nothing: if any day in the span is already a holiday the whole request
     is refused. Writing the free days around a taken one would leave the school
@@ -324,7 +358,14 @@ def create_holiday_range(
         raise ConflictError(_describe_taken(taken))
 
     holidays = [
-        Holiday(school_id=school_id, occasion=occasion, holiday_date=day) for day in days
+        Holiday(
+            school_id=school_id,
+            occasion=occasion,
+            holiday_date=day,
+            category=category,
+            description=description,
+        )
+        for day in days
     ]
     db.add_all(holidays)
     db.commit()
@@ -360,7 +401,12 @@ def holiday_group(db: Session, holiday: Holiday) -> list[Holiday]:
 
 
 def update_holiday(
-    db: Session, holiday: Holiday, occasion: str | None, holiday_date: date | None
+    db: Session,
+    holiday: Holiday,
+    occasion: str | None,
+    holiday_date: date | None,
+    category: str | None = None,
+    description: str | None = None,
 ) -> Holiday:
     """Apply a partial update to a single-day holiday.
 
@@ -377,6 +423,10 @@ def update_holiday(
         holiday.holiday_date = holiday_date
     if occasion is not None:
         holiday.occasion = occasion
+    if category is not None:
+        holiday.category = category
+    if description is not None:
+        holiday.description = description or None
     db.commit()
     db.refresh(holiday)
     return holiday
@@ -388,6 +438,8 @@ def update_holiday_range(
     occasion: str | None,
     holiday_date: date | None,
     end_date: date | None = None,
+    category: str | None = None,
+    description: str | None = None,
 ) -> list[Holiday]:
     """Rename and/or reschedule a whole break, returning its new rows.
 
@@ -426,8 +478,17 @@ def update_holiday_range(
         db.delete(row)
     db.flush()
     name = occasion if occasion is not None else holiday.occasion
+    next_category = category if category is not None else holiday.category
+    next_description = description if description is not None else holiday.description
     replacement = [
-        Holiday(school_id=school_id, occasion=name, holiday_date=day) for day in days
+        Holiday(
+            school_id=school_id,
+            occasion=name,
+            holiday_date=day,
+            category=next_category,
+            description=next_description,
+        )
+        for day in days
     ]
     db.add_all(replacement)
     db.commit()
@@ -458,6 +519,108 @@ def delete_holiday_group(db: Session, holiday: Holiday) -> int:
         db.delete(row)
     db.commit()
     return len(group)
+
+
+def holiday_conflicts(
+    db: Session,
+    school_id: int,
+    start_date: date,
+    end_date: date,
+    exclude_holiday_id: int | None = None,
+) -> dict:
+    """Everything already scheduled inside an inclusive date span.
+
+    This is read-only on purpose. A holiday is a closure layered over the
+    calendar, so overlapping an examination or a school event must be shown to
+    the administrator rather than applied by deleting or moving the other
+    record. The portal raises this list before saving and asks for an explicit
+    acknowledgement.
+
+    Holidays are returned grouped back into the break an admin recognises (one
+    row per day is storage, not presentation). The holiday being edited is
+    excluded so an edit is not reported as a conflict with itself.
+    """
+    excluded_ids: set[int] = set()
+    if exclude_holiday_id is not None:
+        target = get_holiday(db, school_id, exclude_holiday_id)
+        if target is not None:
+            excluded_ids = {row.holiday_id for row in holiday_group(db, target)}
+
+    rows = [
+        row
+        for row in list_holiday_rows(db, school_id, start_date, end_date)
+        if row.holiday_id not in excluded_ids
+    ]
+    holidays = [
+        {
+            "holiday_id": group[0].holiday_id,
+            "occasion": group[0].occasion,
+            "start_date": group[0].holiday_date,
+            "end_date": group[-1].holiday_date,
+            "category": group[0].category,
+        }
+        for group in group_consecutive_holidays(rows)
+    ]
+
+    events = (
+        db.query(AcademicEvent)
+        .filter(
+            AcademicEvent.school_id == school_id,
+            AcademicEvent.is_active.is_(True),
+            AcademicEvent.start_date <= end_date,
+            AcademicEvent.end_date >= start_date,
+        )
+        .order_by(AcademicEvent.start_date, AcademicEvent.title)
+        .all()
+    )
+
+    session_rows = (
+        db.query(
+            ExaminationSession,
+            Examination.name,
+            SchoolClass.name,
+            Subject.name,
+        )
+        .join(Examination, Examination.exam_id == ExaminationSession.exam_id)
+        .outerjoin(SchoolClass, SchoolClass.class_id == ExaminationSession.class_id)
+        .outerjoin(Subject, Subject.subject_id == ExaminationSession.subject_id)
+        .filter(
+            Examination.school_id == school_id,
+            ExaminationSession.status != "cancelled",
+            ExaminationSession.date >= start_date,
+            ExaminationSession.date <= end_date,
+        )
+        .order_by(ExaminationSession.date, ExaminationSession.start_time)
+        .all()
+    )
+
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "holidays": holidays,
+        "academic_events": [
+            {
+                "event_id": event.event_id,
+                "title": event.title,
+                "event_type": event.event_type,
+                "start_date": event.start_date,
+                "end_date": event.end_date,
+            }
+            for event in events
+        ],
+        "examination_sessions": [
+            {
+                "session_id": session.session_id,
+                "examination": exam_name,
+                "class_name": class_name,
+                "subject_name": subject_name,
+                "date": session.date,
+                "start_time": session.start_time,
+                "end_time": session.end_time,
+            }
+            for session, exam_name, class_name, subject_name in session_rows
+        ],
+    }
     db.commit()
 
 

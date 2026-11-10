@@ -146,6 +146,11 @@ class Holiday(AuditColumnsMixin, Base):
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     occasion = Column(String(120), nullable=False)
     holiday_date = Column(Date, nullable=False)
+    # Optional presentation fields. They are repeated on every row of a span so
+    # a single date can be rendered without joining anything else; ``None`` is
+    # treated as "other" for rows that predate categories.
+    category = Column(String(40), nullable=True)
+    description = Column(String(500), nullable=True)
 
     # A school cannot have two holidays on the same date; the timetable would
     # otherwise have to pick one arbitrarily when highlighting that column.

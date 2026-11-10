@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -8,6 +8,7 @@ from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import NotFoundError
 import repository as repo
 from schemas import (
+    TimetableDateRead,
     TimetableEntryRead, TimetableEntryUpdate, TimetableWeekCreate, TimetableWeekRead,
 )
 
@@ -44,6 +45,25 @@ def get_class_week(
     if not repo.get_class_in_school(db, class_id, school_id):
         raise NotFoundError("Class not found")
     return repo.get_class_week(db, class_id, school_id, week_start)
+
+
+@router.get("/class/{class_id}/day", response_model=TimetableDateRead)
+def get_class_day(
+    class_id: int,
+    day: date = Query(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin")),
+):
+    """The effective schedule for one date, with closures resolved.
+
+    A holiday empties ``active_entries`` (except explicit extra classes) while
+    leaving ``regular_entries`` intact, so callers can tell "no lesson" apart
+    from "lesson deleted".
+    """
+    if not repo.get_class_in_school(db, class_id, school_id):
+        raise NotFoundError("Class not found")
+    return repo.get_class_day(db, class_id, school_id, day)
 
 
 @router.post("/class/{class_id}/period", response_model=list[TimetableEntryRead], status_code=201)
