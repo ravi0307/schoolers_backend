@@ -15,6 +15,7 @@ from schemas import (
     StaffCreate, StaffUpdate, StaffRead,
     ParentCreate, ParentRead,
     StudentCreate, StudentUpdate, StudentRead,
+    StudentsListResponse, StudentsSummary,
     TeacherClassSubjectCreate,
     PromotionPreview, PromotionCommit, PromotionBatchRead,
     StudentSubjectEnroll, StudentSubjectUpdate, StudentSubjectRead,
@@ -233,19 +234,53 @@ def children_of_parent(
 
 
 # ---- Students ----
-@router.get("/students", response_model=list[StudentRead])
+@router.get("/students", response_model=StudentsListResponse)
 def list_students(
     search: str | None = Query(default=None),
     class_id: int | None = Query(default=None),
     unassigned_only: bool = Query(default=False),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    attendance_date: str | None = Query(default=None, description="ISO date (YYYY-MM-DD) to evaluate attendance status per student"),
+    include_inactive: bool = Query(default=False, description="Include inactive students (admin directory only)"),
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
 ):
-    return repo.student_responses(
-        db,
-        repo.list_students(db, school_id, search, class_id, unassigned_only),
+    the_date = None
+    if attendance_date:
+        from datetime import date as _date
+        try:
+            the_date = _date.fromisoformat(attendance_date)
+        except ValueError:
+            raise AppError("attendance_date must be in YYYY-MM-DD format", status_code=400)
+    students, total = repo.list_students(
+        db, school_id, search, class_id, unassigned_only, page, page_size,
+        the_date, include_inactive,
     )
+    return {
+        "students": repo.student_responses(db, students, the_date),
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+@router.get("/students/summary", response_model=StudentsSummary)
+def students_summary(
+    date: str | None = Query(default=None, description="ISO date (YYYY-MM-DD) for attendance counts; defaults to today"),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    from datetime import date as _date
+    the_date = None
+    if date:
+        try:
+            the_date = _date.fromisoformat(date)
+        except ValueError:
+            raise AppError("date must be in YYYY-MM-DD format", status_code=400)
+    return repo.students_summary(db, school_id, the_date)
 
 
 @router.post("/students", response_model=StudentRead, status_code=201)

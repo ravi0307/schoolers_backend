@@ -300,6 +300,7 @@ class StudentRead(BaseModel):
     birth_certificate_number: str | None = None
     documents: list[str] | None = None
     present_today: bool
+    attendance_status: str | None = None  # "present" | "absent" | null (not marked) for a given date
     parent_id: int | None = None
     parent_name: str | None = None
     parent_phone: str | None = None
@@ -309,6 +310,21 @@ class StudentRead(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class StudentsListResponse(BaseModel):
+    students: list[StudentRead]
+    total: int
+    page: int
+    page_size: int
+
+
+class StudentsSummary(BaseModel):
+    total_students: int
+    active_students: int
+    present_today: int
+    absent_today: int
+    not_marked_today: int
 
 
 class TeacherClassSubjectCreate(BaseModel):
