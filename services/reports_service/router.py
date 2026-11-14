@@ -93,10 +93,15 @@ def staff_report_list(
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     """Searchable, sortable, paginated staff report table (admin only)."""
-    return repo.staff_report_page(
-        db, school_id, q, designation, year_id, salary_from, salary_to,
-        date_from, date_to, page, page_size, sort, order,
-    )
+    try:
+        return repo.staff_report_page(
+            db, school_id, q, designation, year_id, salary_from, salary_to,
+            date_from, date_to, page, page_size, sort, order,
+        )
+    except ValueError as e:
+        if "salary_from cannot be after salary_to" in str(e):
+            raise NotFoundError("Invalid salary range: salary_from cannot be after salary_to")
+        raise
 
 
 @router.get("/school/{school_id}/overview", response_model=SchoolOverview)
@@ -218,10 +223,15 @@ def staff_report(
     financial-year window for salary history; `date_from`/`date_to` narrow the
     attendance section. Both default to the source modules' own windows.
     """
-    report = repo.staff_report(
-        db, school_id, staff_id, date_from=date_from, date_to=date_to,
-        salary_from=salary_from, salary_to=salary_to, year_id=year_id,
-    )
+    try:
+        report = repo.staff_report(
+            db, school_id, staff_id, date_from=date_from, date_to=date_to,
+            salary_from=salary_from, salary_to=salary_to, year_id=year_id,
+        )
+    except ValueError as e:
+        if "salary_from cannot be after salary_to" in str(e):
+            raise NotFoundError("Invalid salary range: salary_from cannot be after salary_to")
+        raise
     if report is None:
         raise NotFoundError("Staff not found")
     return report

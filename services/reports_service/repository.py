@@ -349,19 +349,26 @@ def _row_max(mark) -> int | None:
 
 
 def _summarize_marks(rows) -> dict:
-    present = [
+    # Students who sat the assessment (present), regardless of score/grade format.
+    assessed = [
         mark for mark in rows
-        if mark.assessment_status == "present" and mark.score is not None
+        if mark.assessment_status == "present"
     ]
-    obtained = sum(mark.score for mark in present)
-    possible = sum(_row_max(mark) or 0 for mark in present)
+    # Only marks with numeric scores contribute to obtained/possible/percentage.
+    scored = [
+        mark for mark in assessed
+        if mark.score is not None
+    ]
+    obtained = sum(mark.score for mark in scored)
+    possible = sum(_row_max(mark) or 0 for mark in scored)
     percentage = round(obtained / possible * 100, 1) if possible else None
     return {
-        "obtained": obtained if present else None,
+        "obtained": obtained if scored else None,
         "possible": possible if possible else None,
         "percentage": percentage,
-        "subjects_counted": len(present),
+        "subjects_counted": len(scored),
         "subjects_total": len(rows),
+        "subjects_assessed": len(assessed),
         "incomplete": (not rows) or any(
             mark.assessment_status != "present" for mark in rows
         ),
@@ -403,14 +410,24 @@ def _student_attendance_map(db: Session, school_id: int, student_ids: list[int],
     ).all():
         counts.setdefault(student_id, {})[status] = count
 
+    # Per-student date ranges, not combined across all students.
     span_query = (
-        db.query(func.min(Attendance.date), func.max(Attendance.date))
+        db.query(
+            Attendance.student_id,
+            func.min(Attendance.date),
+            func.max(Attendance.date),
+        )
         .join(Student, Student.student_id == Attendance.student_id)
         .filter(Student.school_id == school_id,
                 Attendance.student_id.in_(student_ids))
     )
     span_query = _date_range(span_query, Attendance.date, date_from, date_to)
-    first_day, last_day = span_query.one()
+    spans = {
+        student_id: (first_day, last_day)
+        for student_id, first_day, last_day in span_query.group_by(
+            Attendance.student_id
+        ).all()
+    }
 
     out = {}
     for student_id in student_ids:
@@ -418,6 +435,7 @@ def _student_attendance_map(db: Session, school_id: int, student_ids: list[int],
         present = status_counts.get("Present", 0)
         absent = sum(n for status, n in status_counts.items() if status != "Present")
         marked = present + absent
+        first_day, last_day = spans.get(student_id, (None, None))
         out[student_id] = {
             "present": present,
             "absent": absent,
@@ -920,7 +938,8 @@ def _salary(db: Session, school_id: int, staff_id: int,
         StaffSalary.staff_id == staff_id,
         StaffSalary.school_id == school_id,
     )
-    if window:
+    # An explicit window (even empty) restricts results; None means no window filter.
+    if window is not None:
         query = query.filter(StaffSalary.month.in_(window))
     rows = query.order_by(StaffSalary.month).all()
     records = [
@@ -999,12 +1018,15 @@ def staff_self_summary(
 
 def _salary_window(db: Session, school_id: int, year_id: int | None,
                    salary_from: str | None, salary_to: str | None,
-                   default_months: int = DEFAULT_SALARY_MONTHS) -> list[str]:
+                   default_months: int = DEFAULT_SALARY_MONTHS) -> list[str] | None:
     year = _academic_year(db, school_id, year_id)
     months = _year_months(year)
     if months:
         return months
     if salary_from and salary_to:
+        if salary_from > salary_to:
+            # Reversed explicit range — signal to caller to reject the request.
+            return None
         return _month_span(salary_from, salary_to)
     return _recent_months(default_months)
 
@@ -1030,6 +1052,9 @@ def staff_report(
         window = _salary_window(
             db, school_id, year_id, salary_from, salary_to, months
         )
+        if window is None:
+            # Reversed explicit salary range — reject the request.
+            raise ValueError("salary_from cannot be after salary_to")
 
     return {
         "staff": {
@@ -1164,14 +1189,15 @@ def student_report_page(
 
 
 def _salary_row_map(db: Session, school_id: int, staff_ids: list[int],
-                    window: list[str]) -> dict:
+                    window: list[str] | None) -> dict:
     if not staff_ids:
         return {}
     query = db.query(StaffSalary).filter(
         StaffSalary.school_id == school_id,
         StaffSalary.staff_id.in_(staff_ids),
     )
-    if window:
+    # An explicit window (even empty) restricts results; None means no window filter.
+    if window is not None:
         query = query.filter(StaffSalary.month.in_(window))
     rows = query.all()
     by_staff: dict[int, list] = {}
@@ -1205,7 +1231,7 @@ def staff_report_page(
     query = db.query(Staff).filter(Staff.school_id == school_id)
     if designation:
         query = query.filter(
-            func.coalesce(Staff.role_title, Staff.role) == designation
+            func.coalesce(func.nullif(Staff.role_title, ""), Staff.role) == designation
         )
     if q:
         like = f"%{q.strip()}%"
@@ -1224,6 +1250,9 @@ def staff_report_page(
     window = _salary_window(
         db, school_id, year_id, salary_from, salary_to
     )
+    if window is None:
+        # Reversed explicit salary range — reject the request.
+        raise ValueError("salary_from cannot be after salary_to")
     salary = _salary_row_map(db, school_id, ids, window)
 
     attendance_query = db.query(
@@ -1241,8 +1270,11 @@ def staff_report_page(
     ).all():
         counts.setdefault(staff_id, {})[status] = count
 
+    # Per-staff date ranges, not combined across all staff.
     span_query = db.query(
-        func.min(StaffAttendance.date), func.max(StaffAttendance.date)
+        StaffAttendance.staff_id,
+        func.min(StaffAttendance.date),
+        func.max(StaffAttendance.date),
     ).filter(
         StaffAttendance.school_id == school_id,
         StaffAttendance.staff_id.in_(ids),
@@ -1250,11 +1282,17 @@ def staff_report_page(
     span_query = _date_range(
         span_query, StaffAttendance.date, date_from, date_to
     )
-    first_day, last_day = span_query.one()
+    spans = {
+        staff_id: (first_day, last_day)
+        for staff_id, first_day, last_day in span_query.group_by(
+            StaffAttendance.staff_id
+        ).all()
+    }
 
     rows = []
     for staff in staff_rows:
         summary = _staff_status_counts(counts.get(staff.staff_id, {}))
+        first_day, last_day = spans.get(staff.staff_id, (None, None))
         summary.update({
             "from_date": str(first_day) if first_day else None,
             "to_date": str(last_day) if last_day else None,
@@ -1492,9 +1530,10 @@ def _academic_group_rows(rows, student_class: dict) -> tuple[list, list, list]:
     subject_groups: dict[int, dict] = {}
     exam_groups: dict[int, dict] = {}
     for mark, session, exam in rows:
-        present = mark.assessment_status == "present" and mark.score is not None
+        assessed = mark.assessment_status == "present"
+        scored = assessed and mark.score is not None
         maximum = _row_max(mark)
-        if present and maximum:
+        if scored and maximum:
             obtained, possible = mark.score, maximum
         else:
             obtained, possible = 0, 0
@@ -1506,8 +1545,8 @@ def _academic_group_rows(rows, student_class: dict) -> tuple[list, list, list]:
             )
             holder["obtained"] += obtained
             holder["possible"] += possible
-            holder["marks"] += 1 if present else 0
-            if present:
+            holder["marks"] += 1 if scored else 0
+            if assessed:
                 holder["students"].add(mark.student_id)
 
         holder = subject_groups.setdefault(
@@ -1516,8 +1555,8 @@ def _academic_group_rows(rows, student_class: dict) -> tuple[list, list, list]:
         )
         holder["obtained"] += obtained
         holder["possible"] += possible
-        holder["marks"] += 1 if present else 0
-        if present:
+        holder["marks"] += 1 if scored else 0
+        if assessed:
             holder["students"].add(mark.student_id)
 
         if exam is not None:
@@ -1535,8 +1574,8 @@ def _academic_group_rows(rows, student_class: dict) -> tuple[list, list, list]:
             holder["obtained"] += obtained
             holder["possible"] += possible
             holder["subjects"].add(mark.subject_id)
-            holder["marks"] += 1 if present else 0
-            if present:
+            holder["marks"] += 1 if scored else 0
+            if assessed:
                 holder["students"].add(mark.student_id)
     return class_groups, subject_groups, exam_groups
 
@@ -1587,12 +1626,18 @@ def dashboard(
     academic_rows = _mark_rows(
         db, school_id, student_ids, year_id, exam_id, period_id
     )
-    present_academic = [
+    # Students who sat assessments (present), regardless of score/grade format.
+    assessed_academic = [
         mark for mark, _session, _exam in academic_rows
-        if mark.assessment_status == "present" and mark.score is not None
+        if mark.assessment_status == "present"
     ]
-    obtained = sum(mark.score for mark in present_academic)
-    possible = sum(_row_max(mark) or 0 for mark in present_academic)
+    # Only marks with numeric scores contribute to obtained/possible/percentage.
+    scored_academic = [
+        mark for mark in assessed_academic
+        if mark.score is not None
+    ]
+    obtained = sum(mark.score for mark in scored_academic)
+    possible = sum(_row_max(mark) or 0 for mark in scored_academic)
     session_dates = sorted(
         session.date for _mark, session, _exam in academic_rows
         if session is not None and session.date is not None
@@ -1787,11 +1832,11 @@ def dashboard(
         },
         "academic": {
             "percentage": round(obtained / possible * 100, 1) if possible else None,
-            "obtained": obtained if present_academic else None,
+            "obtained": obtained if scored_academic else None,
             "possible": possible or None,
-            "marks_counted": len(present_academic),
+            "marks_counted": len(scored_academic),
             "students_assessed": len({
-                mark.student_id for mark in present_academic
+                mark.student_id for mark in assessed_academic
             }),
             "exams_counted": len(exam_ids),
             "incomplete_rows": sum(
