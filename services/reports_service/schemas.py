@@ -43,11 +43,15 @@ class ReportStudent(BaseModel):
     student_id: int
     name: str
     admission_no: str
+    roll_number: str | None = None
     class_id: int
     class_name: str | None = None
     date_of_birth: str | None = None
     gender: str | None = None
     photo_url: str | None = None
+    # The source module owns document uploads; the report only lists what is
+    # already attached, never accepts new files.
+    documents: list[str] = []
     # `created_at` is the only admission-ish date in the schema; there is no
     # admission_date column. Exposed as recorded_on rather than pretending.
     recorded_on: str | None = None
@@ -57,7 +61,12 @@ class ReportStudent(BaseModel):
 class SubjectMark(BaseModel):
     subject_id: int
     subject_name: str | None = None
-    score: int
+    # A subject nobody has scored yet has no mark; it is not a zero.
+    score: int | None = None
+    # Session rows carry the paper's maximum; legacy rows were scored out of
+    # 100. Null only when the source row genuinely has no maximum.
+    max_marks: int | None = None
+    percentage: float | None = None
 
 
 class TermMarks(BaseModel):
@@ -70,6 +79,10 @@ class TermMarks(BaseModel):
     # How many active subjects the school teaches, so the report can say
     # "3 of 6 subjects graded" instead of implying six straight As.
     total_subjects: int = 0
+    # Sums over marks that carry a maximum; null when no row can be totalled.
+    total_obtained: float | None = None
+    total_max: int | None = None
+    percentage: float | None = None
 
 
 class AttendanceDay(BaseModel):
@@ -87,12 +100,62 @@ class ReportAttendance(BaseModel):
     from_date: str | None = None
     to_date: str | None = None
     recent: list[AttendanceDay] = []
+    # The full day list for the selected reporting period, so the preview can
+    # draw a calendar without a second request. Student attendance has no
+    # leave/half-day statuses; they are always zero.
+    days: list[AttendanceDay] = []
+    on_leave: int = 0
+    half_day: int = 0
+
+
+class ReportGrade(BaseModel):
+    label: str
+    description: str | None = None
+
+
+class ReportExamSubject(BaseModel):
+    subject_id: int
+    subject_name: str
+    score: int | None = None
+    max_marks: int | None = None
+    percentage: float | None = None
+    assessment_status: str = "present"
+    # Only present when the examination pins a grade scale that defines a
+    # matching band (or the row carries a configured grade level).
+    grade: ReportGrade | None = None
+
+
+class ReportExam(BaseModel):
+    """One examination as it appears in a student's report.
+
+    Session marks are the only rows that belong to an examination; legacy
+    term marks have no exam to attach to and stay in `marks_by_term`.
+    """
+    exam_id: int
+    name: str
+    year_id: int
+    year_name: str | None = None
+    type_name: str | None = None
+    result_format: str = "marks"
+    status: str = "published"
+    start_date: str | None = None
+    end_date: str | None = None
+    subjects: list[ReportExamSubject] = []
+    obtained: float | None = None
+    possible: int | None = None
+    percentage: float | None = None
+    subjects_counted: int = 0
+    subjects_total: int = 0
+    incomplete: bool = False
+    # Resolved from the exam's configured scale; never invented.
+    grade: ReportGrade | None = None
 
 
 class StudentReport(BaseModel):
     student: ReportStudent
     terms: list[str] = []
     marks_by_term: list[TermMarks] = []
+    examinations: list[ReportExam] = []
     attendance: ReportAttendance
 
 
@@ -171,6 +234,8 @@ class StaffReportAttendance(BaseModel):
     from_date: str | None = None
     to_date: str | None = None
     recent: list[StaffAttendanceDay] = []
+    # Every marked day in the selected period, for the preview's calendar.
+    days: list[StaffAttendanceDay] = []
 
 
 class StaffSelfAttendance(StaffReportAttendance):
@@ -206,3 +271,299 @@ class StaffReport(BaseModel):
     staff: ReportStaff
     salary: ReportSalary
     attendance: StaffReportAttendance
+
+
+# ---- Reporting dashboard and paginated lists ------------------------------
+#
+# Everything below is derived server-side from rows the source modules already
+# own (students, staff, classes, marks, attendance, fees, payroll). Nothing
+# here is a new record or a separate reporting store; the models exist so the
+# dashboard and the tables agree on one response shape.
+
+
+class ReportYearOption(BaseModel):
+    year_id: int
+    name: str
+    start_date: str
+    end_date: str
+    is_active: bool = True
+
+
+class ReportClassOption(BaseModel):
+    class_id: int
+    name: str
+    student_count: int = 0
+
+
+class ReportExamOption(BaseModel):
+    exam_id: int
+    name: str
+    year_id: int
+    year_name: str | None = None
+    status: str
+    result_format: str
+    grade_scale_id: int | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+
+
+class DashboardAttendance(BaseModel):
+    percentage: float | None = None
+    present: int = 0
+    absent: int = 0
+    marked_days: int = 0
+    from_date: str | None = None
+    to_date: str | None = None
+
+
+class DashboardAcademic(BaseModel):
+    percentage: float | None = None
+    obtained: float | None = None
+    possible: int | None = None
+    marks_counted: int = 0
+    students_assessed: int = 0
+    exams_counted: int = 0
+    incomplete_rows: int = 0
+    from_date: str | None = None
+    to_date: str | None = None
+
+
+class ClassStrengthRow(BaseModel):
+    class_id: int
+    class_name: str
+    students: int = 0
+    male: int = 0
+    female: int = 0
+    other: int = 0
+
+
+class GenderCount(BaseModel):
+    gender: str
+    count: int
+
+
+class MonthlyCount(BaseModel):
+    month: str
+    count: int
+
+
+class ClassAttendanceRow(BaseModel):
+    class_id: int
+    class_name: str
+    present: int = 0
+    absent: int = 0
+    marked_days: int = 0
+    percentage: float | None = None
+
+
+class StudentAnalytics(BaseModel):
+    by_class: list[ClassStrengthRow] = []
+    gender: list[GenderCount] = []
+    admissions_by_month: list[MonthlyCount] = []
+    attendance_by_class: list[ClassAttendanceRow] = []
+
+
+class ClassPerformanceRow(BaseModel):
+    class_id: int
+    class_name: str
+    percentage: float | None = None
+    obtained: float | None = None
+    possible: int | None = None
+    students_assessed: int = 0
+    marks_counted: int = 0
+
+
+class SubjectPerformanceRow(BaseModel):
+    subject_id: int
+    subject_name: str
+    percentage: float | None = None
+    obtained: float | None = None
+    possible: int | None = None
+    students_count: int = 0
+    marks_counted: int = 0
+
+
+class ExamPerformanceRow(BaseModel):
+    exam_id: int
+    exam_name: str
+    year_id: int
+    year_name: str | None = None
+    result_format: str
+    percentage: float | None = None
+    obtained: float | None = None
+    possible: int | None = None
+    students_assessed: int = 0
+    subjects_counted: int = 0
+
+
+class AcademicAnalytics(BaseModel):
+    by_class: list[ClassPerformanceRow] = []
+    by_subject: list[SubjectPerformanceRow] = []
+    by_exam: list[ExamPerformanceRow] = []
+
+
+class DesignationCount(BaseModel):
+    value: str
+    count: int
+
+
+class StaffAttendanceSummary(BaseModel):
+    percentage: float | None = None
+    present: int = 0
+    absent: int = 0
+    on_leave: int = 0
+    half_day: int = 0
+    marked_days: int = 0
+    from_date: str | None = None
+    to_date: str | None = None
+
+
+class MonthlyAmount(BaseModel):
+    month: str
+    amount: float = 0.0
+    payments: int = 0
+
+
+class FeeSummary(BaseModel):
+    total_recorded: float = 0.0
+    payments_count: int = 0
+    students_paid: int = 0
+    from_month: str | None = None
+    to_month: str | None = None
+    monthly: list[MonthlyAmount] = []
+
+
+class PayrollSummary(BaseModel):
+    total_recorded: float = 0.0
+    payments_count: int = 0
+    staff_paid: int = 0
+    from_month: str | None = None
+    to_month: str | None = None
+    monthly: list[MonthlyAmount] = []
+
+
+class StaffAnalytics(BaseModel):
+    total: int = 0
+    active: int = 0
+    by_designation: list[DesignationCount] = []
+    attendance: StaffAttendanceSummary
+    payroll: PayrollSummary
+
+
+class DailyAttendanceRow(BaseModel):
+    date: str
+    present: int = 0
+    absent: int = 0
+    marked_days: int = 0
+    percentage: float | None = None
+
+
+class MonthlyAttendanceRow(BaseModel):
+    month: str
+    present: int = 0
+    absent: int = 0
+    marked_days: int = 0
+    percentage: float | None = None
+
+
+class AttendanceAnalytics(BaseModel):
+    by_class: list[ClassAttendanceRow] = []
+    daily: list[DailyAttendanceRow] = []
+    monthly: list[MonthlyAttendanceRow] = []
+
+
+class PaymentRow(BaseModel):
+    kind: str
+    person_id: int
+    person_name: str
+    month: str
+    amount: float
+    paid_on: str | None = None
+    note: str | None = None
+
+
+class FinancialAnalytics(BaseModel):
+    fees: FeeSummary
+    payroll: PayrollSummary
+    recent_payments: list[PaymentRow] = []
+
+
+class ReportDashboard(BaseModel):
+    school_id: int
+    students: int
+    staff: int
+    classes: int
+    attendance: DashboardAttendance
+    academic: DashboardAcademic
+    academic_years: list[ReportYearOption] = []
+    class_options: list[ReportClassOption] = []
+    examinations: list[ReportExamOption] = []
+    student_analytics: StudentAnalytics
+    academic_analytics: AcademicAnalytics
+    staff_analytics: StaffAnalytics
+    attendance_analytics: AttendanceAnalytics
+    financial_analytics: FinancialAnalytics
+
+
+class StudentAcademicSummary(BaseModel):
+    percentage: float | None = None
+    obtained: float | None = None
+    possible: int | None = None
+    subjects_counted: int = 0
+    subjects_total: int = 0
+    exams_counted: int = 0
+    incomplete: bool = False
+
+
+class StudentReportRow(BaseModel):
+    student_id: int
+    name: str
+    admission_no: str
+    roll_number: str | None = None
+    class_id: int
+    class_name: str | None = None
+    gender: str | None = None
+    photo_url: str | None = None
+    attendance: ReportAttendance
+    academic: StudentAcademicSummary
+
+
+class StudentReportPage(BaseModel):
+    items: list[StudentReportRow] = []
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    pages: int = 1
+
+
+class StaffSalarySummary(BaseModel):
+    window: list[str] = []
+    window_size: int = 0
+    months_paid: int = 0
+    months_without_record: int = 0
+    total_paid: float = 0.0
+    average_monthly: float | None = None
+    from_month: str | None = None
+    to_month: str | None = None
+
+
+class StaffReportRow(BaseModel):
+    staff_id: int
+    name: str
+    role: str
+    role_title: str | None = None
+    designation: str
+    person_type: str
+    phone: str | None = None
+    email: str | None = None
+    is_active: bool = True
+    attendance: StaffReportAttendance
+    salary: StaffSalarySummary
+
+
+class StaffReportPage(BaseModel):
+    items: list[StaffReportRow] = []
+    total: int = 0
+    page: int = 1
+    page_size: int = 20
+    pages: int = 1
