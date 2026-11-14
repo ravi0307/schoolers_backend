@@ -1,11 +1,198 @@
+"""Read-only reporting queries.
+
+Every function here reads rows owned by another module: students, staff,
+classes, marks, attendance, fees and payroll. Nothing is written, no reporting
+table exists, and no figure is invented. When a source has no rows the answer is
+None / an empty list -- never a confident zero.
+
+The reporting endpoints aggregate server-side so the tables and the dashboard
+cannot disagree about a percentage, and every query is scoped by school_id at
+the point where the rows are read.
+"""
+from datetime import date, datetime
+from math import ceil
+
+from sqlalchemy import func, distinct, or_
 from sqlalchemy.orm import Session
-from sqlalchemy import func, distinct
-from datetime import date
 
 from common.models import (
-    Staff, Student, Parent, ParentStudent, SchoolClass, Subject, LeaveRequest,
-    Route, Attendance, Mark, StaffSalary, StaffAttendance,
+    AcademicYear, Attendance, Examination, ExaminationSession, ExaminationType,
+    GradeLevel, Mark, Parent, ParentStudent, Route, SchoolClass, Staff,
+    StaffAttendance, StaffSalary, Student, StudentFee, Subject, LeaveRequest,
 )
+
+
+# ---- Shared helpers --------------------------------------------------------
+
+
+def _date_range(query, column, date_from, date_to):
+    if date_from is not None:
+        query = query.filter(column >= date_from)
+    if date_to is not None:
+        query = query.filter(column <= date_to)
+    return query
+
+
+def _class_name(db: Session, school_id: int, class_id: int) -> str | None:
+    if not class_id:
+        return None
+    return (
+        db.query(SchoolClass.name)
+        .filter(SchoolClass.class_id == class_id, SchoolClass.school_id == school_id)
+        .scalar()
+    )
+
+
+def _academic_year(db: Session, school_id: int, year_id: int | None):
+    if year_id is None:
+        return None
+    return (
+        db.query(AcademicYear)
+        .filter(AcademicYear.year_id == year_id, AcademicYear.school_id == school_id)
+        .first()
+    )
+
+
+def _year_options(db: Session, school_id: int) -> list[dict]:
+    rows = (
+        db.query(AcademicYear)
+        .filter(AcademicYear.school_id == school_id)
+        .order_by(AcademicYear.start_date.desc(), AcademicYear.year_id.desc())
+        .all()
+    )
+    return [
+        {
+            "year_id": year.year_id,
+            "name": year.name,
+            "start_date": str(year.start_date),
+            "end_date": str(year.end_date),
+            "is_active": bool(year.is_active),
+        }
+        for year in rows
+    ]
+
+
+def _class_options(db: Session, school_id: int) -> list[dict]:
+    classes = (
+        db.query(SchoolClass)
+        .filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True))
+        .order_by(SchoolClass.name)
+        .all()
+    )
+    counts = dict(
+        db.query(Student.class_id, func.count(Student.student_id))
+        .filter(Student.school_id == school_id, Student.is_active.is_(True))
+        .group_by(Student.class_id)
+        .all()
+    )
+    return [
+        {
+            "class_id": row.class_id,
+            "name": row.name,
+            "student_count": counts.get(row.class_id, 0),
+        }
+        for row in classes
+    ]
+
+
+def _exam_options(db: Session, school_id: int) -> list[dict]:
+    exams = (
+        db.query(Examination)
+        .filter(Examination.school_id == school_id)
+        .order_by(Examination.year_id.desc(), Examination.name)
+        .all()
+    )
+    year_names = dict(
+        db.query(AcademicYear.year_id, AcademicYear.name)
+        .filter(AcademicYear.school_id == school_id)
+        .all()
+    )
+    dates = dict(
+        (
+            exam_id,
+            (str(first), str(last)),
+        )
+        for exam_id, first, last in (
+            db.query(
+                ExaminationSession.exam_id,
+                func.min(ExaminationSession.date),
+                func.max(ExaminationSession.date),
+            )
+            .join(Examination, Examination.exam_id == ExaminationSession.exam_id)
+            .filter(Examination.school_id == school_id)
+            .group_by(ExaminationSession.exam_id)
+            .all()
+        )
+    )
+    return [
+        {
+            "exam_id": exam.exam_id,
+            "name": exam.name,
+            "year_id": exam.year_id,
+            "year_name": year_names.get(exam.year_id),
+            "status": exam.status,
+            "result_format": exam.result_format_expectation,
+            "grade_scale_id": exam.grade_scale_id,
+            "start_date": dates.get(exam.exam_id, (None, None))[0],
+            "end_date": dates.get(exam.exam_id, (None, None))[1],
+        }
+        for exam in exams
+    ]
+
+
+def _month_span(start: str, end: str) -> list[str]:
+    """Every 'YYYY-MM' from start to end inclusive, oldest first."""
+    start_year, start_month = int(start[:4]), int(start[5:7])
+    end_year, end_month = int(end[:4]), int(end[5:7])
+    months = []
+    year, month = start_year, start_month
+    while (year, month) <= (end_year, end_month):
+        months.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month == 13:
+            year, month = year + 1, 1
+    return months
+
+
+def _year_months(year) -> list[str]:
+    if year is None:
+        return []
+    return _month_span(str(year.start_date)[:7], str(year.end_date)[:7])
+
+
+def _recent_months(count: int, today: date | None = None) -> list[str]:
+    """`count` calendar months ending at `today` (or now), oldest first."""
+    if today is None:
+        today = date.today()
+    year, month = today.year, today.month
+    months = []
+    for _ in range(count):
+        months.append(f"{year:04d}-{month:02d}")
+        month -= 1
+        if month == 0:
+            year, month = year - 1, 12
+    return list(reversed(months))
+
+
+def _month_anchor(end: str | None) -> date | None:
+    """Turn a 'YYYY-MM' page anchor into the date _recent_months counts back
+    from, or None to mean "the current month"."""
+    if not end:
+        return None
+    return date(int(end[:4]), int(end[5:7]), 1)
+
+
+def _percentage(present: int, marked: int) -> float | None:
+    # None, not 0 and not 100, when nothing was ever marked.
+    return round(present * 100.0 / marked, 1) if marked else None
+
+
+def _term_sort_key(term: str):
+    """Sort 'Term 2' before 'Term 10', and keep unrecognised labels stable."""
+    digits = "".join(ch for ch in term if ch.isdigit())
+    if digits:
+        return (0, int(digits), term)
+    return (1, 0, term)
 
 
 def school_overview(db: Session, school_id: int) -> dict:
@@ -21,18 +208,33 @@ def school_overview(db: Session, school_id: int) -> dict:
         Staff.person_type != "teacher",
         Staff.is_active.is_(True),
     ).scalar()
-    students = db.query(func.count(Student.student_id)).filter(Student.school_id == school_id, Student.is_active.is_(True)).scalar()
-    parents = db.query(func.count(distinct(Parent.parent_id))).filter(Parent.school_id == school_id, Parent.is_active.is_(True)).scalar()
-    classes = db.query(func.count(SchoolClass.class_id)).filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)).scalar()
+    students = db.query(func.count(Student.student_id)).filter(
+        Student.school_id == school_id, Student.is_active.is_(True)
+    ).scalar()
+    parents = db.query(func.count(distinct(Parent.parent_id))).filter(
+        Parent.school_id == school_id, Parent.is_active.is_(True)
+    ).scalar()
+    classes = db.query(func.count(SchoolClass.class_id)).filter(
+        SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)
+    ).scalar()
     pending_leave = db.query(func.count(LeaveRequest.leave_id)).filter(
-        LeaveRequest.school_id == school_id, LeaveRequest.status == "Pending", LeaveRequest.is_active.is_(True)
+        LeaveRequest.school_id == school_id,
+        LeaveRequest.status == "Pending",
+        LeaveRequest.is_active.is_(True),
     ).scalar()
     active_routes = db.query(func.count(Route.route_id)).filter(
-        Route.school_id == school_id, Route.status == "On route", Route.is_active.is_(True)
+        Route.school_id == school_id,
+        Route.status == "On route",
+        Route.is_active.is_(True),
     ).scalar()
     return {
-        "school_id": school_id, "teachers": teachers, "staff": staff, "students": students,
-        "parents": parents, "classes": classes, "pending_leave_requests": pending_leave,
+        "school_id": school_id,
+        "teachers": teachers,
+        "staff": staff,
+        "students": students,
+        "parents": parents,
+        "classes": classes,
+        "pending_leave_requests": pending_leave,
         "active_routes": active_routes,
     }
 
@@ -54,24 +256,191 @@ def class_attendance_trend(db: Session, class_id: int, days: int = 14) -> list[d
     return sorted(by_date.values(), key=lambda r: r["date"])
 
 
+# ---- Marks and attendance aggregation -------------------------------------
+
+
+def _mark_rows(db: Session, school_id: int, student_ids: list[int],
+               year_id: int | None = None, exam_id: int | None = None,
+               period_id: int | None = None):
+    """Published, non-withheld marks for one school, with exam context.
+
+    Legacy (session-less) rows carry no examination and are therefore only
+    included when no examination filter is active. The examination tables are
+    only read when at least one mark actually points at a session, which keeps
+    this usable in a legacy-only database/test fixture that never created the
+    examination schema.
+    """
+    if not student_ids:
+        return []
+    query = db.query(Mark).filter(
+        Mark.student_id.in_(student_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    )
+    filtered = (
+        year_id is not None or exam_id is not None or period_id is not None
+    )
+    if filtered:
+        query = (
+            query
+            .join(
+                ExaminationSession,
+                Mark.examination_session_id == ExaminationSession.session_id,
+            )
+            .join(Examination, ExaminationSession.exam_id == Examination.exam_id)
+            .filter(
+                Mark.examination_session_id.is_not(None),
+                Examination.school_id == school_id,
+            )
+        )
+        if year_id is not None:
+            query = query.filter(Examination.year_id == year_id)
+        if exam_id is not None:
+            query = query.filter(Examination.exam_id == exam_id)
+        if period_id is not None:
+            query = query.filter(Examination.period_id == period_id)
+    marks = query.order_by(Mark.term, Mark.subject_id).all()
+    if not marks:
+        return []
+
+    session_ids = {
+        mark.examination_session_id for mark in marks
+        if mark.examination_session_id is not None
+    }
+    if not session_ids:
+        return [(mark, None, None) for mark in marks]
+
+    sessions = (
+        db.query(ExaminationSession)
+        .filter(ExaminationSession.session_id.in_(session_ids))
+        .all()
+    )
+    session_map = {session.session_id: session for session in sessions}
+    exam_ids = {session.exam_id for session in sessions}
+    exams = (
+        db.query(Examination)
+        .filter(
+            Examination.exam_id.in_(exam_ids),
+            Examination.school_id == school_id,
+        )
+        .all()
+    ) if exam_ids else []
+    exam_map = {exam.exam_id: exam for exam in exams}
+    rows = []
+    for mark in marks:
+        session = session_map.get(mark.examination_session_id)
+        exam = exam_map.get(session.exam_id) if session is not None else None
+        # A session from another school is not part of this report.
+        if mark.examination_session_id is not None and exam is None:
+            continue
+        rows.append((mark, session, exam))
+    return rows
+
+
+def _row_max(mark) -> int | None:
+    """The captured maximum, or 100 for a legacy row.
+
+    Legacy marks were always scored out of 100 by contract; session rows carry
+    their own paper maximum and must never be assumed to be out of 100.
+    """
+    if mark.max_marks is not None:
+        return mark.max_marks
+    return 100 if mark.examination_session_id is None else None
+
+
+def _summarize_marks(rows) -> dict:
+    present = [
+        mark for mark in rows
+        if mark.assessment_status == "present" and mark.score is not None
+    ]
+    obtained = sum(mark.score for mark in present)
+    possible = sum(_row_max(mark) or 0 for mark in present)
+    percentage = round(obtained / possible * 100, 1) if possible else None
+    return {
+        "obtained": obtained if present else None,
+        "possible": possible if possible else None,
+        "percentage": percentage,
+        "subjects_counted": len(present),
+        "subjects_total": len(rows),
+        "incomplete": (not rows) or any(
+            mark.assessment_status != "present" for mark in rows
+        ),
+    }
+
+
+def _student_academic_map(db: Session, school_id: int, student_ids: list[int],
+                          year_id=None, exam_id=None, period_id=None) -> dict:
+    """Per-student performance from published rows, in one read."""
+    rows = _mark_rows(db, school_id, student_ids, year_id, exam_id, period_id)
+    by_student: dict[int, list] = {}
+    exams_by_student: dict[int, set] = {}
+    for mark, _session, exam in rows:
+        by_student.setdefault(mark.student_id, []).append(mark)
+        if exam is not None:
+            exams_by_student.setdefault(mark.student_id, set()).add(exam.exam_id)
+    out = {}
+    for student_id in student_ids:
+        summary = _summarize_marks(by_student.get(student_id, []))
+        summary["exams_counted"] = len(exams_by_student.get(student_id, set()))
+        out[student_id] = summary
+    return out
+
+
+def _student_attendance_map(db: Session, school_id: int, student_ids: list[int],
+                            date_from=None, date_to=None) -> dict:
+    if not student_ids:
+        return {}
+    query = (
+        db.query(Attendance.student_id, Attendance.status, func.count())
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(Student.school_id == school_id,
+                Attendance.student_id.in_(student_ids))
+    )
+    query = _date_range(query, Attendance.date, date_from, date_to)
+    counts: dict[int, dict] = {}
+    for student_id, status, count in query.group_by(
+        Attendance.student_id, Attendance.status
+    ).all():
+        counts.setdefault(student_id, {})[status] = count
+
+    span_query = (
+        db.query(func.min(Attendance.date), func.max(Attendance.date))
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(Student.school_id == school_id,
+                Attendance.student_id.in_(student_ids))
+    )
+    span_query = _date_range(span_query, Attendance.date, date_from, date_to)
+    first_day, last_day = span_query.one()
+
+    out = {}
+    for student_id in student_ids:
+        status_counts = counts.get(student_id, {})
+        present = status_counts.get("Present", 0)
+        absent = sum(n for status, n in status_counts.items() if status != "Present")
+        marked = present + absent
+        out[student_id] = {
+            "present": present,
+            "absent": absent,
+            "marked_days": marked,
+            "percentage": _percentage(present, marked),
+            "from_date": str(first_day) if first_day else None,
+            "to_date": str(last_day) if last_day else None,
+            "recent": [],
+            "days": [],
+            "on_leave": 0,
+            "half_day": 0,
+        }
+    return out
+
+
 # ---- Per-student report ----------------------------------------------------
-#
-# Assembled server-side on purpose. The marks endpoint returns subject_id with
-# no name, and the student endpoint returns class_id with no name, so a client
-# doing this itself would have to load every subject and every class to render
-# one report, then re-derive the same joins for the next student. Here it is
-# one indexed read per section, and the school check happens once.
+
 
 RECENT_ATTENDANCE_DAYS = 30
 
 
 def _student_or_none(db: Session, school_id: int, student_id: int):
-    """The student, but only if they belong to the caller's school.
-
-    Returning None for a student in another school is what makes this safe:
-    the router turns it into the same 404 a genuinely missing student gets, so
-    the endpoint cannot be used to probe for which student ids exist elsewhere.
-    """
+    """The student, but only if they belong to the caller's school."""
     return (
         db.query(Student)
         .filter(Student.student_id == student_id, Student.school_id == school_id)
@@ -79,23 +448,8 @@ def _student_or_none(db: Session, school_id: int, student_id: int):
     )
 
 
-def _class_name(db: Session, school_id: int, class_id: int) -> str | None:
-    if not class_id:
-        return None
-    return (
-        db.query(SchoolClass.name)
-        .filter(SchoolClass.class_id == class_id, SchoolClass.school_id == school_id)
-        .scalar()
-    )
-
-
 def _guardians(db: Session, school_id: int, student_id: int) -> list[dict]:
-    """Every guardian linked to the student, not just the first.
-
-    people_service resolves a student's parent with .first() on parent_id, which
-    quietly drops a second guardian. On a report card the guardians are the
-    point, so every link is read and the relationship travels with it.
-    """
+    """Every guardian linked to the student, not just the first."""
     rows = (
         db.query(Parent, ParentStudent.relationship_)
         .join(ParentStudent, ParentStudent.parent_id == Parent.parent_id)
@@ -120,13 +474,33 @@ def _guardians(db: Session, school_id: int, student_id: int) -> list[dict]:
     ]
 
 
-def _marks_by_term(db: Session, school_id: int, student_id: int) -> list[dict]:
-    """Scores grouped by term, with subject names and an average per term.
+def _documents(value) -> list[str]:
+    """A student's uploaded documents as display strings.
 
-    Terms are ordered by the data rather than assumed to be "Term 1..3":
-    `term` is free text, so a school could be using "Semester 1" and a hardcoded
-    ordering would either drop terms or invent one.
+    The column is free-form JSON written by the people module. The report only
+    lists what is already attached; it never uploads or edits anything.
     """
+    if not value:
+        return []
+    items = value if isinstance(value, list) else [value]
+    out = []
+    for item in items:
+        if isinstance(item, str):
+            if item:
+                out.append(item)
+        elif isinstance(item, dict):
+            label = (
+                item.get("name") or item.get("file_name")
+                or item.get("url") or item.get("path")
+            )
+            if label:
+                out.append(str(label))
+    return out
+
+
+def _marks_by_term(db: Session, school_id: int, student_id: int,
+                   year_id=None, exam_id=None, period_id=None) -> list[dict]:
+    """Scores grouped by term, with subject names and an average per term."""
     subject_names = dict(
         db.query(Subject.subject_id, Subject.name)
         .filter(Subject.school_id == school_id)
@@ -137,22 +511,27 @@ def _marks_by_term(db: Session, school_id: int, student_id: int) -> list[dict]:
         Subject.is_active.is_(True),
     ).scalar() or 0
 
-    rows = (
-        db.query(Mark.term, Mark.subject_id, Mark.score)
-        .filter(Mark.student_id == student_id)
-        .order_by(Mark.term, Mark.subject_id)
-        .all()
-    )
+    rows = _mark_rows(db, school_id, [student_id], year_id, exam_id, period_id)
 
     by_term: dict[str, list[dict]] = {}
-    for term, subject_id, score in rows:
-        by_term.setdefault(term, []).append(
+    for mark, _session, _exam in sorted(
+        rows, key=lambda row: (row[0].term, row[0].subject_id)
+    ):
+        maximum = _row_max(mark)
+        by_term.setdefault(mark.term, []).append(
             {
-                "subject_id": subject_id,
+                "subject_id": mark.subject_id,
                 # A subject deleted after marks were entered leaves a dangling
                 # id. Show the id rather than dropping the score silently.
-                "subject_name": subject_names.get(subject_id, f"Subject {subject_id}"),
-                "score": score,
+                "subject_name": subject_names.get(
+                    mark.subject_id, f"Subject {mark.subject_id}"
+                ),
+                "score": mark.score,
+                "max_marks": maximum,
+                "percentage": (
+                    round(mark.score / maximum * 100, 1)
+                    if mark.score is not None and maximum else None
+                ),
             }
         )
 
@@ -160,157 +539,267 @@ def _marks_by_term(db: Session, school_id: int, student_id: int) -> list[dict]:
     out = []
     for term in terms:
         subjects = by_term[term]
-        scores = [s["score"] for s in subjects]
+        scores = [s["score"] for s in subjects if s["score"] is not None]
+        graded = len(scores)
+        total_obtained = sum(
+            s["score"] for s in subjects
+            if s["score"] is not None and s["max_marks"] is not None
+        )
+        total_max = sum(
+            s["max_marks"] for s in subjects
+            if s["score"] is not None and s["max_marks"] is not None
+        )
         out.append(
             {
                 "term": term,
                 "subjects": subjects,
                 "average": round(sum(scores) / len(scores), 1) if scores else None,
-                "graded_subjects": len(subjects),
+                "graded_subjects": graded,
                 "total_subjects": total_subjects,
+                "total_obtained": total_obtained if graded else None,
+                "total_max": total_max if total_max else None,
+                "percentage": (
+                    round(total_obtained / total_max * 100, 1)
+                    if total_max else None
+                ),
             }
         )
     return out
 
 
-def _term_sort_key(term: str):
-    """Sort 'Term 2' before 'Term 10', and keep unrecognised labels stable.
-
-    A plain string sort puts "Term 10" before "Term 2" and buries it, and a
-    school using "Semester 1" would sort somewhere arbitrary. Extracting the
-    first number when there is one handles both, with the label as tiebreak.
-    """
-    digits = "".join(ch for ch in term if ch.isdigit())
-    if digits:
-        return (0, int(digits), term)
-    return (1, 0, term)
+def _grade_level_map(db: Session, level_ids: set[int]) -> dict:
+    if not level_ids:
+        return {}
+    rows = db.query(GradeLevel).filter(GradeLevel.level_id.in_(level_ids)).all()
+    return {
+        row.level_id: {"label": row.label, "description": row.description}
+        for row in rows
+    }
 
 
-def _attendance(db: Session, student_id: int) -> dict:
-    """Counts over the student's whole attendance record, plus recent days.
-
-    There is no term or session concept to bound a report by, and the only
-    correct answer to "how often was this student present" is over every row
-    that exists. The covered date range is returned so the UI can say which
-    period the numbers describe, rather than implying they are current.
-    """
-    counts = dict(
-        db.query(Attendance.status, func.count())
-        .filter(Attendance.student_id == student_id)
-        .group_by(Attendance.status)
+def _grade_band_map(db: Session, scale_ids: set[int]) -> dict:
+    if not scale_ids:
+        return {}
+    rows = (
+        db.query(GradeLevel)
+        .filter(
+            GradeLevel.scale_id.in_(scale_ids),
+            GradeLevel.min_score.is_not(None),
+            GradeLevel.max_score.is_not(None),
+        )
+        .order_by(GradeLevel.rank)
         .all()
     )
+    out: dict[int, list] = {}
+    for row in rows:
+        out.setdefault(row.scale_id, []).append(row)
+    return out
+
+
+def _grade_for_percentage(bands: dict, scale_id: int | None, percentage):
+    """A grade only when the exam's configured scale defines numeric bands.
+
+    No thresholds are invented here; without bands the answer is None.
+    """
+    if scale_id is None or percentage is None:
+        return None
+    for level in bands.get(scale_id, []):
+        if level.min_score <= percentage <= level.max_score:
+            return {"label": level.label, "description": level.description}
+    return None
+
+
+def _examinations(db: Session, school_id: int, student_id: int,
+                  year_id=None, exam_id=None, period_id=None) -> list[dict]:
+    """Session marks grouped by examination, with configured grades only."""
+    rows = _mark_rows(db, school_id, [student_id], year_id, exam_id, period_id)
+    grouped: dict[int, dict] = {}
+    for mark, session, exam in rows:
+        if session is None or exam is None:
+            continue
+        holder = grouped.setdefault(
+            exam.exam_id,
+            {"exam": exam, "sessions": [], "rows": []},
+        )
+        holder["sessions"].append(session)
+        holder["rows"].append(mark)
+    if not grouped:
+        return []
+
+    year_names = dict(
+        db.query(AcademicYear.year_id, AcademicYear.name)
+        .filter(AcademicYear.school_id == school_id)
+        .all()
+    )
+    type_names = dict(
+        db.query(ExaminationType.type_id, ExaminationType.name)
+        .filter(ExaminationType.school_id == school_id)
+        .all()
+    )
+    subject_names = dict(
+        db.query(Subject.subject_id, Subject.name)
+        .filter(Subject.school_id == school_id)
+        .all()
+    )
+    level_ids = {
+        mark.grade_level_id for holder in grouped.values()
+        for mark in holder["rows"] if mark.grade_level_id is not None
+    }
+    level_map = _grade_level_map(db, level_ids)
+    scale_ids = {
+        holder["exam"].grade_scale_id for holder in grouped.values()
+        if holder["exam"].grade_scale_id is not None
+    }
+    bands = _grade_band_map(db, scale_ids)
+
+    out = []
+    for exam_id_value, holder in grouped.items():
+        exam = holder["exam"]
+        summary = _summarize_marks(holder["rows"])
+        subjects = []
+        for mark in sorted(holder["rows"], key=lambda row: row.subject_id):
+            maximum = _row_max(mark)
+            percentage = (
+                round(mark.score / maximum * 100, 1)
+                if mark.score is not None and maximum else None
+            )
+            if mark.grade_level_id is not None:
+                grade = level_map.get(mark.grade_level_id)
+            else:
+                grade = _grade_for_percentage(
+                    bands, exam.grade_scale_id, percentage
+                )
+            subjects.append(
+                {
+                    "subject_id": mark.subject_id,
+                    "subject_name": subject_names.get(
+                        mark.subject_id, f"Subject {mark.subject_id}"
+                    ),
+                    "score": mark.score,
+                    "max_marks": maximum,
+                    "percentage": percentage,
+                    "assessment_status": mark.assessment_status,
+                    "grade": grade,
+                }
+            )
+        dates = sorted(s.date for s in holder["sessions"] if s.date is not None)
+        overall_grade = _grade_for_percentage(
+            bands, exam.grade_scale_id, summary["percentage"]
+        ) if exam.result_format_expectation == "marks" else None
+        out.append(
+            {
+                "exam_id": exam.exam_id,
+                "name": exam.name,
+                "year_id": exam.year_id,
+                "year_name": year_names.get(exam.year_id),
+                "type_name": type_names.get(exam.type_id),
+                "result_format": exam.result_format_expectation,
+                "status": exam.status,
+                "start_date": str(dates[0]) if dates else None,
+                "end_date": str(dates[-1]) if dates else None,
+                "subjects": subjects,
+                **summary,
+                "grade": overall_grade,
+            }
+        )
+    return sorted(out, key=lambda row: (row["start_date"] or "", row["name"]))
+
+
+def _attendance(db: Session, student_id: int,
+                date_from=None, date_to=None) -> dict:
+    """Counts over the student's attendance record, plus every marked day."""
+    counts_query = db.query(Attendance.status, func.count()).filter(
+        Attendance.student_id == student_id
+    )
+    counts_query = _date_range(counts_query, Attendance.date, date_from, date_to)
+    counts = dict(counts_query.group_by(Attendance.status).all())
     present = counts.get("Present", 0)
     # The column is constrained to Present/Absent, but an older row with any
     # other status must still be counted as a marked day rather than vanish.
     absent = sum(n for status, n in counts.items() if status != "Present")
     marked = present + absent
 
-    span = (
-        db.query(func.min(Attendance.date), func.max(Attendance.date))
-        .filter(Attendance.student_id == student_id)
-        .one()
+    day_query = db.query(Attendance.date, Attendance.status).filter(
+        Attendance.student_id == student_id
     )
-    first_day, last_day = span
-
-    recent = [
-        {"date": str(day), "status": status}
-        for day, status in db.query(Attendance.date, Attendance.status)
-        .filter(Attendance.student_id == student_id)
-        .order_by(Attendance.date.desc())
-        .limit(RECENT_ATTENDANCE_DAYS)
-        .all()
-    ]
+    day_query = _date_range(day_query, Attendance.date, date_from, date_to)
+    rows = day_query.order_by(Attendance.date.desc()).all()
+    first_day = rows[-1][0] if rows else None
+    last_day = rows[0][0] if rows else None
 
     return {
         "present": present,
         "absent": absent,
         "marked_days": marked,
-        # None, not 0 and not 100, when nothing was ever marked.
-        "percentage": round(present * 100.0 / marked, 1) if marked else None,
+        "percentage": _percentage(present, marked),
         "from_date": str(first_day) if first_day else None,
         "to_date": str(last_day) if last_day else None,
-        "recent": recent,
+        "recent": [
+            {"date": str(day), "status": status}
+            for day, status in rows[:RECENT_ATTENDANCE_DAYS]
+        ],
+        "days": [
+            {"date": str(day), "status": status}
+            for day, status in rows
+        ],
+        "on_leave": 0,
+        "half_day": 0,
     }
 
 
-def student_report(db: Session, school_id: int, student_id: int) -> dict | None:
+def student_report(db: Session, school_id: int, student_id: int,
+                   year_id: int | None = None, exam_id: int | None = None,
+                   period_id: int | None = None,
+                   date_from=None, date_to=None) -> dict | None:
     student = _student_or_none(db, school_id, student_id)
     if student is None:
         return None
 
-    marks_by_term = _marks_by_term(db, school_id, student_id)
+    marks_by_term = _marks_by_term(
+        db, school_id, student_id, year_id, exam_id, period_id
+    )
     return {
         "student": {
             "student_id": student.student_id,
             "name": student.name,
             "admission_no": student.admission_no,
+            "roll_number": student.roll_number,
             "class_id": student.class_id,
             "class_name": _class_name(db, school_id, student.class_id),
             "date_of_birth": str(student.date_of_birth) if student.date_of_birth else None,
             "gender": student.gender,
             "photo_url": student.photo_url,
+            "documents": _documents(student.documents),
             "recorded_on": str(student.created_at) if student.created_at else None,
             "guardians": _guardians(db, school_id, student.student_id),
         },
         "terms": [t["term"] for t in marks_by_term],
         "marks_by_term": marks_by_term,
-        "attendance": _attendance(db, student.student_id),
+        "examinations": _examinations(
+            db, school_id, student_id, year_id, exam_id, period_id
+        ),
+        "attendance": _attendance(db, student.student_id, date_from, date_to),
     }
 
 
 # ---- Per-staff report -------------------------------------------------------
-#
-# The same shape as the student report, about the people who get paid rather
-# than the people who study. Salary and attendance are both assembled here so
-# one school-scoped read answers the whole popup, and the paid date travels
-# with every amount (editing a figure is not a second payment).
+
 
 DEFAULT_SALARY_MONTHS = 6
 
 
-def _recent_months(count: int, today: date | None = None) -> list[str]:
-    """`count` calendar months ending at `today` (or now), oldest first."""
-    if today is None:
-        today = date.today()
-    year, month = today.year, today.month
-    months = []
-    for _ in range(count):
-        months.append(f"{year:04d}-{month:02d}")
-        month -= 1
-        if month == 0:
-            year, month = year - 1, 12
-    return list(reversed(months))
+def _staff_or_none(db: Session, school_id: int, staff_id: int):
+    """The staff member, but only if they belong to the caller's school."""
+    return (
+        db.query(Staff)
+        .filter(Staff.staff_id == staff_id, Staff.school_id == school_id)
+        .first()
+    )
 
 
-def _month_anchor(end: str | None) -> date | None:
-    """Turn a 'YYYY-MM' page anchor into the date _recent_months counts back
-    from, or None to mean "the current month".
-
-    Same contract as the accounts grid's month_window(end=...), so the two
-    sheets cannot disagree about what "the last six months" means.
-    """
-    if not end:
-        return None
-    return date(int(end[:4]), int(end[5:7]), 1)
-
-
-def _attendance_days(
-    db: Session,
-    school_id: int,
-    staff_id: int,
-    month: str | None,
-) -> list[dict]:
-    """Every marked day, newest first, optionally narrowed to one 'YYYY-MM'.
-
-    Unlike the admin report's `recent` list this is not capped, because a person
-    reading their own register wants their whole history rather than a 30-day
-    window. `month` filters server-side rather than in the client so an
-    unfiltered history is never shipped to the browser just to be discarded.
-
-    Scoped by school_id as well as staff_id, matching the salary read: a stray
-    row written against another school must not surface here.
-    """
+def _attendance_days(db: Session, school_id: int, staff_id: int,
+                     month: str | None) -> list[dict]:
+    """Every marked day, newest first, optionally narrowed to one 'YYYY-MM'."""
     q = db.query(
         StaffAttendance.date, StaffAttendance.status,
         StaffAttendance.check_in, StaffAttendance.check_out,
@@ -337,15 +826,10 @@ def _attendance_days(
     ]
 
 
-def _attendance_counts(db: Session, school_id: int, staff_id: int, month: str | None) -> dict:
-    """Present/absent/leave/half-day tallies over the whole register, or over
-    one month when `month` is given.
-
-    Counts are always scoped the same way as the day list beside them, so the
-    percentage on screen always describes the rows the user can actually see.
-    That is the difference from the admin report, whose counters span everything
-    while its list shows only the last 30 days.
-    """
+def _attendance_counts(db: Session, school_id: int, staff_id: int,
+                       month: str | None) -> dict:
+    """Present/absent/leave/half-day tallies over the whole register, or one
+    month when `month` is given."""
     q = db.query(StaffAttendance.status, func.count()).filter(
         StaffAttendance.staff_id == staff_id,
         StaffAttendance.school_id == school_id,
@@ -357,7 +841,10 @@ def _attendance_counts(db: Session, school_id: int, staff_id: int, month: str | 
             StaffAttendance.date < date(year + (mon == 12), mon % 12 + 1, 1),
         )
     counts = dict(q.group_by(StaffAttendance.status).all())
+    return _staff_status_counts(counts)
 
+
+def _staff_status_counts(counts: dict) -> dict:
     present = counts.get("Present", 0)
     absent = counts.get("Absent", 0)
     on_leave = counts.get("On leave", 0)
@@ -374,8 +861,91 @@ def _attendance_counts(db: Session, school_id: int, staff_id: int, month: str | 
         "on_leave": on_leave,
         "half_day": half_day,
         "marked_days": marked,
-        # None, never 0, when nothing was ever marked.
-        "percentage": round(present * 100.0 / marked, 1) if marked else None,
+        "percentage": _percentage(present, marked),
+    }
+
+
+def _staff_attendance(db: Session, staff_id: int,
+                      date_from=None, date_to=None,
+                      school_id: int | None = None) -> dict:
+    """Counts over the whole register, plus recent days and the day list."""
+    count_query = db.query(
+        StaffAttendance.status, func.count()
+    ).filter(StaffAttendance.staff_id == staff_id)
+    if school_id is not None:
+        count_query = count_query.filter(StaffAttendance.school_id == school_id)
+    count_query = _date_range(count_query, StaffAttendance.date, date_from, date_to)
+    counts = dict(count_query.group_by(StaffAttendance.status).all())
+    summary = _staff_status_counts(counts)
+
+    day_query = db.query(
+        StaffAttendance.date, StaffAttendance.status,
+        StaffAttendance.check_in, StaffAttendance.check_out,
+    ).filter(StaffAttendance.staff_id == staff_id)
+    if school_id is not None:
+        day_query = day_query.filter(StaffAttendance.school_id == school_id)
+    day_query = _date_range(day_query, StaffAttendance.date, date_from, date_to)
+    rows = day_query.order_by(StaffAttendance.date.desc()).all()
+
+    days = [
+        {
+            "date": str(day),
+            "status": status,
+            "check_in": str(check_in) if check_in else None,
+            "check_out": str(check_out) if check_out else None,
+        }
+        for day, status, check_in, check_out in rows
+    ]
+    summary.update({
+        "from_date": days[-1]["date"] if days else None,
+        "to_date": days[0]["date"] if days else None,
+        "recent": days[:RECENT_ATTENDANCE_DAYS],
+        "days": days,
+    })
+    return summary
+
+
+def _salary(db: Session, school_id: int, staff_id: int,
+            months: int, today: date | None,
+            window: list[str] | None = None) -> dict:
+    """The staff member's salary across a month window.
+
+    The default window mirrors the accounts grid -- the same "last N months"
+    the admin just used -- so the report and the grid cannot disagree about an
+    unpaid month. An explicit window is used for a financial year.
+    """
+    if window is None:
+        window = _recent_months(months, today)
+    query = db.query(StaffSalary).filter(
+        StaffSalary.staff_id == staff_id,
+        StaffSalary.school_id == school_id,
+    )
+    if window:
+        query = query.filter(StaffSalary.month.in_(window))
+    rows = query.order_by(StaffSalary.month).all()
+    records = [
+        {
+            "month": row.month,
+            "amount": float(row.amount),
+            "paid_on": row.paid_on.isoformat() if row.paid_on else None,
+            "note": row.note,
+        }
+        for row in rows
+    ]
+    months_paid = len(records)
+    total_paid = sum(r["amount"] for r in records)
+    return {
+        "window": window,
+        "window_size": len(window),
+        "records": records,
+        "months_paid": months_paid,
+        # Every window slot without a payment is a month with no record. The
+        # label is deliberately neutral: there is no salary-obligation table.
+        "outstanding_months": len(window) - months_paid,
+        "total_paid": round(total_paid, 2),
+        "average_monthly": round(total_paid / months_paid, 2) if months_paid else None,
+        "from_month": records[0]["month"] if records else None,
+        "to_month": records[-1]["month"] if records else None,
     }
 
 
@@ -387,15 +957,7 @@ def staff_self_summary(
     salary_end: str | None = None,
     attendance_month: str | None = None,
 ) -> dict | None:
-    """One staff member's own salary and attendance, for their profile page.
-
-    Same shape as the admin-facing `staff_report` so the profile can reuse the
-    existing helpers, with two deliberate differences: the attendance day list
-    is uncapped and month-filterable, and the salary window can be paged with
-    an explicit anchor. `note` is carried through untouched, since the remark an
-    admin wrote against a salary payment is part of the pay record the staff
-    member is asking to see.
-    """
+    """One staff member's own salary and attendance, for their profile page."""
     staff = _staff_or_none(db, school_id, staff_id)
     if staff is None:
         return None
@@ -406,7 +968,10 @@ def staff_self_summary(
 
     span = (
         db.query(func.min(StaffAttendance.date), func.max(StaffAttendance.date))
-        .filter(StaffAttendance.staff_id == staff.staff_id)
+        .filter(
+            StaffAttendance.staff_id == staff.staff_id,
+            StaffAttendance.school_id == school_id,
+        )
         .one()
     )
     first_day, last_day = span
@@ -432,129 +997,16 @@ def staff_self_summary(
     }
 
 
-def _staff_or_none(db: Session, school_id: int, staff_id: int):
-    """The staff member, but only if they belong to the caller's school.
-
-    Same None-or-found contract as the student lookup, so the router maps it
-    to a 404 and the endpoint cannot probe another school's ids.
-    """
-    return (
-        db.query(Staff)
-        .filter(Staff.staff_id == staff_id, Staff.school_id == school_id)
-        .first()
-    )
-
-
-def _salary(
-    db: Session,
-    school_id: int,
-    staff_id: int,
-    months: int,
-    today: date | None,
-) -> dict:
-    """The staff member's salary across a rolling month window.
-
-    The window mirrors the accounts grid -- the same "last N months" the admin
-    just used -- so the report and the grid cannot disagree about what an
-    unpaid month means. Only rows in the window are counted; an amount recorded
-    outside it is real history the window simply does not include.
-    """
-    window = _recent_months(months, today)
-    rows = (
-        db.query(StaffSalary)
-        .filter(StaffSalary.staff_id == staff_id, StaffSalary.school_id == school_id)
-        .order_by(StaffSalary.month)
-        .all()
-    )
-    records = [
-        {
-            "month": row.month,
-            "amount": float(row.amount),
-            "paid_on": row.paid_on.isoformat() if row.paid_on else None,
-            "note": row.note,
-        }
-        for row in rows
-        if row.month in window
-    ]
-
-    months_paid = len(records)
-    total_paid = sum(r["amount"] for r in records)
-    return {
-        "window": window,
-        "window_size": len(window),
-        "records": records,
-        "months_paid": months_paid,
-        # The window has six slots; every one without a payment stands for an
-        # unpaid month, exactly like the dash in the grid.
-        "outstanding_months": len(window) - months_paid,
-        "total_paid": round(total_paid, 2),
-        "average_monthly": round(total_paid / months_paid, 2) if months_paid else None,
-        "from_month": records[0]["month"] if records else None,
-        "to_month": records[-1]["month"] if records else None,
-    }
-
-
-def _staff_attendance(db: Session, staff_id: int) -> dict:
-    """Counts over the whole register, plus recent days.
-
-    Staff days are Present, Absent, On leave or Half day. All four are counted
-    separately so a half day never hides inside "absent", and the percentage is
-    present over marked, with None (not 0) when nothing was ever marked.
-    """
-    counts = dict(
-        db.query(StaffAttendance.status, func.count())
-        .filter(StaffAttendance.staff_id == staff_id)
-        .group_by(StaffAttendance.status)
-        .all()
-    )
-    present = counts.get("Present", 0)
-    absent = counts.get("Absent", 0)
-    on_leave = counts.get("On leave", 0)
-    half_day = counts.get("Half day", 0)
-    # Belt and braces: the column is constrained to the four statuses, but an
-    # older row with anything else still counts as a marked day, not vanish.
-    marked = present + absent + on_leave + half_day + sum(
-        n for status, n in counts.items() if status not in
-        ("Present", "Absent", "On leave", "Half day")
-    )
-
-    span = (
-        db.query(func.min(StaffAttendance.date), func.max(StaffAttendance.date))
-        .filter(StaffAttendance.staff_id == staff_id)
-        .one()
-    )
-    first_day, last_day = span
-
-    recent = [
-        {
-            "date": str(day),
-            "status": status,
-            "check_in": str(check_in) if check_in else None,
-            "check_out": str(check_out) if check_out else None,
-        }
-        for day, status, check_in, check_out in (
-            db.query(
-                StaffAttendance.date, StaffAttendance.status,
-                StaffAttendance.check_in, StaffAttendance.check_out,
-            )
-            .filter(StaffAttendance.staff_id == staff_id)
-            .order_by(StaffAttendance.date.desc())
-            .limit(RECENT_ATTENDANCE_DAYS)
-            .all()
-        )
-    ]
-
-    return {
-        "present": present,
-        "absent": absent,
-        "on_leave": on_leave,
-        "half_day": half_day,
-        "marked_days": marked,
-        "percentage": round(present * 100.0 / marked, 1) if marked else None,
-        "from_date": str(first_day) if first_day else None,
-        "to_date": str(last_day) if last_day else None,
-        "recent": recent,
-    }
+def _salary_window(db: Session, school_id: int, year_id: int | None,
+                   salary_from: str | None, salary_to: str | None,
+                   default_months: int = DEFAULT_SALARY_MONTHS) -> list[str]:
+    year = _academic_year(db, school_id, year_id)
+    months = _year_months(year)
+    if months:
+        return months
+    if salary_from and salary_to:
+        return _month_span(salary_from, salary_to)
+    return _recent_months(default_months)
 
 
 def staff_report(
@@ -563,10 +1015,21 @@ def staff_report(
     staff_id: int,
     months: int = DEFAULT_SALARY_MONTHS,
     today: date | None = None,
+    date_from=None,
+    date_to=None,
+    salary_from: str | None = None,
+    salary_to: str | None = None,
+    year_id: int | None = None,
 ) -> dict | None:
     staff = _staff_or_none(db, school_id, staff_id)
     if staff is None:
         return None
+
+    window = None
+    if year_id is not None or (salary_from and salary_to):
+        window = _salary_window(
+            db, school_id, year_id, salary_from, salary_to, months
+        )
 
     return {
         "staff": {
@@ -575,8 +1038,7 @@ def staff_report(
             "role": staff.role,
             "role_title": staff.role_title,
             "person_type": staff.person_type,
-            # role_title is the refined label; role is the plain one. role_title
-            # wins because it is what the people UI displays.
+            # role_title is the refined label; role is the plain one.
             "designation": staff.role_title or staff.role,
             "phone": staff.phone,
             "email": staff.email,
@@ -591,6 +1053,785 @@ def staff_report(
             "is_active": staff.is_active,
             "recorded_on": str(staff.created_at) if staff.created_at else None,
         },
-        "salary": _salary(db, school_id, staff_id, months, today),
-        "attendance": _staff_attendance(db, staff.staff_id),
+        "salary": _salary(
+            db, school_id, staff_id, months, today, window=window
+        ),
+        "attendance": _staff_attendance(
+            db, staff.staff_id, date_from, date_to, school_id=school_id
+        ),
+    }
+
+
+# ---- Paginated report tables ----------------------------------------------
+
+
+def _paginate(rows: list, page: int, page_size: int) -> dict:
+    total = len(rows)
+    pages = max(1, ceil(total / page_size)) if page_size else 1
+    page = max(1, min(page, pages))
+    start = (page - 1) * page_size
+    return {
+        "items": rows[start:start + page_size],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "pages": pages,
+    }
+
+
+def _sort_rows(rows: list, sort: str | None, order: str | None,
+               keys: dict) -> list:
+    key_fn = keys.get(sort or "", keys["default"])
+    reverse = (order or "asc").lower() == "desc"
+    # None sorts last in either direction: a missing percentage is not a low
+    # percentage, so it should not lead a "worst first" list.
+    present = [row for row in rows if key_fn(row) is not None]
+    missing = [row for row in rows if key_fn(row) is None]
+    return sorted(present, key=key_fn, reverse=reverse) + missing
+
+
+def student_report_page(
+    db: Session, school_id: int, q: str | None = None,
+    class_id: int | None = None, year_id: int | None = None,
+    exam_id: int | None = None, period_id: int | None = None,
+    date_from=None, date_to=None, page: int = 1, page_size: int = 20,
+    sort: str | None = None, order: str | None = None,
+) -> dict:
+    query = db.query(Student).filter(
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    )
+    if class_id is not None:
+        query = query.filter(Student.class_id == class_id)
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(or_(
+            Student.name.ilike(like),
+            Student.admission_no.ilike(like),
+            Student.roll_number.ilike(like),
+        ))
+    students = query.order_by(Student.name).all()
+    if not students:
+        return _paginate([], page, page_size)
+
+    ids = [student.student_id for student in students]
+    class_names = dict(
+        db.query(SchoolClass.class_id, SchoolClass.name)
+        .filter(SchoolClass.school_id == school_id)
+        .all()
+    )
+    attendance = _student_attendance_map(
+        db, school_id, ids, date_from, date_to
+    )
+    academic = _student_academic_map(
+        db, school_id, ids, year_id, exam_id, period_id
+    )
+
+    rows = []
+    for student in students:
+        rows.append({
+            "student_id": student.student_id,
+            "name": student.name,
+            "admission_no": student.admission_no,
+            "roll_number": student.roll_number,
+            "class_id": student.class_id,
+            "class_name": class_names.get(student.class_id),
+            "gender": student.gender,
+            "photo_url": student.photo_url,
+            "attendance": attendance.get(student.student_id) or {
+                "present": 0, "absent": 0, "marked_days": 0, "percentage": None,
+                "from_date": None, "to_date": None, "recent": [], "days": [],
+                "on_leave": 0, "half_day": 0,
+            },
+            "academic": academic.get(student.student_id) or {
+                "percentage": None, "obtained": None, "possible": None,
+                "subjects_counted": 0, "subjects_total": 0,
+                "exams_counted": 0, "incomplete": True,
+            },
+        })
+
+    keys = {
+        "default": lambda row: (row["class_name"] or "", row["name"].lower()),
+        "name": lambda row: row["name"].lower(),
+        "admission_no": lambda row: row["admission_no"].lower(),
+        "class": lambda row: (row["class_name"] or "", row["name"].lower()),
+        "attendance": lambda row: row["attendance"]["percentage"],
+        "academic": lambda row: row["academic"]["percentage"],
+        "gender": lambda row: row["gender"] or "",
+    }
+    rows = _sort_rows(rows, sort, order, keys)
+    return _paginate(rows, page, page_size)
+
+
+def _salary_row_map(db: Session, school_id: int, staff_ids: list[int],
+                    window: list[str]) -> dict:
+    if not staff_ids:
+        return {}
+    query = db.query(StaffSalary).filter(
+        StaffSalary.school_id == school_id,
+        StaffSalary.staff_id.in_(staff_ids),
+    )
+    if window:
+        query = query.filter(StaffSalary.month.in_(window))
+    rows = query.all()
+    by_staff: dict[int, list] = {}
+    for row in rows:
+        by_staff.setdefault(row.staff_id, []).append(row)
+
+    out = {}
+    for staff_id in staff_ids:
+        records = sorted(by_staff.get(staff_id, []), key=lambda row: row.month)
+        total = sum(float(row.amount) for row in records)
+        out[staff_id] = {
+            "window": window,
+            "window_size": len(window),
+            "months_paid": len(records),
+            "months_without_record": max(0, len(window) - len(records)),
+            "total_paid": round(total, 2),
+            "average_monthly": round(total / len(records), 2) if records else None,
+            "from_month": records[0].month if records else None,
+            "to_month": records[-1].month if records else None,
+        }
+    return out
+
+
+def staff_report_page(
+    db: Session, school_id: int, q: str | None = None,
+    designation: str | None = None, year_id: int | None = None,
+    salary_from: str | None = None, salary_to: str | None = None,
+    date_from=None, date_to=None, page: int = 1, page_size: int = 20,
+    sort: str | None = None, order: str | None = None,
+) -> dict:
+    query = db.query(Staff).filter(Staff.school_id == school_id)
+    if designation:
+        query = query.filter(
+            func.coalesce(Staff.role_title, Staff.role) == designation
+        )
+    if q:
+        like = f"%{q.strip()}%"
+        query = query.filter(or_(
+            Staff.name.ilike(like),
+            Staff.phone.ilike(like),
+            Staff.email.ilike(like),
+            Staff.role.ilike(like),
+            Staff.role_title.ilike(like),
+        ))
+    staff_rows = query.order_by(Staff.name).all()
+    if not staff_rows:
+        return _paginate([], page, page_size)
+
+    ids = [row.staff_id for row in staff_rows]
+    window = _salary_window(
+        db, school_id, year_id, salary_from, salary_to
+    )
+    salary = _salary_row_map(db, school_id, ids, window)
+
+    attendance_query = db.query(
+        StaffAttendance.staff_id, StaffAttendance.status, func.count()
+    ).filter(
+        StaffAttendance.school_id == school_id,
+        StaffAttendance.staff_id.in_(ids),
+    )
+    attendance_query = _date_range(
+        attendance_query, StaffAttendance.date, date_from, date_to
+    )
+    counts: dict[int, dict] = {}
+    for staff_id, status, count in attendance_query.group_by(
+        StaffAttendance.staff_id, StaffAttendance.status
+    ).all():
+        counts.setdefault(staff_id, {})[status] = count
+
+    span_query = db.query(
+        func.min(StaffAttendance.date), func.max(StaffAttendance.date)
+    ).filter(
+        StaffAttendance.school_id == school_id,
+        StaffAttendance.staff_id.in_(ids),
+    )
+    span_query = _date_range(
+        span_query, StaffAttendance.date, date_from, date_to
+    )
+    first_day, last_day = span_query.one()
+
+    rows = []
+    for staff in staff_rows:
+        summary = _staff_status_counts(counts.get(staff.staff_id, {}))
+        summary.update({
+            "from_date": str(first_day) if first_day else None,
+            "to_date": str(last_day) if last_day else None,
+            "recent": [],
+            "days": [],
+        })
+        rows.append({
+            "staff_id": staff.staff_id,
+            "name": staff.name,
+            "role": staff.role,
+            "role_title": staff.role_title,
+            "designation": staff.role_title or staff.role,
+            "person_type": staff.person_type,
+            "phone": staff.phone,
+            "email": staff.email,
+            "is_active": bool(staff.is_active),
+            "attendance": summary,
+            "salary": salary.get(staff.staff_id) or {
+                "window": window, "window_size": len(window),
+                "months_paid": 0, "months_without_record": len(window),
+                "total_paid": 0.0, "average_monthly": None,
+                "from_month": None, "to_month": None,
+            },
+        })
+
+    keys = {
+        "default": lambda row: row["name"].lower(),
+        "name": lambda row: row["name"].lower(),
+        "designation": lambda row: (row["designation"] or "", row["name"].lower()),
+        "attendance": lambda row: row["attendance"]["percentage"],
+        "salary": lambda row: row["salary"]["months_paid"],
+        "person_type": lambda row: row["person_type"],
+    }
+    rows = _sort_rows(rows, sort, order, keys)
+    return _paginate(rows, page, page_size)
+
+
+# ---- Dashboard -------------------------------------------------------------
+
+
+def _class_attendance_rows(db: Session, school_id: int,
+                           class_id: int | None, date_from, date_to) -> list[dict]:
+    query = (
+        db.query(
+            Student.class_id,
+            Attendance.status,
+            func.count(Attendance.attendance_id),
+        )
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(Student.school_id == school_id, Student.is_active.is_(True))
+    )
+    if class_id is not None:
+        query = query.filter(Student.class_id == class_id)
+    query = _date_range(query, Attendance.date, date_from, date_to)
+    counts: dict[int, dict] = {}
+    for class_id_value, status, count in query.group_by(
+        Student.class_id, Attendance.status
+    ).all():
+        counts.setdefault(class_id_value, {})[status] = count
+
+    classes = (
+        db.query(SchoolClass)
+        .filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True))
+        .order_by(SchoolClass.name)
+        .all()
+    )
+    if class_id is not None:
+        classes = [row for row in classes if row.class_id == class_id]
+    rows = []
+    for school_class in classes:
+        status_counts = counts.get(school_class.class_id, {})
+        present = status_counts.get("Present", 0)
+        absent = sum(
+            n for status, n in status_counts.items() if status != "Present"
+        )
+        marked = present + absent
+        rows.append({
+            "class_id": school_class.class_id,
+            "class_name": school_class.name,
+            "present": present,
+            "absent": absent,
+            "marked_days": marked,
+            "percentage": _percentage(present, marked),
+        })
+    return rows
+
+
+def _daily_attendance_rows(db: Session, school_id: int,
+                           class_id: int | None, date_from, date_to,
+                           limit: int = 60) -> list[dict]:
+    query = (
+        db.query(Attendance.date, Attendance.status, func.count())
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(Student.school_id == school_id, Student.is_active.is_(True))
+    )
+    if class_id is not None:
+        query = query.filter(Student.class_id == class_id)
+    query = _date_range(query, Attendance.date, date_from, date_to)
+    rows = query.group_by(Attendance.date, Attendance.status).all()
+    by_date: dict[str, dict] = {}
+    for day, status, count in rows:
+        key = str(day)
+        by_date.setdefault(key, {"date": key, "present": 0, "absent": 0})
+        if status == "Present":
+            by_date[key]["present"] = count
+        else:
+            by_date[key]["absent"] += count
+    daily = sorted(by_date.values(), key=lambda row: row["date"])
+    daily = daily[-limit:]
+    for row in daily:
+        marked = row["present"] + row["absent"]
+        row["marked_days"] = marked
+        row["percentage"] = _percentage(row["present"], marked)
+    return daily
+
+
+def _monthly_attendance_rows(daily: list[dict]) -> list[dict]:
+    by_month: dict[str, dict] = {}
+    for row in daily:
+        month = row["date"][:7]
+        holder = by_month.setdefault(
+            month, {"month": month, "present": 0, "absent": 0}
+        )
+        holder["present"] += row["present"]
+        holder["absent"] += row["absent"]
+    monthly = sorted(by_month.values(), key=lambda row: row["month"])
+    for row in monthly:
+        marked = row["present"] + row["absent"]
+        row["marked_days"] = marked
+        row["percentage"] = _percentage(row["present"], marked)
+    return monthly
+
+
+def _financial_rows(db: Session, model, school_id: int,
+                    window: list[str], person_field: str) -> list[dict]:
+    query = db.query(model).filter(model.school_id == school_id)
+    if window:
+        query = query.filter(model.month.in_(window))
+    rows = query.all()
+    return rows
+
+
+def _monthly_amounts(rows: list[dict]) -> list[dict]:
+    by_month: dict[str, dict] = {}
+    for row in rows:
+        holder = by_month.setdefault(
+            row["month"], {"month": row["month"], "amount": 0.0, "payments": 0}
+        )
+        holder["amount"] = round(holder["amount"] + row["amount"], 2)
+        holder["payments"] += 1
+    return sorted(by_month.values(), key=lambda row: row["month"])
+
+
+def _fee_summary(rows) -> dict:
+    amounts = [
+        {
+            "month": row.month,
+            "amount": float(row.amount),
+        }
+        for row in rows
+    ]
+    total = sum(row["amount"] for row in amounts)
+    return {
+        "total_recorded": round(total, 2),
+        "payments_count": len(rows),
+        "students_paid": len({row.student_id for row in rows}),
+        "from_month": min((row["month"] for row in amounts), default=None),
+        "to_month": max((row["month"] for row in amounts), default=None),
+        "monthly": _monthly_amounts(amounts),
+    }
+
+
+def _payroll_summary(rows) -> dict:
+    amounts = [
+        {
+            "month": row.month,
+            "amount": float(row.amount),
+        }
+        for row in rows
+    ]
+    total = sum(row["amount"] for row in amounts)
+    return {
+        "total_recorded": round(total, 2),
+        "payments_count": len(rows),
+        "staff_paid": len({row.staff_id for row in rows}),
+        "from_month": min((row["month"] for row in amounts), default=None),
+        "to_month": max((row["month"] for row in amounts), default=None),
+        "monthly": _monthly_amounts(amounts),
+    }
+
+
+def _recent_payments(db: Session, school_id: int,
+                     fee_rows: list, salary_rows: list) -> list[dict]:
+    fee_names = dict(
+        db.query(Student.student_id, Student.name)
+        .filter(Student.school_id == school_id)
+        .all()
+    ) if fee_rows else {}
+    staff_names = dict(
+        db.query(Staff.staff_id, Staff.name)
+        .filter(Staff.school_id == school_id)
+        .all()
+    ) if salary_rows else {}
+    payments = []
+    for row in fee_rows:
+        payments.append({
+            "kind": "fee",
+            "person_id": row.student_id,
+            "person_name": fee_names.get(row.student_id, f"Student {row.student_id}"),
+            "month": row.month,
+            "amount": float(row.amount),
+            "paid_on": row.paid_on.isoformat() if row.paid_on else None,
+            "note": row.note,
+        })
+    for row in salary_rows:
+        payments.append({
+            "kind": "salary",
+            "person_id": row.staff_id,
+            "person_name": staff_names.get(row.staff_id, f"Staff {row.staff_id}"),
+            "month": row.month,
+            "amount": float(row.amount),
+            "paid_on": row.paid_on.isoformat() if row.paid_on else None,
+            "note": row.note,
+        })
+    payments.sort(
+        key=lambda row: (row["paid_on"] or "", row["month"]),
+        reverse=True,
+    )
+    return payments[:12]
+
+
+def _academic_group_rows(rows, student_class: dict) -> tuple[list, list, list]:
+    """Class, subject and examination performance from one mark read."""
+    class_groups: dict[int, dict] = {}
+    subject_groups: dict[int, dict] = {}
+    exam_groups: dict[int, dict] = {}
+    for mark, session, exam in rows:
+        present = mark.assessment_status == "present" and mark.score is not None
+        maximum = _row_max(mark)
+        if present and maximum:
+            obtained, possible = mark.score, maximum
+        else:
+            obtained, possible = 0, 0
+
+        class_id = student_class.get(mark.student_id)
+        if class_id is not None:
+            holder = class_groups.setdefault(
+                class_id, {"obtained": 0, "possible": 0, "students": set(), "marks": 0}
+            )
+            holder["obtained"] += obtained
+            holder["possible"] += possible
+            holder["marks"] += 1 if present else 0
+            if present:
+                holder["students"].add(mark.student_id)
+
+        holder = subject_groups.setdefault(
+            mark.subject_id,
+            {"obtained": 0, "possible": 0, "students": set(), "marks": 0},
+        )
+        holder["obtained"] += obtained
+        holder["possible"] += possible
+        holder["marks"] += 1 if present else 0
+        if present:
+            holder["students"].add(mark.student_id)
+
+        if exam is not None:
+            holder = exam_groups.setdefault(
+                exam.exam_id,
+                {
+                    "exam": exam,
+                    "obtained": 0,
+                    "possible": 0,
+                    "students": set(),
+                    "subjects": set(),
+                    "marks": 0,
+                },
+            )
+            holder["obtained"] += obtained
+            holder["possible"] += possible
+            holder["subjects"].add(mark.subject_id)
+            holder["marks"] += 1 if present else 0
+            if present:
+                holder["students"].add(mark.student_id)
+    return class_groups, subject_groups, exam_groups
+
+
+def dashboard(
+    db: Session, school_id: int, year_id: int | None = None,
+    date_from=None, date_to=None, class_id: int | None = None,
+    exam_id: int | None = None, period_id: int | None = None,
+) -> dict:
+    year = _academic_year(db, school_id, year_id)
+    # The academic year is the default reporting period: selecting it without
+    # a narrower range should describe that year, not all history.
+    from_date = date_from or (year.start_date if year else None)
+    to_date = date_to or (year.end_date if year else None)
+
+    student_query = db.query(Student).filter(
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    )
+    if class_id is not None:
+        student_query = student_query.filter(Student.class_id == class_id)
+    students = student_query.order_by(Student.name).all()
+    student_ids = [student.student_id for student in students]
+    student_class = {student.student_id: student.class_id for student in students}
+
+    class_rows = (
+        db.query(SchoolClass)
+        .filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True))
+        .order_by(SchoolClass.name)
+        .all()
+    )
+    class_names = {row.class_id: row.name for row in class_rows}
+    if class_id is not None:
+        class_names = {
+            key: value for key, value in class_names.items() if key == class_id
+        }
+
+    attendance_map = _student_attendance_map(
+        db, school_id, student_ids, from_date, to_date
+    )
+    total_present = sum(row["present"] for row in attendance_map.values())
+    total_absent = sum(row["absent"] for row in attendance_map.values())
+    total_marked = total_present + total_absent
+
+    academic_map = _student_academic_map(
+        db, school_id, student_ids, year_id, exam_id, period_id
+    )
+    academic_rows = _mark_rows(
+        db, school_id, student_ids, year_id, exam_id, period_id
+    )
+    present_academic = [
+        mark for mark, _session, _exam in academic_rows
+        if mark.assessment_status == "present" and mark.score is not None
+    ]
+    obtained = sum(mark.score for mark in present_academic)
+    possible = sum(_row_max(mark) or 0 for mark in present_academic)
+    session_dates = sorted(
+        session.date for _mark, session, _exam in academic_rows
+        if session is not None and session.date is not None
+    )
+    exam_ids = {
+        exam.exam_id for _mark, _session, exam in academic_rows
+        if exam is not None
+    }
+
+    staff_rows = (
+        db.query(Staff)
+        .filter(Staff.school_id == school_id)
+        .order_by(Staff.name)
+        .all()
+    )
+
+    # ---- student analytics ----
+    strength: dict[int, dict] = {}
+    for student in students:
+        holder = strength.setdefault(
+            student.class_id,
+            {"class_id": student.class_id,
+             "class_name": class_names.get(student.class_id, "Unassigned"),
+             "students": 0, "male": 0, "female": 0, "other": 0},
+        )
+        holder["students"] += 1
+        gender = (student.gender or "").lower()
+        if gender == "male":
+            holder["male"] += 1
+        elif gender == "female":
+            holder["female"] += 1
+        else:
+            holder["other"] += 1
+    by_class = sorted(strength.values(), key=lambda row: row["class_name"])
+
+    gender_counts: dict[str, int] = {}
+    for student in students:
+        label = student.gender or "Not recorded"
+        gender_counts[label] = gender_counts.get(label, 0) + 1
+    gender_rows = [
+        {"gender": label, "count": count}
+        for label, count in sorted(gender_counts.items())
+    ]
+
+    admissions: dict[str, int] = {}
+    for student in students:
+        created = student.created_at
+        if created is None:
+            continue
+        month = created.strftime("%Y-%m") if hasattr(created, "strftime") else str(created)[:7]
+        admissions[month] = admissions.get(month, 0) + 1
+    admission_rows = [
+        {"month": month, "count": count}
+        for month, count in sorted(admissions.items())
+    ]
+
+    class_attendance = _class_attendance_rows(
+        db, school_id, class_id, from_date, to_date
+    )
+    daily_attendance = _daily_attendance_rows(
+        db, school_id, class_id, from_date, to_date
+    )
+    monthly_attendance = _monthly_attendance_rows(daily_attendance)
+
+    # ---- academic analytics ----
+    class_groups, subject_groups, exam_groups = _academic_group_rows(
+        academic_rows, student_class
+    )
+    subject_names = dict(
+        db.query(Subject.subject_id, Subject.name)
+        .filter(Subject.school_id == school_id)
+        .all()
+    )
+    year_names = dict(
+        db.query(AcademicYear.year_id, AcademicYear.name)
+        .filter(AcademicYear.school_id == school_id)
+        .all()
+    )
+    by_class_perf = []
+    for class_id_value, holder in class_groups.items():
+        by_class_perf.append({
+            "class_id": class_id_value,
+            "class_name": class_names.get(class_id_value, "Unassigned"),
+            "obtained": holder["obtained"] if holder["possible"] else None,
+            "possible": holder["possible"] or None,
+            "percentage": (
+                round(holder["obtained"] / holder["possible"] * 100, 1)
+                if holder["possible"] else None
+            ),
+            "students_assessed": len(holder["students"]),
+            "marks_counted": holder["marks"],
+        })
+    by_class_perf.sort(key=lambda row: row["class_name"])
+
+    subject_perf = []
+    for subject_id_value, holder in subject_groups.items():
+        subject_perf.append({
+            "subject_id": subject_id_value,
+            "subject_name": subject_names.get(
+                subject_id_value, f"Subject {subject_id_value}"
+            ),
+            "obtained": holder["obtained"] if holder["possible"] else None,
+            "possible": holder["possible"] or None,
+            "percentage": (
+                round(holder["obtained"] / holder["possible"] * 100, 1)
+                if holder["possible"] else None
+            ),
+            "students_count": len(holder["students"]),
+            "marks_counted": holder["marks"],
+        })
+    subject_perf.sort(key=lambda row: row["subject_name"])
+
+    exam_perf = []
+    for exam_id_value, holder in exam_groups.items():
+        exam = holder["exam"]
+        exam_perf.append({
+            "exam_id": exam_id_value,
+            "exam_name": exam.name,
+            "year_id": exam.year_id,
+            "year_name": year_names.get(exam.year_id),
+            "result_format": exam.result_format_expectation,
+            "obtained": holder["obtained"] if holder["possible"] else None,
+            "possible": holder["possible"] or None,
+            "percentage": (
+                round(holder["obtained"] / holder["possible"] * 100, 1)
+                if holder["possible"] else None
+            ),
+            "students_assessed": len(holder["students"]),
+            "subjects_counted": len(holder["subjects"]),
+        })
+    exam_perf.sort(key=lambda row: (row["year_name"] or "", row["exam_name"]))
+
+    # ---- staff analytics ----
+    designation_counts: dict[str, int] = {}
+    for staff in staff_rows:
+        label = staff.role_title or staff.role or "Unspecified"
+        designation_counts[label] = designation_counts.get(label, 0) + 1
+    designation_rows = [
+        {"value": label, "count": count}
+        for label, count in sorted(designation_counts.items())
+    ]
+
+    staff_attendance_query = db.query(
+        StaffAttendance.status, func.count()
+    ).filter(StaffAttendance.school_id == school_id)
+    staff_attendance_query = _date_range(
+        staff_attendance_query, StaffAttendance.date, from_date, to_date
+    )
+    staff_attendance = _staff_status_counts(dict(
+        staff_attendance_query.group_by(StaffAttendance.status).all()
+    ))
+    staff_span_query = db.query(
+        func.min(StaffAttendance.date), func.max(StaffAttendance.date)
+    ).filter(StaffAttendance.school_id == school_id)
+    staff_span_query = _date_range(
+        staff_span_query, StaffAttendance.date, from_date, to_date
+    )
+    staff_first, staff_last = staff_span_query.one()
+    staff_attendance.update({
+        "from_date": str(staff_first) if staff_first else None,
+        "to_date": str(staff_last) if staff_last else None,
+    })
+
+    salary_window = _salary_window(db, school_id, year_id, None, None)
+    salary_rows = _financial_rows(db, StaffSalary, school_id, salary_window, "staff_id")
+    payroll = _payroll_summary(salary_rows)
+
+    fee_window = _year_months(year)
+    if not fee_window and from_date and to_date:
+        fee_window = _month_span(str(from_date)[:7], str(to_date)[:7])
+    fee_rows = _financial_rows(db, StudentFee, school_id, fee_window, "student_id")
+    fees = _fee_summary(fee_rows)
+
+    return {
+        "school_id": school_id,
+        "students": len(students),
+        "staff": len(staff_rows),
+        "classes": len(class_names),
+        "attendance": {
+            "percentage": _percentage(total_present, total_marked),
+            "present": total_present,
+            "absent": total_absent,
+            "marked_days": total_marked,
+            "from_date": (
+                min((row["from_date"] for row in attendance_map.values()
+                     if row["from_date"]), default=None)
+            ),
+            "to_date": (
+                max((row["to_date"] for row in attendance_map.values()
+                     if row["to_date"]), default=None)
+            ),
+        },
+        "academic": {
+            "percentage": round(obtained / possible * 100, 1) if possible else None,
+            "obtained": obtained if present_academic else None,
+            "possible": possible or None,
+            "marks_counted": len(present_academic),
+            "students_assessed": len({
+                mark.student_id for mark in present_academic
+            }),
+            "exams_counted": len(exam_ids),
+            "incomplete_rows": sum(
+                1 for mark, _session, _exam in academic_rows
+                if mark.assessment_status != "present"
+            ),
+            "from_date": str(session_dates[0]) if session_dates else None,
+            "to_date": str(session_dates[-1]) if session_dates else None,
+        },
+        "academic_years": _year_options(db, school_id),
+        "class_options": _class_options(db, school_id),
+        "examinations": _exam_options(db, school_id),
+        "student_analytics": {
+            "by_class": by_class,
+            "gender": gender_rows,
+            "admissions_by_month": admission_rows,
+            "attendance_by_class": class_attendance,
+        },
+        "academic_analytics": {
+            "by_class": by_class_perf,
+            "by_subject": subject_perf,
+            "by_exam": exam_perf,
+        },
+        "staff_analytics": {
+            "total": len(staff_rows),
+            "active": sum(1 for staff in staff_rows if staff.is_active),
+            "by_designation": designation_rows,
+            "attendance": staff_attendance,
+            "payroll": payroll,
+        },
+        "attendance_analytics": {
+            "by_class": class_attendance,
+            "daily": daily_attendance,
+            "monthly": monthly_attendance,
+        },
+        "financial_analytics": {
+            "fees": fees,
+            "payroll": payroll,
+            "recent_payments": _recent_payments(
+                db, school_id, fee_rows, salary_rows
+            ),
+        },
     }
