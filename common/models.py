@@ -5,15 +5,41 @@ mapping to the schema is easy to audit in one place. Individual API
 modules import only what they need from here.
 """
 from datetime import date, datetime
+from typing import List, Any
 
 from sqlalchemy import (
     Column, Integer, String, Boolean, Text, Date, DateTime, Time, ForeignKey,
-    Numeric, UniqueConstraint, CheckConstraint, Index, func, text, JSON
+    Numeric, UniqueConstraint, CheckConstraint, Index, func, text, JSON, TypeDecorator, ARRAY
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.orm import relationship
 
 from common.database import Base
+
+
+class MutableListType(TypeDecorator):
+    """Cross-database mutable list: uses ARRAY on PostgreSQL, JSON on SQLite."""
+    impl = JSON
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(ARRAY(Integer))
+        return dialect.type_descriptor(JSON)
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return []
+        return list(value)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return []
+        return list(value)
+
+    def copy_value(self, value):
+        return list(value) if value is not None else []
 
 # ============================================================================
 # AUDIT TRACKING
@@ -208,8 +234,11 @@ class AcademicEvent(AuditColumnsMixin, Base):
     year_id = Column(Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"), nullable=True)
     event_type = Column(String(20), nullable=False)
     title = Column(String(150), nullable=False)
+    description = Column(Text, nullable=True)
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
+    applicable_class_ids = Column(MutableListType, nullable=False, default=list)
+    subject_ids = Column(MutableListType, nullable=False, default=list)
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
     __table_args__ = (
