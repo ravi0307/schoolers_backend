@@ -131,6 +131,15 @@ def get_class_day(
         .all()
     )
 
+    # Filter events by applicable_class_ids:
+    # - Empty list means school-wide (visible to all classes)
+    # - Non-empty list means event is targeted to specific classes
+    def _event_applies_to_class(event: AcademicEvent) -> bool:
+        class_ids = event.applicable_class_ids or []
+        return len(class_ids) == 0 or class_id in class_ids
+
+    events = [event for event in events if _event_applies_to_class(event)]
+
     active = [
         entry for entry in entries
         if not is_holiday or entry.is_holiday_override

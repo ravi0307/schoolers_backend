@@ -18,6 +18,51 @@ from common.holidays import (
 from common.exceptions import AppError, ConflictError, NotFoundError
 
 
+def _validate_class_ids(db: Session, school_id: int, class_ids: list[int]) -> list[int]:
+    """Validate that all class IDs exist and belong to the school.
+    Returns the list of valid class IDs (same order, filtered).
+    Raises NotFoundError if any ID is invalid.
+    """
+    if not class_ids:
+        return []
+    valid = (
+        db.query(SchoolClass.class_id)
+        .filter(
+            SchoolClass.school_id == school_id,
+            SchoolClass.class_id.in_(class_ids),
+            SchoolClass.is_active.is_(True),
+        )
+        .all()
+    )
+    valid_ids = {row.class_id for row in valid}
+    invalid = [cid for cid in class_ids if cid not in valid_ids]
+    if invalid:
+        raise NotFoundError(f"Classes not found in this school: {invalid}")
+    return class_ids
+
+
+def _validate_subject_ids(db: Session, school_id: int, subject_ids: list[int]) -> list[int]:
+    """Validate that all subject IDs exist and belong to the school.
+    Returns the list of valid subject IDs (same order, filtered).
+    Raises NotFoundError if any ID is invalid.
+    """
+    if not subject_ids:
+        return []
+    valid = (
+        db.query(Subject.subject_id)
+        .filter(
+            Subject.school_id == school_id,
+            Subject.subject_id.in_(subject_ids),
+        )
+        .all()
+    )
+    valid_ids = {row.subject_id for row in valid}
+    invalid = [sid for sid in subject_ids if sid not in valid_ids]
+    if invalid:
+        raise NotFoundError(f"Subjects not found in this school: {invalid}")
+    return subject_ids
+
+
 def list_classes(
     db: Session,
     school_id: int,
@@ -785,6 +830,11 @@ def create_event(db: Session, school_id: int, data: dict) -> AcademicEvent:
     year_id = data.get("year_id")
     if year_id is not None and get_year(db, school_id, year_id) is None:
         raise NotFoundError("Academic year not found")
+
+    # Validate applicable_class_ids and subject_ids exist in this school
+    class_ids = _validate_class_ids(db, school_id, data.get("applicable_class_ids", []))
+    subject_ids = _validate_subject_ids(db, school_id, data.get("subject_ids", []))
+
     end = data.get("end_date") or data["start_date"]
     event = AcademicEvent(
         school_id=school_id,
@@ -794,8 +844,8 @@ def create_event(db: Session, school_id: int, data: dict) -> AcademicEvent:
         description=data.get("description"),
         start_date=data["start_date"],
         end_date=end,
-        applicable_class_ids=data.get("applicable_class_ids", []),
-        subject_ids=data.get("subject_ids", []),
+        applicable_class_ids=class_ids,
+        subject_ids=subject_ids,
     )
     db.add(event)
     db.commit()
@@ -807,6 +857,17 @@ def update_event(db: Session, event: AcademicEvent, data: dict) -> AcademicEvent
     if "year_id" in data and data["year_id"] is not None:
         if get_year(db, event.school_id, data["year_id"]) is None:
             raise NotFoundError("Academic year not found")
+
+    # Validate applicable_class_ids and subject_ids when provided
+    if "applicable_class_ids" in data:
+        data["applicable_class_ids"] = _validate_class_ids(
+            db, event.school_id, data["applicable_class_ids"]
+        )
+    if "subject_ids" in data:
+        data["subject_ids"] = _validate_subject_ids(
+            db, event.school_id, data["subject_ids"]
+        )
+
     for k, v in data.items():
         # year_id may be explicitly cleared (unlink from the year).
         # For array fields, we allow empty list to clear them.
