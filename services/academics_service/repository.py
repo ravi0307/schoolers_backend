@@ -791,8 +791,11 @@ def create_event(db: Session, school_id: int, data: dict) -> AcademicEvent:
         year_id=year_id,
         event_type=data["event_type"],
         title=data["title"],
+        description=data.get("description"),
         start_date=data["start_date"],
         end_date=end,
+        applicable_class_ids=data.get("applicable_class_ids", []),
+        subject_ids=data.get("subject_ids", []),
     )
     db.add(event)
     db.commit()
@@ -806,7 +809,8 @@ def update_event(db: Session, event: AcademicEvent, data: dict) -> AcademicEvent
             raise NotFoundError("Academic year not found")
     for k, v in data.items():
         # year_id may be explicitly cleared (unlink from the year).
-        if v is not None or k == "year_id":
+        # For array fields, we allow empty list to clear them.
+        if v is not None or k in ("year_id", "applicable_class_ids", "subject_ids", "description"):
             setattr(event, k, v)
     if event.end_date < event.start_date:
         raise AppError("The event end date cannot be before the start date", status_code=400)

@@ -425,10 +425,25 @@ class AcademicEventCreate(BaseModel):
     year_id: int | None = None
     event_type: EventType
     title: str
+    description: str | None = None
     start_date: date
     end_date: date | None = None
+    applicable_class_ids: list[int] = []
+    subject_ids: list[int] = []
 
     _validate_title = field_validator("title")(_clean_event_title)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 1000:
+            raise ValueError("Description must be 1000 characters or fewer")
+        return cleaned
 
     @model_validator(mode="after")
     def _end_not_before_start(self):
@@ -442,11 +457,26 @@ class AcademicEventUpdate(BaseModel):
     year_id: int | None = None
     event_type: EventType | None = None
     title: str | None = None
+    description: str | None = None
     start_date: date | None = None
     end_date: date | None = None
+    applicable_class_ids: list[int] | None = None
+    subject_ids: list[int] | None = None
     is_active: bool | None = None
 
     _validate_title = field_validator("title")(_clean_optional_event_title)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 1000:
+            raise ValueError("Description must be 1000 characters or fewer")
+        return cleaned
 
 
 class AcademicEventRead(BaseModel):
@@ -455,8 +485,11 @@ class AcademicEventRead(BaseModel):
     year_id: int | None
     event_type: str
     title: str
+    description: str | None = None
     start_date: date
     end_date: date
+    applicable_class_ids: list[int] = []
+    subject_ids: list[int] = []
     is_active: bool
 
     class Config:
