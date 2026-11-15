@@ -5,7 +5,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from common.models import (
     Mark, MarkCorrection, SchoolClass, Student, Subject, TeacherClassSubject,
     ParentStudent, Examination, ExaminationSession, AcademicPeriod, GradeLevel,
-    StudentSubject,
+    StudentSubject, ClassEnrollment,
 )
 from common.exceptions import AppError, ConflictError, NotFoundError
 
@@ -854,7 +854,22 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
     class_ids = sorted({s.class_id for s in sessions})
     session_ids = {s.session_id for s in sessions}
     missing = []
+    # Fetch student details for all relevant students
+    student_details = {}
     if class_ids:
+        students_q = db.query(Student, SchoolClass).join(
+            SchoolClass, Student.class_id == SchoolClass.class_id
+        ).filter(
+            Student.class_id.in_(class_ids),
+            Student.is_active.is_(True)
+        ).all()
+        for student, cls in students_q:
+            student_details[student.student_id] = {
+                "admission_no": student.admission_no,
+                "name": student.name,
+                "class_id": student.class_id,
+                "class_name": cls.name,
+            }
         seen_q = db.query(Mark.student_id).filter(
             Mark.examination_session_id.in_(session_ids),
         )
@@ -864,13 +879,9 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
                 Mark.is_withheld.is_(False),
             )
         seen_here = {m.student_id for m in seen_q.all()}
-        for student in (
-            db.query(Student)
-            .filter(Student.class_id.in_(class_ids), Student.is_active.is_(True))
-            .all()
-        ):
-            if student.student_id not in seen_here:
-                missing.append(student.student_id)
+        for student_id, details in student_details.items():
+            if student_id not in seen_here:
+                missing.append(student_id)
     results = []
     for student_id, entry in sorted(students.items()):
         marks_q = db.query(Mark).filter(
@@ -883,6 +894,9 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
                 Mark.is_withheld.is_(False),
             )
         entry.update(_summarize_marks_rows(marks_q.all()))
+        # Add student details to the result
+        if student_id in student_details:
+            entry.update(student_details[student_id])
         results.append(entry)
     return {
         "exam_id": exam.exam_id,
@@ -917,3 +931,230 @@ def teacher_session_ids_for_exam(db: Session, staff_id: int, exam_id: int) -> se
 def teacher_in_exam(db: Session, staff_id: int, exam_id: int) -> bool:
     """True when the teacher is assigned to at least one session slot."""
     return bool(teacher_session_ids_for_exam(db, staff_id, exam_id))
+
+
+def session_roster(db: Session, session, exam):
+    """Return the full student roster for a marks entry session.
+
+    This is the single source of truth for the dense grid: every active
+    student in the session's class for the exam's academic year, their
+    current mark state (or lack thereof), and whole-set summary counts
+    for the toolbar legend.
+    """
+
+    # Grade scale for this examination (may be None). Resolve grades from
+    # the pinned scale only; never invent thresholds.
+    scale_id = exam.grade_scale_id
+
+    # --- Bulk-load grade levels for this scale (if any) ---
+    grade_levels_by_id = {}
+    grade_levels_by_band = {}
+    if scale_id is not None:
+        levels = (
+            db.query(GradeLevel)
+            .filter(
+                GradeLevel.scale_id == scale_id,
+                GradeLevel.min_score.is_not(None),
+                GradeLevel.max_score.is_not(None),
+            )
+            .order_by(GradeLevel.rank)
+            .all()
+        )
+        for level in levels:
+            grade_levels_by_id[level.level_id] = level.label
+            # Map by percentage band for marks->grade lookup
+            if level.min_score is not None and level.max_score is not None:
+                grade_levels_by_band[(level.min_score, level.max_score)] = level.label
+
+    # --- Students enrolled in this class for this academic year ---
+    # Use ClassEnrollment to get historical class membership (handles promotion).
+    # Fallback: if no enrollment rows exist for the year, use current Student.class_id.
+    class_enrollments = (
+        db.query(ClassEnrollment.student_id, ClassEnrollment.class_id)
+        .filter(
+            ClassEnrollment.academic_year_id == exam.year_id,
+            ClassEnrollment.class_id == session.class_id,
+            ClassEnrollment.status.in_(["enrolled", "promoted", "retained", "new"]),
+        )
+        .all()
+    )
+    enrolled_student_ids = {e.student_id for e in class_enrollments}
+
+    if enrolled_student_ids:
+        students = (
+            db.query(Student)
+            .filter(
+                Student.student_id.in_(enrolled_student_ids),
+                Student.is_active.is_(True),
+                Student.school_id == exam.school_id,
+            )
+            .order_by(Student.admission_no)
+            .all()
+        )
+    else:
+        # Legacy fallback: no enrollment records for this year
+        students = (
+            db.query(Student)
+            .filter(
+                Student.class_id == session.class_id,
+                Student.is_active.is_(True),
+                Student.school_id == exam.school_id,
+            )
+            .order_by(Student.admission_no)
+            .all()
+        )
+
+    student_ids = [s.student_id for s in students]
+
+    # --- Bulk-load StudentSubject enrollment for this subject/year ---
+    # Opt-in gate (per student): if a student has NO rows for the year,
+    # they pass (school hasn't adopted enrollment for them).
+    # If they have rows, they need state="enrolled" for THIS subject.
+    enrollment_rows = (
+        db.query(StudentSubject.student_id, StudentSubject.state, StudentSubject.subject_id)
+        .filter(
+            StudentSubject.student_id.in_(student_ids),
+            StudentSubject.academic_year_id == exam.year_id,
+        )
+        .all()
+    )
+    # enrollment_by_student: for each student, map subject_id -> state
+    enrollment_by_student = {}
+    for e in enrollment_rows:
+        if e.student_id not in enrollment_by_student:
+            enrollment_by_student[e.student_id] = {}
+        enrollment_by_student[e.student_id][e.subject_id] = e.state
+
+    def enrollment_ok(student_id):
+        """Opt-in enrollment gate (Phase 5): students with NO rows for the
+        year pass (school hasn't adopted enrollment for them); students with
+        rows need an enrolled row for the subject."""
+        student_enrollments = enrollment_by_student.get(student_id)
+        if not student_enrollments:
+            # Student has no enrollment rows for the year at all -> pass
+            return True
+        # Student has enrollment rows -> check if enrolled in this subject
+        return student_enrollments.get(session.subject_id) == "enrolled"
+
+    # --- Existing marks for this session ---
+    marks = (
+        db.query(Mark)
+        .filter(Mark.examination_session_id == session.session_id)
+        .all()
+    )
+    marks_by_student = {m.student_id: m for m in marks}
+
+    def resolve_grade(mark):
+        # Grade-format: grade_level_id is set directly
+        if mark.grade_level_id is not None:
+            return grade_levels_by_id.get(mark.grade_level_id)
+        # Marks-format: compute percentage and map via scale bands
+        if (
+            mark.assessment_status == "present"
+            and mark.score is not None
+            and mark.max_marks
+            and scale_id is not None
+        ):
+            pct = mark.score / mark.max_marks * 100
+            for (min_s, max_s), label in grade_levels_by_band.items():
+                if min_s <= pct <= max_s:
+                    return label
+        return None
+
+    # Build student rows
+    roster_students = []
+    for student in students:
+        # Enrollment gate: non-enrolled students never appear in the grid.
+        if not enrollment_ok(student.student_id):
+            continue
+
+        mark = marks_by_student.get(student.student_id)
+        if mark:
+            attendance = mark.assessment_status
+            # Status logic: handle both marks-format and grade-format
+            if attendance == "present":
+                has_score = mark.score is not None
+                has_grade = mark.grade_level_id is not None
+                if has_score or has_grade:
+                    status = "valid"
+                else:
+                    # Present but no score/grade yet — missing, never an invented zero.
+                    status = "missing"
+            elif attendance == "absent":
+                # Absent counts as "entered" for summary purposes: the
+                # student has a row with a deliberate state.
+                status = "absent"
+            elif attendance == "exempt":
+                status = "exempt"
+            elif attendance == "withheld":
+                status = "withheld"
+            else:
+                status = "missing"
+
+            grade = resolve_grade(mark)
+            percentage = (
+                round(mark.score / mark.max_marks * 100, 2)
+                if mark.score is not None and mark.max_marks
+                else None
+            )
+            # Use mark's captured max_marks for consistency with percentage
+            max_marks = mark.max_marks
+        else:
+            # No mark row at all: the student is present with missing marks.
+            attendance = "present"
+            status = "missing"
+            grade = None
+            percentage = None
+            max_marks = session.max_marks
+
+        roster_students.append(
+            {
+                "student_id": student.student_id,
+                "admission_no": student.admission_no,
+                "name": student.name,
+                "mark_id": mark.mark_id if mark else None,
+                "score": mark.score if mark else None,
+                "max_marks": max_marks,
+                "percentage": percentage,
+                "grade": grade,
+                "assessment_status": attendance,
+                "workflow_status": mark.workflow_status if mark else "draft",
+                "is_withheld": mark.is_withheld if mark else False,
+                "attendance": attendance,
+                "status": status,
+            }
+        )
+
+    # Summary counts over the full result set (not the current page).
+    total = len(roster_students)
+    missing = sum(1 for s in roster_students if s["status"] == "missing")
+    absent = sum(1 for s in roster_students if s["status"] == "absent")
+    exempt = sum(1 for s in roster_students if s["status"] == "exempt")
+    entered = total - missing
+
+    # Last saved timestamp: most recent updated_at among this session's marks
+    # (draft/submitted/published all count — the grid shows "last activity").
+    last_saved = None
+    if marks:
+        latest = max((m.updated_at for m in marks if m.updated_at), default=None)
+        last_saved = latest
+
+    return {
+        "session_id": session.session_id,
+        "class_id": session.class_id,
+        "subject_id": session.subject_id,
+        "max_marks": session.max_marks,
+        "result_format": exam.result_format_expectation,
+        "grade_scale_id": exam.grade_scale_id,
+        "students": roster_students,
+        "summary": {
+            "total": total,
+            "entered": entered,
+            "missing": missing,
+            "absent": absent,
+            "exempt": exempt,
+            "entered_pct": round(entered / total * 100, 1) if total else 0.0,
+            "missing_pct": round(missing / total * 100, 1) if total else 0.0,
+        },
+        "last_saved": last_saved,
+    }

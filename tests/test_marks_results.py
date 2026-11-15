@@ -6,28 +6,40 @@ distributions without invented numbers, legacy-term grouping with no
 double-counting, grade-band mapping from pinned scales, and the role
 scoping on both results endpoints.
 """
+import os
 import sys
 import unittest
+from dataclasses import dataclass
 from datetime import date, time
+
+# Set DATABASE_URL before importing common modules to use SQLite for tests
+os.environ["DATABASE_URL"] = "sqlite://"
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from common.dependencies import CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import (
     Base, AcademicPeriod, AcademicYear, Examination, ExaminationSession, ExaminationType,
-    GradeLevel, GradeScale, Mark, Parent, ParentStudent, School, Student, Subject,
+    GradeLevel, GradeScale, Mark, Parent, ParentStudent, School, SchoolClass, Student, Subject,
     TeacherClassSubject,
 )
 import services.marks_service.repository as repo
+
+
+@dataclass
+class CurrentUser:
+    user_id: int
+    role: str
+    school_id: int | None
+    linked_person_id: int | None = None
 
 TABLES = [
     "schools", "academic_years", "academic_periods", "examination_types", "examinations",
     "examination_sessions",
     "grade_scales", "grade_levels", "students", "subjects", "parents",
     "parent_student", "teacher_class_subjects", "marks",
-    "class_subjects", "student_subjects",
+    "class_subjects", "student_subjects", "classes",
 ]
 
 
@@ -83,6 +95,7 @@ class MarksResultsTests(unittest.TestCase):
             GradeScale(scale_id=1, school_id=1, name="Alpha", version=1),
             GradeLevel(level_id=1, scale_id=1, label="A", rank=1, min_score=80, max_score=100),
             GradeLevel(level_id=2, scale_id=1, label="B", rank=2, min_score=60, max_score=79),
+            SchoolClass(class_id=1, school_id=1, name="Grade 6A"),
             ExaminationSession(session_id=1, exam_id=1, class_id=1, subject_id=3,
                                date=date(2026, 12, 15), start_time=time(9, 0),
                                end_time=time(12, 0), max_marks=50, status="scheduled"),
@@ -341,6 +354,7 @@ class MarksResultsTests(unittest.TestCase):
         router = _load_marks_router()
         self.db.add_all([
             Subject(subject_id=4, school_id=1, name="Science"),
+            SchoolClass(class_id=2, school_id=1, name="Grade 6B"),
             Student(student_id=4, school_id=1, class_id=2, name="Two Four", admission_no="A4"),
             Student(student_id=5, school_id=1, class_id=2, name="Five Five", admission_no="A5"),
             ExaminationSession(session_id=4, exam_id=1, class_id=2, subject_id=4,
