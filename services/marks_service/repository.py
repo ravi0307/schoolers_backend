@@ -854,7 +854,22 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
     class_ids = sorted({s.class_id for s in sessions})
     session_ids = {s.session_id for s in sessions}
     missing = []
+    # Fetch student details for all relevant students
+    student_details = {}
     if class_ids:
+        students_q = db.query(Student, SchoolClass).join(
+            SchoolClass, Student.class_id == SchoolClass.class_id
+        ).filter(
+            Student.class_id.in_(class_ids),
+            Student.is_active.is_(True)
+        ).all()
+        for student, cls in students_q:
+            student_details[student.student_id] = {
+                "admission_no": student.admission_no,
+                "name": student.name,
+                "class_id": student.class_id,
+                "class_name": cls.name,
+            }
         seen_q = db.query(Mark.student_id).filter(
             Mark.examination_session_id.in_(session_ids),
         )
@@ -864,13 +879,9 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
                 Mark.is_withheld.is_(False),
             )
         seen_here = {m.student_id for m in seen_q.all()}
-        for student in (
-            db.query(Student)
-            .filter(Student.class_id.in_(class_ids), Student.is_active.is_(True))
-            .all()
-        ):
-            if student.student_id not in seen_here:
-                missing.append(student.student_id)
+        for student_id, details in student_details.items():
+            if student_id not in seen_here:
+                missing.append(student_id)
     results = []
     for student_id, entry in sorted(students.items()):
         marks_q = db.query(Mark).filter(
@@ -883,6 +894,9 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
                 Mark.is_withheld.is_(False),
             )
         entry.update(_summarize_marks_rows(marks_q.all()))
+        # Add student details to the result
+        if student_id in student_details:
+            entry.update(student_details[student_id])
         results.append(entry)
     return {
         "exam_id": exam.exam_id,
