@@ -13,6 +13,7 @@ from schemas import (
     MarkUpsert, MarkRead, SessionMarkCreate, SessionMarkUpdate,
     WithholdPayload, UnwithholdPayload, CorrectMarkPayload, MarkReadV2,
     StudentResultsRead, ExaminationResultsRead, CorrectionRead,
+    SessionRosterRead,
 )
 
 router = APIRouter(prefix="/marks", tags=["marks"])
@@ -211,6 +212,25 @@ def publish_session_marks(
         raise ForbiddenError("User is not associated with a school")
     session, _ = _session_and_exam(db, current_user.school_id, session_id)
     return repo.publish_session_marks(db, session)
+
+
+@router.get("/sessions/{session_id}/roster", response_model=SessionRosterRead)
+def get_session_roster(
+    session_id: int,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    """Dense grid payload for the Marks Entry page.
+
+    Returns every active student in the session's class with their current
+    entry state (draft/submitted/published), plus whole-set summary counts
+    for the toolbar legend. Teachers only see sessions they teach; admins
+    see all sessions in their school.
+    """
+    require_examinations_enabled(db, current_user.school_id)
+    session, exam = _session_and_exam(db, current_user.school_id, session_id)
+    _require_session_grader(db, current_user, session)
+    return repo.session_roster(db, session, exam)
 
 
 @router.post("/withhold")

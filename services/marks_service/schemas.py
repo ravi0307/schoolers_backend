@@ -3,6 +3,63 @@ from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 
 
+# ---- Session roster (Marks Entry redesign) ----
+# The grid needs: every student + their entry state + whole-set summary
+# counts, all from a single endpoint so the UI never falls back to
+# multiple round-trips that race during filter changes.
+
+
+class RosterStudentRead(BaseModel):
+    """One row in the marks entry grid."""
+
+    student_id: int
+    admission_no: str
+    name: str
+    mark_id: int | None = None
+    score: int | None = None
+    max_marks: int | None = None
+    percentage: float | None = None
+    grade: str | None = None
+    assessment_status: str = "present"
+    workflow_status: str = "draft"
+    is_withheld: bool = False
+    attendance: str = "present"
+    status: str = "missing"
+
+    class Config:
+        from_attributes = True
+
+
+class RosterSummaryRead(BaseModel):
+    """Whole-set counts so the footer legend and toolbar stay correct
+    regardless of pagination."""
+
+    total: int
+    entered: int
+    missing: int
+    absent: int
+    exempt: int
+    entered_pct: float
+    missing_pct: float
+
+
+class SessionRosterRead(BaseModel):
+    """Complete payload for one session's marks entry grid."""
+
+    session_id: int
+    class_id: int
+    subject_id: int
+    max_marks: int
+    result_format: str
+    grade_scale_id: int | None = None
+    students: list[RosterStudentRead]
+    summary: RosterSummaryRead
+    last_saved: datetime | None = None
+
+    class Config:
+        from_attributes = True
+
+
 class MarkUpsert(BaseModel):
     term: str = "Term 1"
     score: int = Field(ge=0, le=100)
