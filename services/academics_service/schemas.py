@@ -690,6 +690,15 @@ class ExaminationRead(BaseModel):
     status: str
     created_by: int | None
 
+    # Computed/aggregated fields for list view
+    start_date: dt.date | None = None
+    end_date: dt.date | None = None
+    classes: list[str] = []
+    type_name: str | None = None
+    year_name: str | None = None
+    display_status: str | None = None
+    sessions_count: int = 0
+
     class Config:
         from_attributes = True
 

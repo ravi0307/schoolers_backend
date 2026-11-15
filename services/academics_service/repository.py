@@ -1116,10 +1116,132 @@ def get_examination(db: Session, school_id: int, exam_id: int):
 
 
 def list_examinations(db: Session, school_id: int, year_id: int | None = None):
-    query = db.query(Examination).filter(Examination.school_id == school_id)
+    """
+    List examinations with aggregated session data:
+    - start_date: earliest session date
+    - end_date: latest session date
+    - classes: unique class names from sessions
+    - type_name: examination type name
+    - year_name: academic year name
+    - display_status: computed status for UI (Draft, Scheduled, In Progress, Published, Cancelled)
+    - sessions_count: count of non-cancelled sessions
+    """
+    from sqlalchemy import func
+
+    # Subquery to aggregate session data per examination (database-agnostic)
+    session_agg = (
+        db.query(
+            ExaminationSession.exam_id,
+            func.min(ExaminationSession.date).label("start_date"),
+            func.max(ExaminationSession.date).label("end_date"),
+            func.count(ExaminationSession.session_id).label("sessions_count"),
+        )
+        .filter(ExaminationSession.status != "cancelled")
+        .group_by(ExaminationSession.exam_id)
+        .subquery()
+    )
+
+    # Subquery to get class names per examination
+    class_names_subq = (
+        db.query(
+            ExaminationSession.exam_id,
+            func.array_agg(SchoolClass.name.distinct()).label("class_names"),
+        )
+        .join(SchoolClass, SchoolClass.class_id == ExaminationSession.class_id)
+        .filter(ExaminationSession.status != "cancelled")
+        .group_by(ExaminationSession.exam_id)
+        .subquery()
+    )
+
+    # Main query with joins
+    query = (
+        db.query(
+            Examination,
+            session_agg.c.start_date,
+            session_agg.c.end_date,
+            session_agg.c.sessions_count,
+            class_names_subq.c.class_names,
+            ExaminationType.name.label("type_name"),
+            AcademicYear.name.label("year_name"),
+        )
+        .outerjoin(session_agg, session_agg.c.exam_id == Examination.exam_id)
+        .outerjoin(class_names_subq, class_names_subq.c.exam_id == Examination.exam_id)
+        .join(ExaminationType, ExaminationType.type_id == Examination.type_id)
+        .join(AcademicYear, AcademicYear.year_id == Examination.year_id)
+        .filter(Examination.school_id == school_id)
+    )
+
     if year_id is not None:
         query = query.filter(Examination.year_id == year_id)
-    return query.order_by(Examination.name).all()
+
+    results = query.order_by(Examination.name).all()
+
+    # Build response objects with computed display_status
+    examinations = []
+    for row in results:
+        exam = row[0]
+        start_date = row[1]
+        end_date = row[2]
+        sessions_count = row[3] or 0
+        class_names = row[4] or []
+        type_name = row[5]
+        year_name = row[6]
+
+        # Compute display_status based on exam status and session statuses
+        if exam.status == "draft":
+            display_status = "Draft"
+        elif exam.status == "cancelled":
+            display_status = "Cancelled"
+        elif exam.status == "published":
+            # Need to check session statuses to determine if Scheduled, In Progress, or Published
+            session_statuses = (
+                db.query(ExaminationSession.status)
+                .filter(
+                    ExaminationSession.exam_id == exam.exam_id,
+                    ExaminationSession.status != "cancelled",
+                )
+                .all()
+            )
+            statuses = [s[0] for s in session_statuses]
+
+            if not statuses:
+                display_status = "Scheduled"  # Published but no sessions yet
+            elif all(s == "completed" for s in statuses):
+                display_status = "Published"
+            elif any(s == "completed" for s in statuses):
+                display_status = "In Progress"
+            else:
+                display_status = "Scheduled"
+        else:
+            display_status = exam.status.capitalize()
+
+        # Filter out None from class_names
+        classes = [c for c in class_names if c is not None]
+
+        # Create a dynamic object with all fields
+        exam_dict = {
+            "exam_id": exam.exam_id,
+            "school_id": exam.school_id,
+            "type_id": exam.type_id,
+            "year_id": exam.year_id,
+            "period_id": exam.period_id,
+            "name": exam.name,
+            "description": exam.description,
+            "result_format_expectation": exam.result_format_expectation,
+            "grade_scale_id": exam.grade_scale_id,
+            "status": exam.status,
+            "created_by": exam.created_by,
+            "start_date": start_date,
+            "end_date": end_date,
+            "classes": classes,
+            "type_name": type_name,
+            "year_name": year_name,
+            "display_status": display_status,
+            "sessions_count": sessions_count,
+        }
+        examinations.append(exam_dict)
+
+    return examinations
 
 
 def create_examination(db: Session, school_id: int, user_id: int, data: dict):
