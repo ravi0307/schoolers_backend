@@ -9,8 +9,12 @@ It must:
 - Resolve grades only from the examination's configured scale.
 - Report last_saved as the most recent updated_at among the session's marks.
 """
+import os
 import unittest
 from datetime import datetime
+
+# Set DATABASE_URL before importing common modules to use SQLite for tests
+os.environ["DATABASE_URL"] = "sqlite://"
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -44,7 +48,7 @@ TABLES = [
     "users",
     "staff",
     "academic_years",
-    "school_classes",
+    "classes",
     "subjects",
     "examination_types",
     "examinations",
@@ -55,11 +59,21 @@ TABLES = [
     "grade_levels",
     "student_subjects",
     "teacher_class_subjects",
+    "class_enrollments",
 ]
 
 
 def _mk_school(db: Session, name="Test School"):
-    school = School(name=name, code=name.lower().replace(" ", ""))
+    school = School(
+        name=name,
+        address="Test Address",
+        pincode="12345",
+        city="Test City",
+        state="Test State",
+        primary_contact="1234567890",
+        primary_email="test@test.com",
+        examinations_enabled=True,
+    )
     db.add(school)
     db.flush()
     return school
@@ -80,7 +94,14 @@ def _mk_staff(db: Session, school_id: int, user_id: int):
 
 
 def _mk_year(db: Session, school_id: int, name="2024-25", active=True):
-    year = AcademicYear(school_id=school_id, name=name, is_active=active)
+    from datetime import date
+    year = AcademicYear(
+        school_id=school_id,
+        name=name,
+        is_active=active,
+        start_date=date(2024, 6, 1),
+        end_date=date(2025, 5, 31),
+    )
     db.add(year)
     db.flush()
     return year
@@ -113,8 +134,8 @@ def _mk_student(db: Session, school_id: int, class_id: int, admission_no="S001",
     return student
 
 
-def _mk_exam_type(db: Session, name="Unit Test"):
-    et = ExaminationType(name=name)
+def _mk_exam_type(db: Session, school_id: int, name="Unit Test"):
+    et = ExaminationType(school_id=school_id, name=name)
     db.add(et)
     db.flush()
     return et
@@ -136,10 +157,14 @@ def _mk_exam(db: Session, school_id: int, year_id: int, type_id: int, name="Unit
 
 
 def _mk_session(db: Session, exam_id: int, class_id: int, subject_id: int, max_marks=100):
+    from datetime import date, time
     session = ExaminationSession(
         exam_id=exam_id,
         class_id=class_id,
         subject_id=subject_id,
+        date=date(2024, 12, 15),
+        start_time=time(9, 0),
+        end_time=time(12, 0),
         max_marks=max_marks,
     )
     db.add(session)
@@ -193,7 +218,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 
@@ -258,7 +283,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 
@@ -308,7 +333,7 @@ class RosterTests(unittest.TestCase):
         cls = _mk_class(self.db, school.school_id)
         other_cls = _mk_class(self.db, school.school_id, "Grade 6")
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 
@@ -333,7 +358,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
 
         # Exam WITH a grade scale
         scale = _mk_grade_scale(self.db, school.school_id)
@@ -379,7 +404,8 @@ class RosterTests(unittest.TestCase):
         self.db.commit()
 
         roster2 = repo.session_roster(self.db, session2, exam2)
-        student2 = roster2["students"][0]
+        # Find S002 in the roster (students ordered by admission_no, so S001 comes first)
+        student2 = next(s for s in roster2["students"] if s["admission_no"] == "S002")
         self.assertIsNone(student2["grade"])
         self.assertEqual(student2["percentage"], 95.0)
 
@@ -389,7 +415,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
 
         scale = _mk_grade_scale(self.db, school.school_id)
         _mk_grade_level(self.db, scale.scale_id, "A", 90, 100)
@@ -429,7 +455,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 
@@ -461,7 +487,7 @@ class RosterTests(unittest.TestCase):
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
         subj2 = _mk_subject(self.db, school.school_id, "Science")
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 
@@ -490,7 +516,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 
@@ -537,7 +563,7 @@ class RosterTests(unittest.TestCase):
         year = _mk_year(self.db, school.school_id)
         cls = _mk_class(self.db, school.school_id)
         subj = _mk_subject(self.db, school.school_id)
-        et = _mk_exam_type(self.db)
+        et = _mk_exam_type(self.db, school.school_id)
         exam = _mk_exam(self.db, school.school_id, year.year_id, et.type_id)
         session = _mk_session(self.db, exam.exam_id, cls.class_id, subj.subject_id)
 

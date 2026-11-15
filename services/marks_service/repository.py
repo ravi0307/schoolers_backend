@@ -1007,27 +1007,34 @@ def session_roster(db: Session, session, exam):
     student_ids = [s.student_id for s in students]
 
     # --- Bulk-load StudentSubject enrollment for this subject/year ---
-    # Opt-in gate: if NO rows exist for the year, all students pass.
-    # If rows exist, only those with state="enrolled" for this subject pass.
+    # Opt-in gate (per student): if a student has NO rows for the year,
+    # they pass (school hasn't adopted enrollment for them).
+    # If they have rows, they need state="enrolled" for THIS subject.
     enrollment_rows = (
-        db.query(StudentSubject.student_id, StudentSubject.state)
+        db.query(StudentSubject.student_id, StudentSubject.state, StudentSubject.subject_id)
         .filter(
             StudentSubject.student_id.in_(student_ids),
             StudentSubject.academic_year_id == exam.year_id,
-            StudentSubject.subject_id == session.subject_id,
         )
         .all()
     )
-    enrollment_by_student = {e.student_id: e.state for e in enrollment_rows}
-    any_enrollment_rows = len(enrollment_rows) > 0
+    # enrollment_by_student: for each student, map subject_id -> state
+    enrollment_by_student = {}
+    for e in enrollment_rows:
+        if e.student_id not in enrollment_by_student:
+            enrollment_by_student[e.student_id] = {}
+        enrollment_by_student[e.student_id][e.subject_id] = e.state
 
     def enrollment_ok(student_id):
         """Opt-in enrollment gate (Phase 5): students with NO rows for the
-        year pass (school hasn't adopted enrollment); students with rows
-        need an enrolled row for the subject."""
-        if not any_enrollment_rows:
+        year pass (school hasn't adopted enrollment for them); students with
+        rows need an enrolled row for the subject."""
+        student_enrollments = enrollment_by_student.get(student_id)
+        if not student_enrollments:
+            # Student has no enrollment rows for the year at all -> pass
             return True
-        return enrollment_by_student.get(student_id) == "enrolled"
+        # Student has enrollment rows -> check if enrolled in this subject
+        return student_enrollments.get(session.subject_id) == "enrolled"
 
     # --- Existing marks for this session ---
     marks = (
