@@ -19,6 +19,11 @@ from schemas import (
     TeacherClassSubjectCreate,
     PromotionPreview, PromotionCommit, PromotionBatchRead,
     StudentSubjectEnroll, StudentSubjectUpdate, StudentSubjectRead,
+    ClassMapEntry,
+    PromotionPreviewResult,
+    PromotionBatchDetail,
+    PaginatedPromotionBatches,
+    IndividualPromotionRequest,
 )
 
 router = APIRouter(tags=["people"])
@@ -385,7 +390,7 @@ def delete_student(
 # ---- Promotion and carry-forward (Phase 5) ----
 
 
-@router.post("/promotions/preview")
+@router.post("/promotions/preview", response_model=PromotionPreviewResult)
 def preview_promotion(
     payload: PromotionPreview,
     db: Session = Depends(get_db),
@@ -405,58 +410,239 @@ def preview_promotion(
     )
 
 
-@router.post("/promotions/commit")
+@router.post("/promotions/commit", response_model=dict)
 def commit_promotion(
     payload: PromotionCommit,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
-    """Apply enrollment rows plus the class-cache update in one transaction.
-    Retries with the same idempotency key return the prior receipt."""
+    """Transactional promotion commit. Idempotent by (school, idempotency_key):
+    a retry returns the prior receipt with duplicate_receipt=True and no new
+    writes. Persists options + class_map on the batch for audit replay."""
     require_examinations_enabled(db, school_id)
+    class_map = {entry.from_class_id: entry.to_class_id for entry in payload.class_map}
     return repo.commit_promotion(
-        db, school_id, current_user.user_id,
-        payload.source_year_id, payload.target_year_id,
-        [a.model_dump() for a in payload.assignments],
+        db, school_id, current_user.user_id, payload.source_year_id,
+        payload.target_year_id, [a.model_dump() for a in payload.assignments],
         payload.idempotency_key,
+        options=payload.options.model_dump() if payload.options else None,
+        class_map=class_map,
     )
 
 
-@router.get("/promotions/batches", response_model=list[PromotionBatchRead])
-def list_promotion_batches(
+@router.post("/promotions/individual", response_model=dict)
+def promote_individual(
+    payload: IndividualPromotionRequest,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
+    """One-off administrative promotion for a single student.
+
+    Remarks are mandatory — an individual decision is an explicit act and
+    must say why. School + source/target year are validated server-side; the
+    commit path enforces the same duplicate-prevention and atomicity rules.
+    """
     require_examinations_enabled(db, school_id)
-    batches = repo.list_promotion_batches(db, school_id)
-    out = []
+    class_map = {entry.from_class_id: entry.to_class_id for entry in payload.class_map}
+    return repo.commit_promotion(
+        db, school_id, current_user.user_id, payload.source_year_id,
+        payload.target_year_id,
+        [{
+            "student_id": payload.student_id,
+            "to_class_id": payload.to_class_id,
+            "status": payload.status,
+            "remarks": payload.remarks,
+        }],
+        f"individual-{payload.student_id}-{payload.target_year_id}-{payload.status}-{payload.to_class_id or 'none'}",
+        options=payload.options.model_dump() if payload.options else None,
+        class_map=class_map,
+    )
+
+
+@router.post("/promotions/preview-with-kpis", response_model=PromotionPreviewResult)
+def preview_promotion_with_kpis(
+    payload: PromotionPreview,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Enhanced preview with KPI counts for dashboard display."""
+    require_examinations_enabled(db, school_id)
+    class_map = {entry.from_class_id: entry.to_class_id for entry in payload.class_map}
+    return repo.preview_promotion_with_kpis(
+        db, school_id, payload.source_year_id, payload.target_year_id, class_map, payload.options.model_dump() if payload.options else {}
+    )
+
+
+@router.post("/promotions/class-mappings", response_model=ClassMapEntry)
+def upsert_class_mapping(
+    mapping: ClassMapEntry,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Create or update a class mapping for a promotion cycle."""
+    require_examinations_enabled(db, school_id)
+    if mapping.source_year_id is None or mapping.target_year_id is None:
+        raise AppError("source_year_id and target_year_id are required", status_code=400)
+    if mapping.source_year_id == mapping.target_year_id:
+        raise AppError("Source and target year must differ", status_code=400)
+    row = repo.upsert_class_mapping(
+        db, school_id, mapping.source_year_id, mapping.target_year_id,
+        mapping.from_class_id, mapping.to_class_id
+    )
+    return {
+        "from_class_id": row.source_class_id,
+        "to_class_id": row.destination_class_id,
+        "source_year_id": row.source_year_id,
+        "target_year_id": row.target_year_id,
+    }
+
+
+@router.delete("/promotions/class-mappings")
+def delete_class_mapping(
+    source_year_id: int = Query(...),
+    target_year_id: int = Query(...),
+    source_class_id: int = Query(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Soft delete a class mapping."""
+    require_examinations_enabled(db, school_id)
+    row = repo.delete_class_mapping(
+        db, school_id, source_year_id, target_year_id, source_class_id
+    )
+    return {
+        "deleted": row is not None,
+        "from_class_id": source_class_id,
+        "source_year_id": source_year_id,
+        "target_year_id": target_year_id,
+    }
+
+
+@router.get("/promotions/batches", response_model=PaginatedPromotionBatches)
+def list_promotion_batches_paginated(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    search: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """List promotion batches with pagination and filters."""
+    require_examinations_enabled(db, school_id)
+    batches, total = repo.list_promotion_batches_paginated(
+        db, school_id, page, page_size, search, status
+    )
+    applied = repo.count_promotion_rows(db, [b.batch_id for b in batches])
+    items = []
     for batch in batches:
-        receipt = repo._promotion_receipt(db, batch, duplicate=False)
-        out.append({
-            "batch_id": batch.batch_id,
-            "school_id": batch.school_id,
-            "source_year_id": batch.source_year_id,
-            "target_year_id": batch.target_year_id,
-            "status": batch.status,
-            "applied": receipt["applied"],
-        })
-    return out
+        row = PromotionBatchRead.model_validate(batch).model_dump()
+        row["applied"] = applied.get(batch.batch_id, 0)
+        items.append(row)
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
 
 
-@router.get("/promotions/batches/{batch_id}")
-def get_promotion_batch(
+@router.get("/promotions/batches/{batch_id}", response_model=PromotionBatchDetail)
+def get_promotion_batch_detail(
     batch_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
+    """Get detailed batch information including class map and row counts."""
     require_examinations_enabled(db, school_id)
-    batch = repo.get_promotion_batch(db, school_id, batch_id)
-    if batch is None:
+    detail = repo.get_promotion_batch_detail(db, school_id, batch_id)
+    if detail is None:
         raise NotFoundError("Promotion batch not found")
-    return repo._promotion_receipt(db, batch, duplicate=False)
+    return detail
+
+
+@router.post("/promotions/individual-eligibility", response_model=dict)
+def get_student_eligibility(
+    payload: dict,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Get promotion eligibility for a single student."""
+    require_examinations_enabled(db, school_id)
+    raw_map = payload.get("class_map") or {}
+    if isinstance(raw_map, list):
+        class_map = {
+            int(entry["from_class_id"]): int(entry["to_class_id"])
+            for entry in raw_map
+            if entry.get("from_class_id") and entry.get("to_class_id")
+        }
+    else:
+        class_map = {}
+        for src, dst in raw_map.items():
+            if src in (None, "") or dst in (None, ""):
+                continue
+            class_map[int(src)] = int(dst)
+    student_id = payload.get("student_id")
+    target_year_id = payload.get("target_year_id")
+    if student_id is None or target_year_id is None:
+        raise AppError("student_id and target_year_id are required", status_code=400)
+    result = repo.get_student_promotion_eligibility(
+        db, school_id,
+        int(student_id),
+        payload.get("source_year_id"),
+        int(target_year_id),
+        class_map,
+    )
+    if result is None:
+        raise NotFoundError("Student not found")
+    return result
+
+
+@router.post("/promotions/context", response_model=dict)
+def promotion_context(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Defaults for the promotion screen: the current year plus the next one.
+
+    The next academic year is provisioned idempotently when it does not exist
+    yet, so the target dropdown always points at a real year that a commit can
+    write into. This is a POST because it may create that year.
+    """
+    require_examinations_enabled(db, school_id)
+    return repo.get_or_create_promotion_context(db, school_id)
+
+
+@router.get("/promotions/class-mappings", response_model=list[ClassMapEntry])
+def list_saved_class_mappings(
+    source_year_id: int = Query(...),
+    target_year_id: int = Query(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Saved class mappings for a promotion cycle (hydrates the mapping table)."""
+    require_examinations_enabled(db, school_id)
+    mappings = repo.list_class_mappings(db, school_id, source_year_id, target_year_id)
+    return [
+        {
+            "from_class_id": m.source_class_id,
+            "to_class_id": m.destination_class_id,
+            "source_year_id": m.source_year_id,
+            "target_year_id": m.target_year_id,
+        }
+        for m in mappings
+    ]
+
+
 @router.get("/students/{student_id}/subjects", response_model=list[StudentSubjectRead])
 def list_student_subjects(
     student_id: int,

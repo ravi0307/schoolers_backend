@@ -814,6 +814,44 @@ def list_class_offerings(
     return repo.list_offerings(db, class_id)
 
 
+@router.get("/promotion/destination-subjects", response_model=dict)
+def list_destination_subjects(
+    class_id: int,
+    year_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Destination subjects for a class in a target year: compulsory +
+    elective, with per-subject compatibility flags against the source
+    class's offerings. Used by the Subject Enrollment tab."""
+    require_examinations_enabled(db, school_id)
+    return repo.list_destination_subjects(db, school_id, class_id, year_id)
+
+
+@router.post("/promotion/validate-enrollment", response_model=dict)
+def validate_subject_enrollment(
+    payload: dict,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Validate a proposed subject enrollment for a student in a year.
+
+    Returns compatibility flags, duplicate detection, and any blocking
+    problems. Writes nothing — this is a dry-run validator.
+    """
+    require_examinations_enabled(db, school_id)
+    return repo.validate_subject_enrollment(
+        db, school_id,
+        payload.get("student_id"),
+        payload.get("subject_id"),
+        payload.get("year_id"),
+        payload.get("is_optional", False),
+        payload.get("class_id"),
+    )
+
+
 @router.post("/classes/{class_id}/subjects", response_model=ClassSubjectRead, status_code=201)
 def set_class_offering(
     class_id: int,

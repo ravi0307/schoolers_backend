@@ -498,10 +498,32 @@ class PromotionBatch(AuditColumnsMixin, Base):
     created_at = Column(DateTime, server_default=func.now())
     status = Column(String(20), nullable=False, default="committed", server_default="committed")
     idempotency_key = Column(String(64), nullable=False)
+    # Promotion options (JSON): create_enrollment, carry_forward_electives, keep_records, notify_parents
+    options = Column(JSON, nullable=True)
+    # Source→destination class mappings as applied at commit (audit snapshot).
+    class_map = Column(JSON, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("school_id", "idempotency_key"),
         CheckConstraint("status IN ('committed', 'failed')"),
+    )
+
+
+class ClassMapping(AuditColumnsMixin, Base):
+    """Configurable source-to-destination class mappings for a promotion cycle."""
+    __tablename__ = "class_mappings"
+
+    mapping_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    source_year_id = Column(Integer, ForeignKey("academic_years.year_id", ondelete="CASCADE"), nullable=False)
+    target_year_id = Column(Integer, ForeignKey("academic_years.year_id", ondelete="CASCADE"), nullable=False)
+    source_class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="CASCADE"), nullable=False)
+    destination_class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="CASCADE"), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "source_year_id", "target_year_id", "source_class_id"),
+        Index("ix_class_mappings_school_target", "school_id", "target_year_id"),
     )
 
 
@@ -516,6 +538,7 @@ class ClassEnrollment(AuditColumnsMixin, Base):
     batch_id = Column(Integer, ForeignKey("promotion_batches.batch_id", ondelete="SET NULL"))
     decided_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     decided_at = Column(DateTime, server_default=func.now())
+    remarks = Column(String(500), nullable=True)
 
     __table_args__ = (
         # One active enrollment per student-year; transferred/withdrawn are
