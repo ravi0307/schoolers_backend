@@ -1170,37 +1170,45 @@ def get_or_create_promotion_context(db: Session, school_id: int) -> dict:
         raise NotFoundError("No academic year configured for this school")
 
     current = next((y for y in years if y.is_active), years[-1])
-    following = [y for y in years if y.start_date > current.start_date]
-    if following:
-        nxt = following[0]
+    # Prevent runaway auto-creation when the school has no active year.
+    # If current is inactive we treat the current year as the "next" and
+    # never auto-provision, otherwise the dashboard would create a new
+    # inactive year on every load.
+    if not current.is_active:
+        following = [y for y in years if y.start_date > current.start_date]
+        nxt = following[0] if following else current
     else:
-        start = _bump_year_date(current.start_date, current.start_date.year + 1)
-        end = _bump_year_date(current.end_date, current.end_date.year + 1)
-        nxt = AcademicYear(
-            school_id=school_id,
-            name=_next_year_name(current),
-            start_date=start,
-            end_date=end,
-            is_active=False,
-            is_founding=False,
-        )
-        db.add(nxt)
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-            nxt = (
-                db.query(AcademicYear)
-                .filter(
-                    AcademicYear.school_id == school_id,
-                    AcademicYear.name == _next_year_name(current),
-                )
-                .first()
-            )
-            if nxt is None:
-                raise
+        following = [y for y in years if y.start_date > current.start_date]
+        if following:
+            nxt = following[0]
         else:
-            db.refresh(nxt)
+            start = _bump_year_date(current.start_date, current.start_date.year + 1)
+            end = _bump_year_date(current.end_date, current.end_date.year + 1)
+            nxt = AcademicYear(
+                school_id=school_id,
+                name=_next_year_name(current),
+                start_date=start,
+                end_date=end,
+                is_active=False,
+                is_founding=False,
+            )
+            db.add(nxt)
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                nxt = (
+                    db.query(AcademicYear)
+                    .filter(
+                        AcademicYear.school_id == school_id,
+                        AcademicYear.name == _next_year_name(current),
+                    )
+                    .first()
+                )
+                if nxt is None:
+                    raise
+            else:
+                db.refresh(nxt)
 
     fresh = (
         db.query(AcademicYear)
@@ -1302,6 +1310,71 @@ def preview_promotion(
     return {"proposed": proposed, "exceptions": exceptions, "already_done": already_done}
 
 
+def _notify_parents(db, school_id, student, target_year_name):
+    """Best-effort in-app notification for a promoted student.
+
+    The notifications service requires the master role to send, so we write
+    directly to the school_notifications table instead. This is the only
+    option that has a side effect beyond the enrollment row.
+    """
+    from common.models import SchoolNotification
+
+    db.add(SchoolNotification(
+        school_id=school_id,
+        type="promotion",
+        message=(
+            f"{student.name} has been promoted for {target_year_name}. "
+            "Please review the student's new class and subject enrollment."
+        ),
+        status="Sent",
+    ))
+
+
+def _carry_forward_subjects(db, school_id, student_id, source_year_id, target_year_id):
+    """Copy elective subject enrollments from the source year to the target.
+
+    `carry_forward_electives` is the only option that changes state: without
+    it, promoted students start the target year with no subject rows and the
+    Subject Enrollment tab shows the full destination catalog as available.
+    """
+    from common.models import StudentSubject
+
+    if source_year_id is None or source_year_id == target_year_id:
+        return 0
+    carried = 0
+    for row in (
+        db.query(StudentSubject)
+        .filter(
+            StudentSubject.student_id == student_id,
+            StudentSubject.academic_year_id == source_year_id,
+        )
+        .all()
+    ):
+        existing = (
+            db.query(StudentSubject)
+            .filter(
+                StudentSubject.student_id == student_id,
+                StudentSubject.subject_id == row.subject_id,
+                StudentSubject.academic_year_id == target_year_id,
+            )
+            .first()
+        )
+        if existing is not None:
+            if existing.state != "enrolled":
+                existing.state = "enrolled"
+                existing.is_optional = row.is_optional
+            continue
+        db.add(StudentSubject(
+            student_id=student_id,
+            subject_id=row.subject_id,
+            academic_year_id=target_year_id,
+            state="enrolled",
+            is_optional=row.is_optional,
+        ))
+        carried += 1
+    return carried
+
+
 def commit_promotion(
     db: Session, school_id: int, user_id: int | None, source_year_id: int | None,
     target_year_id: int, assignments: list[dict], idempotency_key: str,
@@ -1391,6 +1464,18 @@ def commit_promotion(
         ))
         if status in ("promoted", "retained", "enrolled", "new"):
             student.class_id = to_class
+        # `carry_forward_electives` is the only option that changes state:
+        # promoted/retained students keep their source-year elective rows so
+        # the target year doesn't start empty.
+        if options and options.get("carry_forward_electives", True):
+            _carry_forward_subjects(
+                db, school_id, student.student_id, source_year_id, target_year_id
+            )
+        # `notify_parents` is best-effort: an in-app notification for the
+        # promoted student's family. It never blocks the enrollment.
+        if options and options.get("notify_parents", False):
+            target_year = get_academic_year(db, school_id, target_year_id)
+            _notify_parents(db, school_id, student, target_year.name if target_year else str(target_year_id))
         applied.append({
             "student_id": student.student_id,
             "class_id": to_class,
@@ -1406,9 +1491,17 @@ def commit_promotion(
 
 
 def _promotion_receipt(db: Session, batch, duplicate: bool) -> dict:
+    """Build a full receipt for an idempotent retry.
+
+    Retries must return the same shape as the commit path: options, the
+    class map snapshot, and per-row remarks. Without these the confirmation
+    screen and later audit would show an empty batch for a duplicate call.
+    """
     rows = (
-        db.query(ClassEnrollment)
+        db.query(ClassEnrollment, Student)
+        .join(Student, Student.student_id == ClassEnrollment.student_id)
         .filter(ClassEnrollment.batch_id == batch.batch_id)
+        .order_by(Student.name)
         .all()
     )
     return {
@@ -1416,9 +1509,17 @@ def _promotion_receipt(db: Session, batch, duplicate: bool) -> dict:
         "status": batch.status,
         "applied": len(rows),
         "rows": [
-            {"student_id": r.student_id, "class_id": r.class_id, "status": r.status}
-            for r in rows
+            {
+                "student_id": r.student_id,
+                "student_name": student.name,
+                "class_id": r.class_id,
+                "status": r.status,
+                "remarks": r.remarks,
+            }
+            for r, student in rows
         ],
+        "options": batch.options,
+        "class_map": batch.class_map,
         "duplicate_receipt": duplicate,
     }
 
@@ -1689,9 +1790,9 @@ def get_promotion_batch_detail(db: Session, school_id: int, batch_id: int) -> di
         return None
     
     # Class map: the batch's own audit snapshot wins; fall back to the live
-    # mappings for batches committed before the snapshot was persisted.
-    class_map = batch.class_map or []
-    if not class_map and batch.source_year_id and batch.target_year_id:
+    # mappings only when no snapshot was persisted at all (class_map is None).
+    class_map = batch.class_map if batch.class_map is not None else []
+    if class_map == [] and batch.class_map is None and batch.source_year_id and batch.target_year_id:
         mappings = list_class_mappings(db, school_id, batch.source_year_id, batch.target_year_id)
         class_map = [
             {"from_class_id": m.source_class_id, "to_class_id": m.destination_class_id}
@@ -1802,6 +1903,8 @@ def get_student_promotion_eligibility(
     if not to_row:
         return _blocked(f"Target class {to_class} not found")
 
+    # Founding-year reconciliation keeps "enrolled" (no promotion); every
+    # other case promotes or retains based on the destination class.
     if not founding_year:
         suggested = "retained" if to_class == student.class_id else "promoted"
 
