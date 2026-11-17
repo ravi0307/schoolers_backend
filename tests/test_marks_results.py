@@ -22,7 +22,7 @@ from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import (
     Base, AcademicPeriod, AcademicYear, Examination, ExaminationSession, ExaminationType,
     GradeLevel, GradeScale, Mark, Parent, ParentStudent, School, SchoolClass, Student, Subject,
-    TeacherClassSubject,
+    TeacherClassSubject, StudentSubject,
 )
 import services.marks_service.repository as repo
 
@@ -39,7 +39,7 @@ TABLES = [
     "examination_sessions",
     "grade_scales", "grade_levels", "students", "subjects", "parents",
     "parent_student", "teacher_class_subjects", "marks",
-    "class_subjects", "student_subjects", "classes",
+    "class_subjects", "student_subjects", "classes", "class_enrollments",
 ]
 
 
@@ -134,6 +134,47 @@ class MarksResultsTests(unittest.TestCase):
         repo.submit_session_marks(self.db, session)
         repo.publish_session_marks(self.db, session)
         return mark
+
+    def test_listing_enrollment_states_and_student_loader_contract(self):
+        self._publish(1, 1, score=42)
+        self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
+        self.db.add(ExaminationSession(
+            session_id=4, exam_id=1, class_id=1, subject_id=4,
+            date=date(2026, 12, 18), start_time=time(9, 0),
+            end_time=time(12, 0), max_marks=100, status="scheduled"))
+        self.db.commit()
+
+        def result_for_student():
+            listing = repo.exam_results_listing(self.db, 1, self.exam1)
+            return next(row for row in listing["items"] if row["student_id"] == 1)
+
+        # No rows for this year: expect every class subject, even if another
+        # year's enrollment exists.
+        self.db.add(StudentSubject(student_id=1, subject_id=4,
+                                   academic_year_id=2, state="enrolled"))
+        self.db.commit()
+        self.assertEqual(result_for_student()["result_status"], "incomplete")
+
+        dropped = StudentSubject(student_id=1, subject_id=4,
+                                 academic_year_id=1, state="dropped")
+        self.db.add(dropped)
+        self.db.commit()
+        row = result_for_student()
+        self.assertEqual(row["result_status"], "published")
+        self.assertEqual((row["name"], row["class_name"]), ("Riya", "Grade 6A"))
+
+        self.db.add(StudentSubject(student_id=1, subject_id=3,
+                                   academic_year_id=1, state="enrolled"))
+        self.db.commit()
+        self.assertEqual(result_for_student()["result_status"], "published")
+        dropped.state = "enrolled"
+        self.db.commit()
+        self.assertEqual(result_for_student()["result_status"], "incomplete")
+
+        students, _, _ = repo._get_class_students(
+            self.db, 1, self.exam1, sessions=repo._get_exam_sessions(self.db, 1))
+        self.assertTrue(all(isinstance(student, Student) for student in students))
+        self.assertEqual(repo.exam_results_overview(self.db, 1, self.exam1)["total_students"], 2)
 
     def test_mixed_maxima_sum_not_averaged(self):
         # 42/50 + 78/100 aggregates as 120/150 = 80%, never averaged percents.

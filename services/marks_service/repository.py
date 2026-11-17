@@ -1291,15 +1291,16 @@ def _expected_subjects_for_student(
 
     ``expected_subjects_by_class`` is the class-wide subject set (from the
     exam's sessions). When the student has ``StudentSubject`` enrollment rows
-    for the year (``student_subject_ids`` is not None and non-empty), the
+    for the year (``student_subject_ids`` is not None), the
     expectation is narrowed to the intersection with those enrolled subjects,
     matching the opt-in gate ``session_roster`` applies. Students with no
-    enrollment rows keep the full class-wide set.
+    enrollment rows keep the full class-wide set. An empty set means all
+    enrollment rows are dropped, so no subjects are expected.
     """
     expected = expected_subjects_by_class.get(exam_class_id)
     if not expected:
         return set()
-    if student_subject_ids:
+    if student_subject_ids is not None:
         return expected & student_subject_ids
     return set(expected)
 
@@ -1355,12 +1356,13 @@ def _build_student_results_for_exam(
     # Bulk-load StudentSubject enrollment for the exam's year (opt-in gate).
     enrollment_by_student: dict[int, set[int]] = {}
     if student_ids and expected_subjects_by_class:
-        for ss in db.query(StudentSubject.student_id, StudentSubject.subject_id).filter(
+        for ss in db.query(StudentSubject.student_id, StudentSubject.subject_id, StudentSubject.state).filter(
             StudentSubject.student_id.in_(student_ids),
             StudentSubject.academic_year_id == exam.year_id,
-            StudentSubject.state == "enrolled",
         ).all():
-            enrollment_by_student.setdefault(ss.student_id, set()).add(ss.subject_id)
+            enrolled_subjects = enrollment_by_student.setdefault(ss.student_id, set())
+            if ss.state == "enrolled":
+                enrolled_subjects.add(ss.subject_id)
 
     # Get all published marks for these students in these sessions
     marks_q = db.query(Mark).filter(
@@ -1379,8 +1381,7 @@ def _build_student_results_for_exam(
         marks_by_student.setdefault(mark.student_id, []).append(mark)
 
     results = []
-    for student_row in students:
-        student = student_row.student
+    for student in students:
         exam_class_id = student_class_map.get(student.student_id, student.class_id)
         class_name = (
             student_class_name_map.get(student.student_id)
