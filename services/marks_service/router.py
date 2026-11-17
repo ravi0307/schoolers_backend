@@ -9,6 +9,14 @@ from common.dependencies import require_role, require_examinations_enabled, Curr
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 import bulk
 import repository as repo
+
+from urllib.parse import quote
+
+
+def _content_disposition(kind: str, name: str, suffix: str) -> str:
+    base = f"{name.replace(' ', '_')}_{suffix}"
+    ascii_name = base.encode("ascii", "ignore").decode().replace('"', "") or "download"
+    return f'{kind}; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(base)}'
 from schemas import (
     MarkUpsert, MarkRead, SessionMarkCreate, SessionMarkUpdate,
     WithholdPayload, UnwithholdPayload, CorrectMarkPayload, MarkReadV2,
@@ -700,7 +708,7 @@ def export_exam_results(
     return Response(
         content=content,
         media_type=media_types[format],
-        headers={"Content-Disposition": f"attachment; filename={exam.name.replace(' ', '_')}_results.{ext}"},
+        headers={"Content-Disposition": _content_disposition("attachment", exam.name, f"results.{ext}")},
     )
 
 
@@ -747,5 +755,5 @@ def get_exam_results_report_card(
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{exam.name.replace(" ", "_")}_report-card.pdf"'},
+        headers={"Content-Disposition": _content_disposition("inline", exam.name, "report-card.pdf")},
     )
