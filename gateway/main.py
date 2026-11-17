@@ -48,6 +48,7 @@ ROUTE_MAP = {
     "parents": "people",
     "students": "people",
     "promotions": "people",
+    "promotion": "academics",
     "attendance": "attendance",
     "marks": "marks",
     "results": "marks",

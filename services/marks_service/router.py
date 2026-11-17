@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -9,11 +9,45 @@ from common.dependencies import require_role, require_examinations_enabled, Curr
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 import bulk
 import repository as repo
+
+from urllib.parse import quote
+
+
+def _sanitize_filename(name: str) -> str:
+    """Strip characters that break ``Content-Disposition`` headers.
+
+    Removes C0 controls (0x00-0x1F), C1 controls (0x80-0x9F including
+    embedded line breaks), backslashes, and double quotes. Whitespace other
+    than spaces is replaced with spaces so the ASCII fallback stays safe.
+    """
+    cleaned = []
+    for ch in name:
+        code = ord(ch)
+        if ch == "\\":
+            continue
+        if ch == '"':
+            continue
+        if code < 0x20 or code == 0x7f or (0x80 <= code <= 0x9f):
+            continue
+        if ch.isspace():
+            cleaned.append(" ")
+        else:
+            cleaned.append(ch)
+    return "".join(cleaned)
+
+
+def _content_disposition(kind: str, name: str, suffix: str) -> str:
+    base = f"{_sanitize_filename(name).replace(' ', '_')}_{suffix}"
+    ascii_name = base.encode("ascii", "ignore").decode().replace('"', "") or "download"
+    return f'{kind}; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(base, safe="")}'
 from schemas import (
     MarkUpsert, MarkRead, SessionMarkCreate, SessionMarkUpdate,
     WithholdPayload, UnwithholdPayload, CorrectMarkPayload, MarkReadV2,
     StudentResultsRead, ExaminationResultsRead, CorrectionRead,
     SessionRosterRead,
+    ExamResultsOverviewRead, ExamResultsListingRead,
+    ExamResultsStudentDetailRead, ExamResultsHistoryRead,
+    ExamResultsExportParams, ReportCardRead,
 )
 
 router = APIRouter(prefix="/marks", tags=["marks"])
@@ -479,4 +513,270 @@ def get_examination_results(
         )
     return repo.examination_results(
         db, scope, exam, view=view, entry_session_ids=entry_session_ids
+    )
+
+
+# ---- Exam Results Dashboard (Phase 7) ----
+
+@router.get("/exam-results/overview/{exam_id}", response_model=ExamResultsOverviewRead)
+def get_exam_results_overview(
+    exam_id: int,
+    school_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "master")),
+):
+    """KPI overview for an examination: total students, published, incomplete, average, highest."""
+    if is_master_like(current_user.role):
+        scope = _master_scope(current_user, school_id)
+    else:
+        scope = current_user.school_id
+    require_examinations_enabled(db, scope)
+    
+    from common.models import Examination as ExamModel
+    exam = db.query(ExamModel).filter(
+        ExamModel.exam_id == exam_id, ExamModel.school_id == scope
+    ).first()
+    if exam is None:
+        raise NotFoundError("Examination not found")
+    
+    if current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_in_exam(
+            db, current_user.linked_person_id, exam_id
+        ):
+            raise ForbiddenError("You don't teach in this examination")
+    
+    return repo.exam_results_overview(db, scope, exam)
+
+
+@router.get("/exam-results/{exam_id}", response_model=ExamResultsListingRead)
+def get_exam_results_listing(
+    exam_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    sort_by: str = Query(default="admission_no"),
+    sort_order: str = Query(default="asc", pattern="^(asc|desc)$"),
+    class_id: int | None = Query(default=None),
+    subject_id: int | None = Query(default=None),
+    search: str | None = Query(default=None),
+    result_status: str | None = Query(default=None),
+    school_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "master")),
+):
+    """Paginated, filtered, sorted student results for an examination."""
+    if is_master_like(current_user.role):
+        scope = _master_scope(current_user, school_id)
+    else:
+        scope = current_user.school_id
+    require_examinations_enabled(db, scope)
+    
+    from common.models import Examination as ExamModel
+    exam = db.query(ExamModel).filter(
+        ExamModel.exam_id == exam_id, ExamModel.school_id == scope
+    ).first()
+    if exam is None:
+        raise NotFoundError("Examination not found")
+    
+    if current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_in_exam(
+            db, current_user.linked_person_id, exam_id
+        ):
+            raise ForbiddenError("You don't teach in this examination")
+    
+    return repo.exam_results_listing(
+        db, scope, exam,
+        page=page, page_size=page_size,
+        sort_by=sort_by, sort_order=sort_order,
+        class_id=class_id, subject_id=subject_id,
+        search=search, result_status=result_status,
+    )
+
+
+@router.get("/exam-results/{exam_id}/student/{student_id}", response_model=ExamResultsStudentDetailRead)
+def get_exam_results_student_detail(
+    exam_id: int,
+    student_id: int,
+    school_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin", "master")),
+):
+    """Individual student result with subject-wise breakdown and summary."""
+    if is_master_like(current_user.role):
+        scope = _master_scope(current_user, school_id)
+        if not repo.student_in_school(db, student_id, scope):
+            raise NotFoundError("Student not found")
+    elif current_user.role == "parent":
+        if not current_user.linked_person_id or not repo.is_parent_of(
+            db, current_user.linked_person_id, student_id
+        ):
+            raise ForbiddenError("You can only view results for your own children")
+        scope = current_user.school_id
+    elif current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_teaches_student(
+            db, current_user.linked_person_id, student_id
+        ):
+            raise ForbiddenError("You can only view results for students you teach")
+        scope = current_user.school_id
+    else:
+        if not repo.student_in_school(db, student_id, current_user.school_id):
+            raise NotFoundError("Student not found")
+        scope = current_user.school_id
+    
+    require_examinations_enabled(db, scope)
+    
+    from common.models import Examination as ExamModel
+    exam = db.query(ExamModel).filter(
+        ExamModel.exam_id == exam_id, ExamModel.school_id == scope
+    ).first()
+    if exam is None:
+        raise NotFoundError("Examination not found")
+    
+    if current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_in_exam(
+            db, current_user.linked_person_id, exam_id
+        ):
+            raise ForbiddenError("You don't teach in this examination")
+    
+    result = repo.exam_results_student_detail(db, scope, exam, student_id)
+    if result is None:
+        raise NotFoundError("Student result not found")
+    return result
+
+
+@router.get("/exam-results/student/{student_id}/history", response_model=ExamResultsHistoryRead)
+def get_exam_results_history(
+    student_id: int,
+    school_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin", "master")),
+):
+    """Historical examination results for a student across all published exams."""
+    if is_master_like(current_user.role):
+        scope = _master_scope(current_user, school_id)
+        if not repo.student_in_school(db, student_id, scope):
+            raise NotFoundError("Student not found")
+    elif current_user.role == "parent":
+        if not current_user.linked_person_id or not repo.is_parent_of(
+            db, current_user.linked_person_id, student_id
+        ):
+            raise ForbiddenError("You can only view results for your own children")
+        scope = current_user.school_id
+    elif current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_teaches_student(
+            db, current_user.linked_person_id, student_id
+        ):
+            raise ForbiddenError("You can only view results for students you teach")
+        scope = current_user.school_id
+    else:
+        if not repo.student_in_school(db, student_id, current_user.school_id):
+            raise NotFoundError("Student not found")
+        scope = current_user.school_id
+    
+    require_examinations_enabled(db, scope)
+    
+    result = repo.exam_results_history(db, scope, student_id)
+    if result is None:
+        raise NotFoundError("Student not found")
+    return result
+
+
+@router.get("/exam-results/{exam_id}/export")
+def export_exam_results(
+    exam_id: int,
+    format: str = Query(default="csv", pattern="^(csv|excel|pdf)$"),
+    class_id: int | None = Query(default=None),
+    subject_id: int | None = Query(default=None),
+    result_status: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    school_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "master")),
+):
+    """Export examination results as CSV, Excel, or PDF."""
+    if is_master_like(current_user.role):
+        scope = _master_scope(current_user, school_id)
+    else:
+        scope = current_user.school_id
+    require_examinations_enabled(db, scope)
+    
+    from common.models import Examination as ExamModel
+    exam = db.query(ExamModel).filter(
+        ExamModel.exam_id == exam_id, ExamModel.school_id == scope
+    ).first()
+    if exam is None:
+        raise NotFoundError("Examination not found")
+    
+    if current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_in_exam(
+            db, current_user.linked_person_id, exam_id
+        ):
+            raise ForbiddenError("You don't teach in this examination")
+    
+    content = repo.exam_results_export(
+        db, scope, exam,
+        format=format,
+        class_id=class_id,
+        subject_id=subject_id,
+        result_status=result_status,
+        search=search,
+    )
+    
+    from fastapi.responses import Response
+    media_types = {
+        "csv": "text/csv",
+        "excel": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pdf": "application/pdf",
+    }
+    ext = {"csv": "csv", "excel": "xlsx", "pdf": "pdf"}[format]
+    return Response(
+        content=content,
+        media_type=media_types[format],
+        headers={"Content-Disposition": _content_disposition("attachment", exam.name, f"results.{ext}")},
+    )
+
+
+@router.get("/exam-results/{exam_id}/student/{student_id}/report-card", response_class=Response)
+def get_exam_results_report_card(
+    exam_id: int,
+    student_id: int,
+    school_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "master")),
+):
+    """Report card as a PDF for printing and downloading.
+
+    The endpoint returns a binary PDF blob (not the ReportCardRead JSON),
+    so the frontend can open it in a print window or trigger a download.
+    """
+    if is_master_like(current_user.role):
+        scope = _master_scope(current_user, school_id)
+    else:
+        scope = current_user.school_id
+    require_examinations_enabled(db, scope)
+
+    from common.models import Examination as ExamModel
+    exam = db.query(ExamModel).filter(
+        ExamModel.exam_id == exam_id, ExamModel.school_id == scope
+    ).first()
+    if exam is None:
+        raise NotFoundError("Examination not found")
+
+    if current_user.role == "teacher":
+        if not current_user.linked_person_id or not repo.teacher_in_exam(
+            db, current_user.linked_person_id, exam_id
+        ):
+            raise ForbiddenError("You don't teach in this examination")
+        if not repo.teacher_teaches_student(
+            db, current_user.linked_person_id, student_id
+        ):
+            raise ForbiddenError("You don't teach this student")
+
+    pdf_bytes = repo.exam_results_report_card_pdf(db, scope, exam, student_id)
+    if pdf_bytes is None:
+        raise NotFoundError("Student not found")
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": _content_disposition("inline", exam.name, "report-card.pdf")},
     )

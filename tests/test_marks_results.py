@@ -22,7 +22,7 @@ from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import (
     Base, AcademicPeriod, AcademicYear, Examination, ExaminationSession, ExaminationType,
     GradeLevel, GradeScale, Mark, Parent, ParentStudent, School, SchoolClass, Student, Subject,
-    TeacherClassSubject,
+    TeacherClassSubject, StudentSubject,
 )
 import services.marks_service.repository as repo
 
@@ -39,7 +39,7 @@ TABLES = [
     "examination_sessions",
     "grade_scales", "grade_levels", "students", "subjects", "parents",
     "parent_student", "teacher_class_subjects", "marks",
-    "class_subjects", "student_subjects", "classes",
+    "class_subjects", "student_subjects", "classes", "class_enrollments",
 ]
 
 
@@ -134,6 +134,142 @@ class MarksResultsTests(unittest.TestCase):
         repo.submit_session_marks(self.db, session)
         repo.publish_session_marks(self.db, session)
         return mark
+
+    def test_overview_and_detail_filter_marks_by_year_enrollment(self):
+        self._publish(1, 1, score=40)
+        self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
+        self.db.add(ExaminationSession(
+            session_id=4, exam_id=1, class_id=1, subject_id=4,
+            date=date(2026, 12, 18), start_time=time(9, 0),
+            end_time=time(12, 0), max_marks=100, status="completed"))
+        self.db.add(Mark(
+            student_id=1, subject_id=4, examination_session_id=4,
+            score=10, max_marks=100, assessment_status="present",
+            workflow_status="published", is_withheld=False))
+        # Another year's enrollment must not disable the legacy fallback.
+        self.db.add(StudentSubject(student_id=1, subject_id=3,
+                                   academic_year_id=2, state="enrolled"))
+        self.db.commit()
+
+        def check(expected_obtained, expected_possible, expected_subjects, percentage):
+            detail = repo.exam_results_student_detail(self.db, 1, self.exam1, 1)
+            overall = detail["overall"]
+            self.assertEqual(overall["obtained"], expected_obtained)
+            self.assertEqual(overall["possible"], expected_possible)
+            self.assertEqual(overall["percentage"], percentage)
+            self.assertEqual({s["subject_id"] for s in detail["subjects"]}, expected_subjects)
+            overview = repo.exam_results_overview(self.db, 1, self.exam1)
+            self.assertEqual(overview["class_average"], percentage)
+            self.assertEqual(overview["highest_score"], percentage)
+            self.assertEqual(overview["results_published"], int(bool(expected_subjects)))
+            self.assertEqual(overview["incomplete_results"], 0)
+
+        check(50, 150, {3, 4}, 33.33)
+        maths = StudentSubject(student_id=1, subject_id=3,
+                               academic_year_id=1, state="enrolled")
+        self.db.add_all([
+            maths,
+            StudentSubject(student_id=1, subject_id=4,
+                           academic_year_id=1, state="dropped"),
+        ])
+        self.db.commit()
+        check(40, 50, {3}, 80.0)
+
+        # A dropped mark marked missing must not make an enrolled result incomplete.
+        self.db.query(Mark).filter_by(subject_id=4).update(
+            {"assessment_status": "missing", "score": None})
+        self.db.commit()
+        check(40, 50, {3}, 80.0)
+
+        maths.state = "dropped"
+        self.db.commit()
+        check(0, 0, set(), None)
+
+    def test_report_card_cohort_filters_exam_year_subject_enrollment(self):
+        self._publish(1, 1, score=40)
+        self._publish(1, 2, score=30)
+        self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
+        self.db.add(ExaminationSession(
+            session_id=4, exam_id=1, class_id=1, subject_id=4,
+            date=date(2026, 12, 18), start_time=time(9, 0),
+            end_time=time(12, 0), max_marks=100, status="completed"))
+        for student_id, science_score in ((1, 10), (2, 100)):
+            self.db.add(Mark(
+                student_id=student_id, subject_id=4, examination_session_id=4,
+                score=science_score, max_marks=100, assessment_status="present",
+                workflow_status="published", is_withheld=False))
+            # Rows from another year must preserve the all-subject fallback.
+            self.db.add(StudentSubject(student_id=student_id, subject_id=3,
+                                       academic_year_id=2, state="enrolled"))
+        self.db.commit()
+
+        def check(percentage, average, highest, rank):
+            card = repo.exam_results_report_card(self.db, 1, self.exam1, 1)
+            self.assertEqual(card["overall"]["percentage"], percentage)
+            self.assertEqual(card["class_average"], average)
+            self.assertEqual(card["highest_in_class"], highest)
+            self.assertEqual(card["rank"], rank)
+            self.assertEqual(card["total_students_in_class"], 2)
+
+        check(33.33, 60.0, 86.67, 2)
+        for student_id in (1, 2):
+            self.db.add_all([
+                StudentSubject(student_id=student_id, subject_id=3,
+                               academic_year_id=1, state="enrolled"),
+                StudentSubject(student_id=student_id, subject_id=4,
+                               academic_year_id=1, state="dropped"),
+            ])
+        self.db.commit()
+        # Maths alone yields 80% and 60%; dropped Science reverses their order
+        # if it leaks into the cohort calculation.
+        check(80.0, 70.0, 80.0, 1)
+
+        # A peer with only dropped rows contributes no percentage.
+        self.db.query(StudentSubject).filter_by(
+            student_id=2, academic_year_id=1).update({"state": "dropped"})
+        self.db.commit()
+        check(80.0, 80.0, 80.0, 1)
+
+    def test_listing_enrollment_states_and_student_loader_contract(self):
+        self._publish(1, 1, score=42)
+        self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
+        self.db.add(ExaminationSession(
+            session_id=4, exam_id=1, class_id=1, subject_id=4,
+            date=date(2026, 12, 18), start_time=time(9, 0),
+            end_time=time(12, 0), max_marks=100, status="scheduled"))
+        self.db.commit()
+
+        def result_for_student():
+            listing = repo.exam_results_listing(self.db, 1, self.exam1)
+            return next(row for row in listing["items"] if row["student_id"] == 1)
+
+        # No rows for this year: expect every class subject, even if another
+        # year's enrollment exists.
+        self.db.add(StudentSubject(student_id=1, subject_id=4,
+                                   academic_year_id=2, state="enrolled"))
+        self.db.commit()
+        self.assertEqual(result_for_student()["result_status"], "incomplete")
+
+        dropped = StudentSubject(student_id=1, subject_id=4,
+                                 academic_year_id=1, state="dropped")
+        self.db.add(dropped)
+        self.db.commit()
+        row = result_for_student()
+        self.assertEqual(row["result_status"], "published")
+        self.assertEqual((row["name"], row["class_name"]), ("Riya", "Grade 6A"))
+
+        self.db.add(StudentSubject(student_id=1, subject_id=3,
+                                   academic_year_id=1, state="enrolled"))
+        self.db.commit()
+        self.assertEqual(result_for_student()["result_status"], "published")
+        dropped.state = "enrolled"
+        self.db.commit()
+        self.assertEqual(result_for_student()["result_status"], "incomplete")
+
+        students, _, _ = repo._get_class_students(
+            self.db, 1, self.exam1, sessions=repo._get_exam_sessions(self.db, 1))
+        self.assertTrue(all(isinstance(student, Student) for student in students))
+        self.assertEqual(repo.exam_results_overview(self.db, 1, self.exam1)["total_students"], 2)
 
     def test_mixed_maxima_sum_not_averaged(self):
         # 42/50 + 78/100 aggregates as 120/150 = 80%, never averaged percents.

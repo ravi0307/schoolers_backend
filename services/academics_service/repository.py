@@ -1786,3 +1786,130 @@ def student_enrolled_in(db: Session, student_id: int, subject_id: int, year_id: 
         .first()
         is not None
     )
+
+
+def list_destination_subjects(
+    db: Session, school_id: int, class_id: int, year_id: int
+) -> dict:
+    """Destination subjects for a class in a target year.
+
+    Compulsory subjects and electives both come from the destination class's
+    offerings: `is_required` says which is which. Each row carries a
+    `compatible` flag; every offered subject is compatible, and a class with
+    no offerings at all (legacy behaviour) offers the catalog as electives.
+    """
+    if get_class(db, school_id, class_id) is None:
+        raise NotFoundError("Class not found")
+    if get_year(db, school_id, year_id) is None:
+        raise NotFoundError("Academic year not found")
+
+    offerings = list_offerings(db, class_id)
+    has_offerings = len(offerings) > 0
+
+    compulsory_out = []
+    for o in offerings:
+        if o["is_required"]:
+            compulsory_out.append({
+                "subject_id": o["subject_id"],
+                "subject_name": o["subject_name"],
+                "is_required": True,
+                "compatible": True,
+            })
+
+    elective_out = []
+    if has_offerings:
+        for o in offerings:
+            if o["is_required"]:
+                continue
+            elective_out.append({
+                "subject_id": o["subject_id"],
+                "subject_name": o["subject_name"],
+                "is_required": False,
+                "compatible": True,
+            })
+    else:
+        # Legacy opt-in gate: a class with no offering rows accepts the
+        # catalog, so show it as available electives rather than an empty tab.
+        for s in list_subjects(db, school_id):
+            elective_out.append({
+                "subject_id": s.subject_id,
+                "subject_name": s.name,
+                "is_required": False,
+                "compatible": True,
+            })
+
+    return {
+        "class_id": class_id,
+        "year_id": year_id,
+        "compulsory": compulsory_out,
+        "electives": elective_out,
+        "has_offerings": has_offerings,
+    }
+
+
+def validate_subject_enrollment(
+    db: Session, school_id: int, student_id: int, subject_id: int,
+    year_id: int, is_optional: bool = False, dest_class_id: int | None = None,
+) -> dict:
+    """Dry-run validator for a proposed subject enrollment.
+
+    Returns duplicate detection, compatibility flags, and any blocking
+    problems. `dest_class_id` is the class the student will be in for the
+    target year (post-promotion); it defaults to the student's current class
+    for callers that enrol in-year. Writes nothing.
+    """
+    from common.models import Student, StudentSubject
+
+    problems: list[str] = []
+
+    student = db.query(Student).filter(
+        Student.school_id == school_id, Student.student_id == student_id
+    ).first()
+    if student is None:
+        raise NotFoundError("Student not found")
+
+    subject = get_subject(db, school_id, subject_id)
+    if subject is None:
+        raise NotFoundError("Subject not found")
+
+    if get_year(db, school_id, year_id) is None:
+        raise NotFoundError("Academic year not found")
+
+    existing = (
+        db.query(StudentSubject)
+        .filter(
+            StudentSubject.student_id == student_id,
+            StudentSubject.subject_id == subject_id,
+            StudentSubject.academic_year_id == year_id,
+        )
+        .first()
+    )
+    duplicate = existing is not None and existing.state == "enrolled"
+    if duplicate:
+        problems.append("Student is already enrolled in this subject for this year")
+
+    # Destination class compatibility: if the destination class has
+    # offerings, the subject must be among them.
+    target_class_id = dest_class_id or student.class_id
+    dest_offerings = list_offerings(db, target_class_id) if target_class_id else []
+    if dest_offerings:
+        offered_ids = {o["subject_id"] for o in dest_offerings}
+        compatible = subject_id in offered_ids
+        if not compatible:
+            problems.append(
+                f"{subject.name} is not offered by class {target_class_id}"
+            )
+    else:
+        compatible = True
+
+    return {
+        "student_id": student_id,
+        "subject_id": subject_id,
+        "subject_name": subject.name,
+        "year_id": year_id,
+        "is_optional": is_optional,
+        "duplicate": duplicate,
+        "compatible": compatible,
+        "valid": not problems,
+        "problems": problems,
+    }

@@ -1,5 +1,5 @@
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
@@ -340,14 +340,32 @@ class TeacherClassSubjectCreate(BaseModel):
 
 
 class ClassMapEntry(BaseModel):
+    """One source→destination class mapping.
+
+    `source_year_id`/`target_year_id` identify the promotion cycle and are
+    required when saving a mapping. Preview/commit payloads reuse this model
+    for the inline map, where the years live on the parent object, so they
+    stay optional here.
+    """
     from_class_id: int
     to_class_id: int
+    source_year_id: int | None = None
+    target_year_id: int | None = None
+
+
+class PromotionOptions(BaseModel):
+    """Options that control promotion behavior."""
+    create_enrollment: bool = True
+    carry_forward_electives: bool = True
+    keep_records: bool = True
+    notify_parents: bool = False
 
 
 class PromotionPreview(BaseModel):
     source_year_id: int | None = None
     target_year_id: int
     class_map: list[ClassMapEntry] = []
+    options: PromotionOptions = PromotionOptions()
 
 
 class PromotionProposedRow(BaseModel):
@@ -356,18 +374,25 @@ class PromotionProposedRow(BaseModel):
     from_class_id: int | None
     to_class_id: int | None
     suggested_status: str
+    exception_reason: str | None = None
 
 
 class PromotionPreviewResult(BaseModel):
     proposed: list[PromotionProposedRow]
     exceptions: list[dict]
     already_done: list[int]
+    # KPI counts for the dashboard
+    total_students: int = 0
+    eligible_students: int = 0
+    exception_count: int = 0
+    class_mappings_count: int = 0
 
 
 class PromotionAssignment(BaseModel):
     student_id: int
     to_class_id: int | None = None
     status: Literal["promoted", "retained", "transferred", "withdrawn", "new", "enrolled"]
+    remarks: str | None = None
 
 
 class PromotionCommit(BaseModel):
@@ -375,6 +400,25 @@ class PromotionCommit(BaseModel):
     target_year_id: int
     assignments: list[PromotionAssignment]
     idempotency_key: str
+    options: PromotionOptions = PromotionOptions()
+    class_map: list[ClassMapEntry] = []
+
+
+class IndividualPromotionRequest(BaseModel):
+    """One-off administrative promotion for a single student.
+
+    `remarks` is mandatory: an individual decision is an explicit
+    administrative act and must say why (e.g. "promoted on merit",
+    "retained — incomplete results", "manual review").
+    """
+    student_id: int
+    target_year_id: int
+    source_year_id: int | None = None
+    class_map: list[ClassMapEntry] = []
+    status: Literal["promoted", "retained", "transferred", "withdrawn", "new", "enrolled"]
+    to_class_id: int | None = None
+    remarks: str = Field(min_length=1)
+    options: PromotionOptions = PromotionOptions()
 
 
 class PromotionBatchRead(BaseModel):
@@ -384,9 +428,35 @@ class PromotionBatchRead(BaseModel):
     target_year_id: int
     status: str
     applied: int = 0
+    created_at: datetime | None = None
+    created_by: int | None = None
+    options: dict | None = None
 
     class Config:
         from_attributes = True
+
+
+class PromotionBatchDetail(BaseModel):
+    batch_id: int
+    school_id: int
+    source_year_id: int | None
+    target_year_id: int
+    status: str
+    applied: int = 0
+    created_at: datetime | None = None
+    created_by: int | None = None
+    options: dict | None = None
+    class_map: list[ClassMapEntry] = []
+    rows: list[dict] = []
+    counts: dict = {}
+
+
+# Pagination schemas
+class PaginatedPromotionBatches(BaseModel):
+    items: list[PromotionBatchRead]
+    total: int
+    page: int
+    page_size: int
 
 
 # ---- Student subject enrollment reads/writes (Phase 5) ----

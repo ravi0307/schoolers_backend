@@ -1158,3 +1158,1092 @@ def session_roster(db: Session, session, exam):
         },
         "last_saved": last_saved,
     }
+
+
+# ---- Exam Results Dashboard (Phase 7) ----
+
+def _get_exam_sessions(db: Session, exam_id: int, class_id: int | None = None):
+    """Get the sessions for an examination, excluding cancelled ones.
+
+    ``class_id`` limits the result to sessions for one class (used when the
+    expected-subject set is computed per student). Cancelled sessions never
+    contribute to a student's expected subjects.
+    """
+    from common.models import ExaminationSession as SessionModel
+    q = db.query(SessionModel).filter(
+        SessionModel.exam_id == exam_id,
+        SessionModel.status != "cancelled",
+    )
+    if class_id is not None:
+        q = q.filter(SessionModel.class_id == class_id)
+    return q.all()
+
+
+def _get_class_students(db: Session, school_id: int, exam, class_id: int | None = None, sessions: list | None = None):
+    """Get students enrolled in the exam's academic year, limited to classes that have sessions in the examination.
+
+    When ``sessions`` is provided, only students whose exam-year class appears in the session set are returned.
+    This prevents unrelated students from appearing as "missing" in the overview, listing, and export.
+
+    The legacy fallback is applied **per session class**: a class that has no
+    ``ClassEnrollment`` rows for the exam's year falls back to students whose
+    current ``Student.class_id`` is that class, exactly like ``session_roster``.
+    Classes that *do* have enrollment rows are not affected by the fallback, so
+    a mix of reconciled and unreconciled classes both show their students.
+
+    Returns a tuple ``(student_rows, student_class_map, student_class_name_map)``:
+      * ``student_rows`` — active ``Student`` objects ordered by admission no.
+      * ``student_class_map`` — student_id -> exam-year class_id.
+      * ``student_class_name_map`` — student_id -> exam-year class name.
+    """
+    from common.models import ClassEnrollment, SchoolClass, Student
+
+    # Determine the set of class IDs that have sessions in this exam
+    session_class_ids: set[int] | None = None
+    if sessions is not None:
+        session_class_ids = {s.class_id for s in sessions}
+        # If an explicit class filter is also provided, intersect with it
+        if class_id is not None:
+            session_class_ids = session_class_ids & {class_id}
+
+    # --- ClassEnrollment rows for the exam's year, grouped by class ---
+    enroll_q = db.query(
+        ClassEnrollment.student_id, ClassEnrollment.class_id
+    ).filter(
+        ClassEnrollment.academic_year_id == exam.year_id,
+        ClassEnrollment.status.in_(["enrolled", "promoted", "retained", "new"]),
+    )
+    if session_class_ids is not None:
+        enroll_q = enroll_q.filter(ClassEnrollment.class_id.in_(session_class_ids))
+    elif class_id is not None:
+        enroll_q = enroll_q.filter(ClassEnrollment.class_id == class_id)
+
+    student_class_map: dict[int, int] = {}
+    classes_with_enrollment: set[int] = set()
+    for e in enroll_q.all():
+        student_class_map[e.student_id] = e.class_id
+        classes_with_enrollment.add(e.class_id)
+
+    # --- Per-class legacy fallback for classes without enrollment rows ---
+    # Classes that should be considered at all.
+    if session_class_ids is not None:
+        candidate_class_ids = session_class_ids
+    elif class_id is not None:
+        candidate_class_ids = {class_id}
+    else:
+        candidate_class_ids = set(classes_with_enrollment)
+
+    fallback_class_ids = candidate_class_ids - classes_with_enrollment
+    if fallback_class_ids:
+        fallback_rows = db.query(Student.student_id, Student.class_id).filter(
+            Student.class_id.in_(fallback_class_ids),
+            Student.is_active.is_(True),
+            Student.school_id == school_id,
+        ).all()
+        for fr in fallback_rows:
+            # Do not clobber an enrollment-based mapping if present.
+            student_class_map.setdefault(fr.student_id, fr.class_id)
+
+    if not student_class_map:
+        return [], {}, {}
+
+    # --- Resolve student rows (active, this school) ---
+    student_rows = db.query(Student).filter(
+        Student.student_id.in_(list(student_class_map.keys())),
+        Student.is_active.is_(True),
+        Student.school_id == school_id,
+    ).order_by(Student.admission_no).all()
+
+    # --- Resolve exam-year class names (bulk) ---
+    exam_class_ids = set(student_class_map.values())
+    class_name_by_id: dict[int, str] = {}
+    if exam_class_ids:
+        for rc in db.query(SchoolClass.class_id, SchoolClass.name).filter(
+            SchoolClass.class_id.in_(exam_class_ids)
+        ).all():
+            class_name_by_id[rc.class_id] = rc.name
+
+    student_class_name_map: dict[int, str] = {
+        sid: class_name_by_id.get(cid, "") for sid, cid in student_class_map.items()
+    }
+
+    return student_rows, student_class_map, student_class_name_map
+
+
+def _expected_subjects_by_class(db: Session, exam, sessions: list) -> dict[int, set[int]]:
+    """Map each class_id to the set of subject ids its sessions cover.
+
+    Only non-cancelled sessions of the examination are considered. This is the
+    expected subject set for students in that class.
+    """
+    result: dict[int, set[int]] = {}
+    for session in sessions:
+        result.setdefault(session.class_id, set()).add(session.subject_id)
+    return result
+
+
+def _load_enrollment_by_student(
+    db: Session, exam, student_ids: list[int]
+) -> dict[int, tuple[bool, set[int]]]:
+    """Load ``StudentSubject`` enrollment for the exam's academic year.
+
+    Returns a dict mapping student_id -> ``(has_rows, enrolled_subject_ids)``:
+
+    * ``has_rows`` — True when the student has **any** ``StudentSubject`` row
+      for the year (including dropped/withdrawn rows).
+    * ``enrolled_subject_ids`` — the set of subject_ids whose row state is
+      ``"enrolled"``.
+
+    This mirrors the opt-in gate ``session_roster`` uses: a student with rows
+    is expected only in their enrolled subjects; a student with no rows at all
+    keeps the full class-wide set. A student whose rows are all dropped gets an
+    empty enrolled set — distinct from having no rows.
+    """
+    from common.models import StudentSubject
+
+    result: dict[int, tuple[bool, set[int]]] = {}
+    if not student_ids:
+        return result
+    for ss in db.query(
+        StudentSubject.student_id, StudentSubject.subject_id, StudentSubject.state
+    ).filter(
+        StudentSubject.student_id.in_(student_ids),
+        StudentSubject.academic_year_id == exam.year_id,
+    ).all():
+        has_rows, enrolled = result.get(ss.student_id, (False, set()))
+        if ss.state == "enrolled":
+            enrolled = enrolled | {ss.subject_id}
+        result[ss.student_id] = (True, enrolled)
+    return result
+
+
+def _expected_subjects_for_student(
+    exam_class_id: int,
+    expected_subjects_by_class: dict[int, set[int]],
+    has_rows: bool | None,
+    enrolled_subject_ids: set[int] | None,
+) -> set[int]:
+    """Resolve the set of subjects a student is expected to be marked in.
+
+    ``expected_subjects_by_class`` is the class-wide subject set (from the
+    exam's sessions). The expectation follows the opt-in gate ``session_roster``
+    uses:
+
+    * Student has **no** ``StudentSubject`` rows for the year (``has_rows`` is
+      falsy) → keep the full class-wide set.
+    * Student **has** rows (``has_rows`` truthy) → narrow to the intersection
+      with their enrolled subjects. A student whose rows are all dropped gets
+      an empty expectation, distinct from having no rows.
+    """
+    expected = expected_subjects_by_class.get(exam_class_id)
+    if not expected:
+        return set()
+    if not has_rows:
+        return set(expected)
+    return expected & (enrolled_subject_ids or set())
+
+
+def _has_missing_expected_subject(
+    exam_class_id: int,
+    student_marks: list,
+    expected_subjects_by_class: dict[int, set[int]],
+    has_rows: bool | None = None,
+    enrolled_subject_ids: set[int] | None = None,
+) -> bool:
+    """True when any expected subject for the student's exam-year class lacks a
+    visible published mark in ``student_marks``.
+
+    Honours the opt-in ``StudentSubject`` rule: students with enrollment rows
+    are expected only in their enrolled subjects; students with no rows keep
+    the full class-wide set. A student whose rows are all dropped has an empty
+    expectation (not the class-wide set).
+    """
+    expected = _expected_subjects_for_student(
+        exam_class_id, expected_subjects_by_class, has_rows, enrolled_subject_ids
+    )
+    if not expected:
+        return False
+    marked = {m.subject_id for m in student_marks}
+    return not expected.issubset(marked)
+
+
+def _build_student_results_for_exam(
+    db: Session, school_id: int, exam, students: list, sessions: list,
+    student_class_map: dict[int, int],
+    student_class_name_map: dict[int, str] | None = None,
+    subject_id: int | None = None, search: str | None = None,
+    result_status: str | None = None,
+    expected_subjects_by_class: dict[int, set[int]] | None = None,
+) -> list[dict]:
+    """Build student result rows for the listing.
+
+    ``student_class_map`` maps student_id to their exam-year class_id.
+    ``student_class_name_map`` (optional) maps student_id to their exam-year
+    class name, so historical results show the class the student was in for
+    that exam rather than the (possibly promoted) current class.
+    ``expected_subjects_by_class`` (when provided) is used to mark a result as
+    ``incomplete`` when any expected subject for the student's class lacks a
+    visible published mark. The expectation honours per-student
+    ``StudentSubject`` enrollment when present.
+    """
+    from common.models import Mark, Subject as SubjectModel
+
+    session_ids = {s.session_id for s in sessions}
+    subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
+
+    student_ids = [s.student_id for s in students]
+
+    # Bulk-load StudentSubject enrollment for the exam's year (opt-in gate).
+    # Tracks both "has any rows" and "enrolled subject ids" so that students
+    # with only dropped rows are distinguished from students with no rows.
+    enrollment_by_student = _load_enrollment_by_student(db, exam, student_ids)
+
+    # Get all published marks for these students in these sessions
+    marks_q = db.query(Mark).filter(
+        Mark.student_id.in_(student_ids),
+        Mark.examination_session_id.in_(session_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    )
+    if subject_id is not None:
+        marks_q = marks_q.filter(Mark.subject_id == subject_id)
+    marks = marks_q.all()
+
+    # Group marks by student
+    marks_by_student = {}
+    for mark in marks:
+        marks_by_student.setdefault(mark.student_id, []).append(mark)
+
+    results = []
+    for student in students:
+        exam_class_id = student_class_map.get(student.student_id, student.class_id)
+        class_name = (
+            student_class_name_map.get(student.student_id)
+            if student_class_name_map is not None else None
+        )
+        if class_name is None:
+            # Fall back to a live lookup for callers that don't pass the map.
+            from common.models import SchoolClass
+            rc = db.query(SchoolClass.name).filter(
+                SchoolClass.class_id == exam_class_id
+            ).first()
+            class_name = rc.name if rc else ""
+
+        student_marks = marks_by_student.get(student.student_id, [])
+
+        # Filter by subject if specified
+        if subject_id is not None:
+            student_marks = [m for m in student_marks if m.subject_id == subject_id]
+
+        # Calculate summary
+        summary = _summarize_marks_rows(student_marks)
+
+        # Determine result status: check for missing expected subjects.
+        # Skip the expected-subject check when subject_id is set (subject-level
+        # completeness is in summary).
+        student_enrollment = enrollment_by_student.get(student.student_id)
+        if not student_marks:
+            status = "missing"
+        elif summary["incomplete"] or (
+            subject_id is None and expected_subjects_by_class and _has_missing_expected_subject(
+                exam_class_id, student_marks, expected_subjects_by_class,
+                student_enrollment[0] if student_enrollment else False,
+                student_enrollment[1] if student_enrollment else set(),
+            )
+        ):
+            status = "incomplete"
+        else:
+            status = "published"
+
+        # Apply result_status filter
+        if result_status and status != result_status:
+            continue
+
+        # Apply search filter
+        if search:
+            search_lower = search.lower()
+            if (search_lower not in (student.name or "").lower() and
+                search_lower not in (student.admission_no or "").lower()):
+                continue
+
+        # Resolve grade from percentage using exam's grade scale
+        grade = None
+        if summary["percentage"] is not None and exam.grade_scale_id is not None:
+            grade_obj = _grade_for_percentage(db, exam.grade_scale_id, summary["percentage"])
+            if grade_obj:
+                grade = grade_obj["label"]
+
+        results.append({
+            "student_id": student.student_id,
+            "admission_no": student.admission_no,
+            "name": student.name,
+            "class_id": exam_class_id,
+            "class_name": class_name,
+            "marks_obtained": summary["obtained"] if summary["obtained"] > 0 else None,
+            "maximum_marks": summary["possible"] if summary["possible"] > 0 else None,
+            "percentage": summary["percentage"],
+            "grade": grade,
+            "result_status": status,
+            "is_withheld": False,  # Already filtered out
+        })
+
+    return results
+
+
+def _sort_results(results: list[dict], sort_by: str, sort_order: str) -> list[dict]:
+    """Sort results by the given field and order, placing rows with ``None`` values
+    for the sort key at the end for both ascending and descending sorts.
+    """
+    reverse = sort_order == "desc"
+    
+    # Map frontend sort fields to actual keys
+    sort_key_map = {
+        "admission_no": "admission_no",
+        "name": "name",
+        "class_name": "class_name",
+        "marks_obtained": "marks_obtained",
+        "maximum_marks": "maximum_marks",
+        "percentage": "percentage",
+        "grade": "grade",
+        "result_status": "result_status",
+    }
+    
+    key = sort_key_map.get(sort_by, "admission_no")
+    # Separate rows with a concrete value from those where the key is None.
+    present = [r for r in results if r.get(key) is not None]
+    absent = [r for r in results if r.get(key) is None]
+    # Sort present rows normally; ``reverse`` applies to the whole ordering.
+    present_sorted = sorted(present, key=lambda r: r[key], reverse=reverse)
+    # Append the ``None`` rows last, preserving their original order.
+    return present_sorted + absent
+
+
+def exam_results_overview(db: Session, school_id: int, exam) -> dict:
+    """Get KPI overview for an examination.
+
+    A result is counted as ``published`` only when every expected session for
+    the student's exam-year class has a visible published mark. Students with
+    no marks at all are counted as missing (not published/incomplete).
+    """
+    sessions = _get_exam_sessions(db, exam.exam_id)
+    session_ids = {s.session_id for s in sessions}
+    
+    # Get all students in the exam's academic year, limited to classes with sessions
+    students, student_class_map, _student_class_name_map = _get_class_students(db, school_id, exam, sessions=sessions)
+    total_students = len(students)
+    
+    # Get published marks
+    from common.models import Mark
+    marks = db.query(Mark).filter(
+        Mark.examination_session_id.in_(session_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    ).all()
+    
+    # Group by student
+    marks_by_student = {}
+    for mark in marks:
+        marks_by_student.setdefault(mark.student_id, []).append(mark)
+    
+    # Expected subject set per class: the subjects of that class's sessions
+    expected_subjects_by_class = _expected_subjects_by_class(db, exam, sessions)
+    
+    # Bulk-load StudentSubject enrollment for the opt-in gate (same rule as
+    # listing/detail): students with rows are expected only in enrolled
+    # subjects; students with no rows keep the full class-wide set.
+    enrollment_by_student = _load_enrollment_by_student(
+        db, exam, [s.student_id for s in students]
+    )
+    
+    results_published = 0
+    incomplete_results = 0
+    percentages = []
+    
+    for student in students:
+        student_marks = marks_by_student.get(student.student_id, [])
+        student_enrollment = enrollment_by_student.get(student.student_id)
+        if student_enrollment and student_enrollment[0]:
+            student_marks = [
+                mark for mark in student_marks
+                if mark.subject_id in student_enrollment[1]
+            ]
+        exam_class_id = student_class_map.get(student.student_id, student.class_id)
+        
+        if not student_marks:
+            continue  # missing, not counted in published/incomplete
+        
+        summary = _summarize_marks_rows(student_marks)
+        if summary["incomplete"] or _has_missing_expected_subject(
+            exam_class_id, student_marks, expected_subjects_by_class,
+            student_enrollment[0] if student_enrollment else False,
+            student_enrollment[1] if student_enrollment else set(),
+        ):
+            incomplete_results += 1
+        else:
+            results_published += 1
+        
+        if summary["percentage"] is not None:
+            percentages.append(summary["percentage"])
+    
+    class_average = round(sum(percentages) / len(percentages), 2) if percentages else None
+    highest_score = round(max(percentages), 2) if percentages else None
+    
+    return {
+        "exam_id": exam.exam_id,
+        "exam_name": exam.name,
+        "exam_status": exam.status,
+        "total_students": total_students,
+        "results_published": results_published,
+        "incomplete_results": incomplete_results,
+        "class_average": class_average,
+        "highest_score": highest_score,
+    }
+
+
+def exam_results_listing(
+    db: Session, school_id: int, exam,
+    page: int = 1, page_size: int = 20,
+    sort_by: str = "admission_no", sort_order: str = "asc",
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    search: str | None = None,
+    result_status: str | None = None,
+) -> dict:
+    """Get paginated, filtered, sorted student results for an examination."""
+    sessions = _get_exam_sessions(db, exam.exam_id)
+    students, student_class_map, student_class_name_map = _get_class_students(db, school_id, exam, class_id, sessions=sessions)
+    
+    expected_subjects_by_class = _expected_subjects_by_class(db, exam, sessions)
+    
+    # Build all results (unpaginated for total count)
+    all_results = _build_student_results_for_exam(
+        db, school_id, exam, students, sessions, student_class_map,
+        student_class_name_map=student_class_name_map,
+        subject_id=subject_id, search=search, result_status=result_status,
+        expected_subjects_by_class=expected_subjects_by_class,
+    )
+    
+    # Sort
+    all_results = _sort_results(all_results, sort_by, sort_order)
+    
+    # Paginate
+    total = len(all_results)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(max(1, page), total_pages)
+    start = (page - 1) * page_size
+    end = start + page_size
+    items = all_results[start:end]
+    
+    return {
+        "exam_id": exam.exam_id,
+        "exam_name": exam.name,
+        "exam_status": exam.status,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+def exam_results_student_detail(db: Session, school_id: int, exam, student_id: int) -> dict | None:
+    """Get individual student result with subject-wise breakdown.
+
+    The class shown is resolved from the student's ClassEnrollment for the
+    examination's academic year, falling back to the current ``Student.class_id``
+    for legacy records. Only sessions matching the student's exam-year class are
+    used so that other classes' subjects never appear as missing.
+    """
+    from common.models import Student, SchoolClass, Mark, Subject as SubjectModel, ClassEnrollment
+    
+    # Get student
+    student = db.query(Student).filter(
+        Student.student_id == student_id,
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    ).first()
+    if not student:
+        return None
+    
+    # Resolve the student's class for this exam's academic year via enrollment
+    enrollment = (
+        db.query(ClassEnrollment).filter(
+            ClassEnrollment.student_id == student_id,
+            ClassEnrollment.academic_year_id == exam.year_id,
+            ClassEnrollment.status.in_(["enrolled", "promoted", "retained", "new"]),
+        ).first()
+    )
+    class_id = enrollment.class_id if enrollment else student.class_id
+    cls = db.query(SchoolClass).filter(SchoolClass.class_id == class_id).first()
+    
+    # Get sessions for the student's own class (excludes cancelled sessions)
+    sessions = _get_exam_sessions(db, exam.exam_id, class_id=class_id)
+    session_ids = {s.session_id for s in sessions}
+    
+    # Get all published marks for this student in these sessions
+    marks = db.query(Mark).filter(
+        Mark.student_id == student_id,
+        Mark.examination_session_id.in_(session_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    ).all()
+    
+    enrollment_by_student = _load_enrollment_by_student(db, exam, [student_id])
+    enrollment = enrollment_by_student.get(student_id)
+    has_rows = enrollment[0] if enrollment else False
+    enrolled_subject_ids = enrollment[1] if enrollment else set()
+    if has_rows:
+        marks = [mark for mark in marks if mark.subject_id in enrolled_subject_ids]
+
+    # Build subject-wise results
+    subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
+    session_subject_map = {s.session_id: s.subject_id for s in sessions}
+    
+    subjects = []
+    for mark in marks:
+        subject_id = mark.subject_id
+        grade = _resolve_row_grade(db, exam, mark)
+        subjects.append({
+            "subject_id": subject_id,
+            "subject_name": subject_names.get(subject_id, f"Subject #{subject_id}"),
+            "max_marks": mark.max_marks,
+            "score": mark.score,
+            "percentage": round(mark.score / mark.max_marks * 100, 2) if mark.score is not None and mark.max_marks else None,
+            "grade": grade["label"] if grade else None,
+            "assessment_status": mark.assessment_status,
+            "workflow_status": mark.workflow_status,
+            "is_withheld": mark.is_withheld,
+        })
+    
+    # Also include subjects with no marks (missing) — only from the student's class
+    # and only subjects the student is expected to have been marked in (honours
+    # the StudentSubject opt-in gate: students with rows are expected only in
+    # enrolled subjects; students with no rows keep the full class-wide set).
+    session_subject_ids = set(session_subject_map.values())
+    marked_subject_ids = {m.subject_id for m in marks}
+    if has_rows:
+        # Narrow the expected set to the intersection with enrolled subjects.
+        expected_subject_ids = session_subject_ids & enrolled_subject_ids
+    else:
+        # No StudentSubject rows — expect all class subjects.
+        expected_subject_ids = set(session_subject_ids)
+    missing_subject_ids = expected_subject_ids - marked_subject_ids
+    
+    for subj_id in missing_subject_ids:
+        subjects.append({
+            "subject_id": subj_id,
+            "subject_name": subject_names.get(subj_id, f"Subject #{subj_id}"),
+            "max_marks": None,
+            "score": None,
+            "percentage": None,
+            "grade": None,
+            "assessment_status": "missing",
+            "workflow_status": "none",
+            "is_withheld": False,
+        })
+    
+    # Sort subjects by name
+    subjects.sort(key=lambda x: x["subject_name"])
+    
+    # Calculate overall
+    summary = _summarize_marks_rows(marks)
+    grade = None
+    if summary["percentage"] is not None and exam.grade_scale_id is not None:
+        grade_obj = _grade_for_percentage(db, exam.grade_scale_id, summary["percentage"])
+        if grade_obj:
+            grade = grade_obj["label"]
+    
+    overall = {
+        "obtained": summary["obtained"],
+        "possible": summary["possible"],
+        "percentage": summary["percentage"],
+        "grade": grade,
+        "incomplete": summary["incomplete"] or bool(missing_subject_ids),
+        "subjects_counted": summary["subjects_counted"],
+        "subjects_total": len(subjects),
+    }
+    
+    return {
+        "exam_id": exam.exam_id,
+        "exam_name": exam.name,
+        "exam_status": exam.status,
+        "student_id": student.student_id,
+        "admission_no": student.admission_no,
+        "name": student.name,
+        "class_id": class_id,
+        "class_name": cls.name if cls else "",
+        "subjects": subjects,
+        "overall": overall,
+        "remarks": None,  # Could be added from a remarks field later
+    }
+
+
+def exam_results_history(db: Session, school_id: int, student_id: int) -> dict | None:
+    """Get historical examination results for a student."""
+    from common.models import Student, SchoolClass, Examination as ExamModel, ExaminationSession as SessionModel, Mark
+    
+    # Get student
+    student_row = db.query(Student, SchoolClass).join(
+        SchoolClass, Student.class_id == SchoolClass.class_id
+    ).filter(
+        Student.student_id == student_id,
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    ).first()
+    
+    if not student_row:
+        return None
+    
+    student, cls = student_row
+    
+    # Get all published examinations for this school
+    exams = db.query(ExamModel).filter(
+        ExamModel.school_id == school_id,
+        ExamModel.status == "published",
+    ).order_by(ExamModel.year_id.desc(), ExamModel.start_date.desc()).all()
+    
+    history = []
+    for exam in exams:
+        sessions = db.query(SessionModel).filter(SessionModel.exam_id == exam.exam_id).all()
+        session_ids = {s.session_id for s in sessions}
+        
+        marks = db.query(Mark).filter(
+            Mark.student_id == student_id,
+            Mark.examination_session_id.in_(session_ids),
+            Mark.workflow_status == "published",
+            Mark.is_withheld.is_(False),
+        ).all()
+        
+        if not marks:
+            # Student wasn't in this exam or has no results
+            continue
+        
+        summary = _summarize_marks_rows(marks)
+        grade = None
+        if summary["percentage"] is not None and exam.grade_scale_id is not None:
+            grade_obj = _grade_for_percentage(db, exam.grade_scale_id, summary["percentage"])
+            if grade_obj:
+                grade = grade_obj["label"]
+        
+        # Get academic year and period names
+        from common.models import AcademicYear, AcademicPeriod
+        year = db.query(AcademicYear).filter(AcademicYear.year_id == exam.year_id).first()
+        period = db.query(AcademicPeriod).filter(AcademicPeriod.period_id == exam.period_id).first() if exam.period_id else None
+        
+        result_status = "published" if not summary["incomplete"] else "incomplete"
+        
+        history.append({
+            "exam_id": exam.exam_id,
+            "exam_name": exam.name,
+            "exam_status": exam.status,
+            "academic_year": year.name if year else f"Year #{exam.year_id}",
+            "period": period.name if period else None,
+            "overall_percentage": summary["percentage"],
+            "overall_grade": grade,
+            "result_status": result_status,
+        })
+    
+    return {
+        "student_id": student.student_id,
+        "admission_no": student.admission_no,
+        "name": student.name,
+        "class_id": student.class_id,
+        "class_name": cls.name,
+        "history": history,
+    }
+
+
+def _sanitize_cell(value) -> str:
+    """Escape spreadsheet formula injection.
+
+    CSV/Excel/PDF exports are opened in spreadsheet editors that treat a cell
+    starting with ``=``, ``+``, ``-``, or ``@`` as a formula. Prepend a single
+    apostrophe so the value is stored as text.
+    """
+    if value is None:
+        return ""
+    s = str(value)
+    if s and s[0] in ("=", "+", "-", "@"):
+        return "'" + s
+    return s
+
+
+def exam_results_export(
+    db: Session, school_id: int, exam,
+    format: str = "csv",
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    result_status: str | None = None,
+    search: str | None = None,
+) -> str | bytes:
+    """Export examination results in CSV, Excel, or PDF format."""
+    sessions = _get_exam_sessions(db, exam.exam_id)
+    students, student_class_map, student_class_name_map = _get_class_students(db, school_id, exam, class_id, sessions=sessions)
+    
+    expected_subjects_by_class = _expected_subjects_by_class(db, exam, sessions)
+    
+    all_results = _build_student_results_for_exam(
+        db, school_id, exam, students, sessions, student_class_map,
+        student_class_name_map=student_class_name_map,
+        subject_id=subject_id, search=search, result_status=result_status,
+        expected_subjects_by_class=expected_subjects_by_class,
+    )
+    
+    if format == "csv":
+        import csv
+        from io import StringIO
+        output = StringIO()
+        writer = csv.writer(output)
+        writer.writerow([
+            "Student ID", "Admission No", "Name", "Class",
+            "Marks Obtained", "Maximum Marks", "Percentage", "Grade", "Result Status"
+        ])
+        for row in all_results:
+            writer.writerow([
+                row["student_id"],
+                _sanitize_cell(row["admission_no"]),
+                _sanitize_cell(row["name"]),
+                _sanitize_cell(row["class_name"]),
+                row["marks_obtained"] or "",
+                row["maximum_marks"] or "",
+                f"{row['percentage']:.2f}" if row["percentage"] is not None else "",
+                _sanitize_cell(row["grade"]),
+                _sanitize_cell(row["result_status"]),
+            ])
+        return output.getvalue()
+    
+    elif format == "excel":
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, Alignment, Border, Side
+        from io import BytesIO
+        
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Exam Results"
+        
+        headers = [
+            "Student ID", "Admission No", "Name", "Class",
+            "Marks Obtained", "Maximum Marks", "Percentage", "Grade", "Result Status"
+        ]
+        
+        header_font = Font(bold=True)
+        thin_border = Border(
+            left=Side(style='thin'),
+            right=Side(style='thin'),
+            top=Side(style='thin'),
+            bottom=Side(style='thin')
+        )
+        
+        for col, header in enumerate(headers, 1):
+            cell = ws.cell(row=1, column=col, value=header)
+            cell.font = header_font
+            cell.border = thin_border
+            cell.alignment = Alignment(horizontal='center')
+        
+        for row_idx, row in enumerate(all_results, 2):
+            data = [
+                row["student_id"],
+                _sanitize_cell(row["admission_no"]),
+                _sanitize_cell(row["name"]),
+                _sanitize_cell(row["class_name"]),
+                row["marks_obtained"],
+                row["maximum_marks"],
+                round(row["percentage"], 2) if row["percentage"] is not None else None,
+                _sanitize_cell(row["grade"]),
+                _sanitize_cell(row["result_status"]),
+            ]
+            for col_idx, value in enumerate(data, 1):
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                cell.border = thin_border
+                if col_idx in (5, 6, 7):
+                    cell.alignment = Alignment(horizontal='center')
+        
+        # Auto-fit columns
+        for col in ws.columns:
+            max_length = 0
+            column = col[0].column_letter
+            for cell in col:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 30)
+            ws.column_dimensions[column].width = adjusted_width
+        
+        output = BytesIO()
+        wb.save(output)
+        return output.getvalue()
+    
+    elif format == "pdf":
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib import colors
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.lib.units import inch
+        from io import BytesIO
+        
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=landscape(A4), rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=30)
+        elements = []
+        styles = getSampleStyleSheet()
+        
+        # Title
+        title = Paragraph(f"{exam.name} - Results", styles['Title'])
+        elements.append(title)
+        elements.append(Spacer(1, 12))
+        
+        # Table data
+        data = [["Student ID", "Admission No", "Name", "Class", "Marks Obtained", "Maximum Marks", "Percentage", "Grade", "Result Status"]]
+        for row in all_results:
+            data.append([
+                str(row["student_id"]),
+                row["admission_no"],
+                row["name"],
+                row["class_name"],
+                str(row["marks_obtained"]) if row["marks_obtained"] is not None else "",
+                str(row["maximum_marks"]) if row["maximum_marks"] is not None else "",
+                f"{row['percentage']:.2f}" if row["percentage"] is not None else "",
+                row["grade"] or "",
+                row["result_status"],
+            ])
+        
+        table = Table(data, repeatRows=1)
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#104863')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+            ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+            ('TEXTCOLOR', (0, 1), (-1, -1), colors.black),
+            ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 1), (-1, -1), 9),
+            ('ALIGN', (0, 1), (-1, -1), 'CENTER'),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f4f9fa')]),
+        ]))
+        
+        elements.append(table)
+        doc.build(elements)
+        return buffer.getvalue()
+    
+    else:
+        raise ValueError(f"Unsupported export format: {format}")
+
+
+def exam_results_report_card(db: Session, school_id: int, exam, student_id: int) -> dict | None:
+    """Get report card data for a student.
+
+    The rank cohort is built from students enrolled in the same class for the
+    examination's academic year (via ClassEnrollment), so a historical report
+    card ranks the student against the classmates who took that paper.
+    """
+    detail = exam_results_student_detail(db, school_id, exam, student_id)
+    if not detail:
+        return None
+    
+    # Calculate class rank and stats
+    sessions = _get_exam_sessions(db, exam.exam_id)
+    session_ids = {s.session_id for s in sessions}
+    
+    # Get all students enrolled in the same class for this exam's academic year
+    from common.models import Student, Mark, ClassEnrollment
+    cohort = (
+        db.query(ClassEnrollment.student_id)
+        .join(Student, Student.student_id == ClassEnrollment.student_id)
+        .filter(
+            ClassEnrollment.academic_year_id == exam.year_id,
+            ClassEnrollment.class_id == detail["class_id"],
+            ClassEnrollment.status.in_(["enrolled", "promoted", "retained", "new"]),
+            Student.is_active.is_(True),
+            Student.school_id == school_id,
+        )
+        .all()
+    )
+    cohort_student_ids = {r.student_id for r in cohort}
+
+    # Legacy fallback: run while the set is still empty so it actually executes.
+    # A class with no enrollment rows ranks the student against the whole
+    # current class, not just themselves.
+    if not cohort_student_ids:
+        cohort_student_ids = {
+            s.student_id for s in db.query(Student.student_id)
+            .filter(
+                Student.class_id == detail["class_id"],
+                Student.is_active.is_(True),
+                Student.school_id == school_id,
+            ).all()
+        }
+    # Ensure the student themselves is in the cohort even without an enrollment row.
+    cohort_student_ids.add(detail["student_id"])
+    
+    # Calculate percentages for all students in cohort
+    enrollment_by_student = _load_enrollment_by_student(
+        db, exam, list(cohort_student_ids)
+    )
+    class_percentages = []
+    
+    for stu_id in cohort_student_ids:
+        marks = db.query(Mark).filter(
+            Mark.student_id == stu_id,
+            Mark.examination_session_id.in_(session_ids),
+            Mark.workflow_status == "published",
+            Mark.is_withheld.is_(False),
+        ).all()
+        
+        student_enrollment = enrollment_by_student.get(stu_id)
+        if student_enrollment and student_enrollment[0]:
+            marks = [
+                mark for mark in marks
+                if mark.subject_id in student_enrollment[1]
+            ]
+
+        if marks:
+            summary = _summarize_marks_rows(marks)
+            if summary["percentage"] is not None:
+                class_percentages.append(summary["percentage"])
+    
+    class_average = round(sum(class_percentages) / len(class_percentages), 2) if class_percentages else None
+    highest_in_class = round(max(class_percentages), 2) if class_percentages else None
+    
+    # Calculate rank (count-based, avoids .index ValueError when student isn't in cohort).
+    # Incomplete cohort results still contribute to the ranking.
+    student_pct = detail["overall"]["percentage"]
+    rank = None
+    if student_pct is not None:
+        rank = 1 + sum(p > student_pct for p in class_percentages)
+    
+    return {
+        **detail,
+        "academic_year": "",  # Will be filled by caller
+        "period": None,
+        "class_average": class_average,
+        "highest_in_class": highest_in_class,
+        "rank": rank,
+        "total_students_in_class": len(cohort_student_ids),
+    }
+
+
+def exam_results_report_card_pdf(db: Session, school_id: int, exam, student_id: int) -> bytes | None:
+    """Render a printable PDF report card for a student in an examination."""
+    from io import BytesIO
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    data = exam_results_report_card(db, school_id, exam, student_id)
+    if not data:
+        return None
+
+    from common.models import AcademicPeriod, AcademicYear
+    year = db.query(AcademicYear).filter(AcademicYear.year_id == exam.year_id).first()
+    period = db.query(AcademicPeriod).filter(AcademicPeriod.period_id == exam.period_id).first() if exam.period_id else None
+
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=18 * mm,
+        rightMargin=18 * mm,
+        topMargin=16 * mm,
+        bottomMargin=16 * mm,
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ReportTitle", parent=styles["Title"], fontSize=16, spaceAfter=2,
+    )
+    subtitle_style = ParagraphStyle(
+        "ReportSubtitle", parent=styles["Normal"], fontSize=9,
+        textColor=colors.HexColor("#55677a"),
+    )
+    body_style = ParagraphStyle(
+        "ReportBody", parent=styles["Normal"], fontSize=9,
+    )
+
+    elements = []
+    elements.append(Paragraph(f"{exam.name} — Report Card", title_style))
+    elements.append(Spacer(1, 2))
+    elements.append(Paragraph(
+        f"Academic year: {year.name if year else '—'} · Period: {period.name if period else '—'}",
+        subtitle_style,
+    ))
+    elements.append(Spacer(1, 10))
+
+    header_rows = [
+        ["Student", data["name"], "Admission No", data["admission_no"]],
+        ["Class", data["class_name"] or "—", "Exam status", data["exam_status"]],
+    ]
+    header_table = Table(header_rows, colWidths=[30 * mm, 65 * mm, 30 * mm, 60 * mm])
+    header_table.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+        ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    elements.append(header_table)
+    elements.append(Spacer(1, 12))
+
+    overall = data.get("overall") or {}
+    elements.append(Paragraph("Subject-wise results", body_style))
+    elements.append(Spacer(1, 4))
+
+    subjects = data.get("subjects") or []
+    table_data = [["#", "Subject", "Score", "Max", "%", "Grade", "Status"]]
+    for idx, subj in enumerate(subjects, 1):
+        score = subj.get("score")
+        max_marks = subj.get("max_marks")
+        percentage = subj.get("percentage")
+        table_data.append([
+            str(idx),
+            subj.get("subject_name") or "—",
+            str(score) if score is not None else "—",
+            str(max_marks) if max_marks is not None else "—",
+            f"{percentage:.2f}%" if percentage is not None else "—",
+            subj.get("grade") or "—",
+            subj.get("assessment_status") or "—",
+        ])
+
+    subject_table = Table(table_data, colWidths=[10 * mm, 55 * mm, 20 * mm, 20 * mm, 22 * mm, 18 * mm, 40 * mm], repeatRows=1)
+    subject_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#05637b")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#c8d5de")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f7fa")]),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    elements.append(subject_table)
+    elements.append(Spacer(1, 14))
+
+    grade = overall.get("grade")
+    percentage = overall.get("percentage")
+    obtained = overall.get("obtained")
+    possible = overall.get("possible")
+    summary_lines = [
+        ["Overall", f"{obtained} / {possible}" if obtained is not None and possible is not None else "—",
+         f"{percentage:.2f}%" if percentage is not None else "—", grade or "—"],
+        ["Class average", f"{data.get('class_average'):.2f}%" if data.get("class_average") is not None else "—", "", ""],
+        ["Highest in class", f"{data.get('highest_in_class'):.2f}%" if data.get("highest_in_class") is not None else "—", "", ""],
+        ["Class rank", f"{data.get('rank')}" if data.get("rank") is not None else "—",
+         f"of {data.get('total_students_in_class') or '—'}", ""],
+    ]
+    summary_table = Table(summary_lines, colWidths=[40 * mm, 50 * mm, 30 * mm, 65 * mm])
+    summary_table.setStyle(TableStyle([
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 9),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#c8d5de")),
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e6fdff")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    elements.append(summary_table)
+
+    doc.build(elements)
+    return buffer.getvalue()
