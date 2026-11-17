@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -704,7 +704,7 @@ def export_exam_results(
     )
 
 
-@router.get("/exam-results/{exam_id}/student/{student_id}/report-card", response_model=ReportCardRead)
+@router.get("/exam-results/{exam_id}/student/{student_id}/report-card", response_class=Response)
 def get_exam_results_report_card(
     exam_id: int,
     student_id: int,
@@ -712,34 +712,40 @@ def get_exam_results_report_card(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("teacher", "admin", "master")),
 ):
-    """Report card data for printing."""
+    """Report card as a PDF for printing and downloading.
+
+    The endpoint returns a binary PDF blob (not the ReportCardRead JSON),
+    so the frontend can open it in a print window or trigger a download.
+    """
     if is_master_like(current_user.role):
         scope = _master_scope(current_user, school_id)
     else:
         scope = current_user.school_id
     require_examinations_enabled(db, scope)
-    
-    from common.models import Examination as ExamModel, AcademicYear, AcademicPeriod
+
+    from common.models import Examination as ExamModel
     exam = db.query(ExamModel).filter(
         ExamModel.exam_id == exam_id, ExamModel.school_id == scope
     ).first()
     if exam is None:
         raise NotFoundError("Examination not found")
-    
+
     if current_user.role == "teacher":
         if not current_user.linked_person_id or not repo.teacher_in_exam(
             db, current_user.linked_person_id, exam_id
         ):
             raise ForbiddenError("You don't teach in this examination")
-    
-    result = repo.exam_results_report_card(db, scope, exam, student_id)
-    if result is None:
+        if not repo.teacher_teaches_student(
+            db, current_user.linked_person_id, student_id
+        ):
+            raise ForbiddenError("You don't teach this student")
+
+    pdf_bytes = repo.exam_results_report_card_pdf(db, scope, exam, student_id)
+    if pdf_bytes is None:
         raise NotFoundError("Student not found")
-    
-    # Fill in academic year and period
-    year = db.query(AcademicYear).filter(AcademicYear.year_id == exam.year_id).first()
-    period = db.query(AcademicPeriod).filter(AcademicPeriod.period_id == exam.period_id).first() if exam.period_id else None
-    result["academic_year"] = year.name if year else f"Year #{exam.year_id}"
-    result["period"] = period.name if period else None
-    
-    return result
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{exam.name.replace(" ", "_")}_report-card.pdf"'},
+    )

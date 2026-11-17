@@ -1169,7 +1169,9 @@ def get_or_create_promotion_context(db: Session, school_id: int) -> dict:
     if not years:
         raise NotFoundError("No academic year configured for this school")
 
-    current = next((y for y in years if y.is_active), years[-1])
+    # Pick the latest active year (not the earliest) so the promotion screen
+    # defaults to the current year instead of an obsolete one.
+    current = next((y for y in reversed(years) if y.is_active), years[-1])
     # Prevent runaway auto-creation when the school has no active year.
     # If current is inactive we treat the current year as the "next" and
     # never auto-provision, otherwise the dashboard would create a new
@@ -1316,40 +1318,78 @@ def _notify_parents(db, school_id, student, target_year_name):
     The notifications service requires the master role to send, so we write
     directly to the school_notifications table instead. This is the only
     option that has a side effect beyond the enrollment row.
+
+    The notification type must be one of the permitted CHECK constraint values
+    ('Dues', 'Activation', 'General'); we use 'General' for promotion notices.
+    The insert runs inside a savepoint so a notification failure never aborts
+    the promotion transaction.
     """
     from common.models import SchoolNotification
+    from sqlalchemy.exc import IntegrityError
 
-    db.add(SchoolNotification(
-        school_id=school_id,
-        type="promotion",
-        message=(
-            f"{student.name} has been promoted for {target_year_name}. "
-            "Please review the student's new class and subject enrollment."
-        ),
-        status="Sent",
-    ))
+    sp = db.begin_nested()
+    try:
+        db.add(SchoolNotification(
+            school_id=school_id,
+            type="General",  # Permitted by the type CHECK constraint
+            message=(
+                f"{student.name} has been promoted for {target_year_name}. "
+                "Please review the student's new class and subject enrollment."
+            ),
+            status="Sent",
+        ))
+        db.flush()
+        sp.commit()
+    except IntegrityError:
+        # Notification insert failed (e.g., constraint violation). Release the
+        # savepoint only so the enrollment transaction can still commit.
+        sp.rollback()
 
 
-def _carry_forward_subjects(db, school_id, student_id, source_year_id, target_year_id):
+def _carry_forward_subjects(db, school_id, student_id, source_year_id, target_year_id, destination_class_id: int | None = None):
     """Copy elective subject enrollments from the source year to the target.
 
     `carry_forward_electives` is the only option that changes state: without
     it, promoted students start the target year with no subject rows and the
     Subject Enrollment tab shows the full destination catalog as available.
+
+    Only source-year rows with ``state='enrolled'`` are carried. Existing
+    target-year rows that were explicitly dropped are left untouched. When a
+    destination class is supplied, only subjects that the destination class
+    offers (via ``ClassSubject``) are carried; classes with no offering rows
+    keep the legacy behavior of carrying every enrolled source subject.
     """
-    from common.models import StudentSubject
+    from common.models import StudentSubject, ClassSubject
 
     if source_year_id is None or source_year_id == target_year_id:
         return 0
+
+    # Build the set of subjects the destination class offers, when the class
+    # has any offering rows. Classes without offering rows keep legacy behavior.
+    offered_subject_ids: set[int] | None = None
+    if destination_class_id is not None:
+        offering_rows = (
+            db.query(ClassSubject.subject_id)
+            .filter(ClassSubject.class_id == destination_class_id)
+            .all()
+        )
+        if offering_rows:
+            offered_subject_ids = {r[0] for r in offering_rows}
+
     carried = 0
     for row in (
         db.query(StudentSubject)
         .filter(
             StudentSubject.student_id == student_id,
             StudentSubject.academic_year_id == source_year_id,
+            StudentSubject.state == "enrolled",
         )
         .all()
     ):
+        # Skip subjects the destination class does not offer
+        if offered_subject_ids is not None and row.subject_id not in offered_subject_ids:
+            continue
+
         existing = (
             db.query(StudentSubject)
             .filter(
@@ -1360,9 +1400,11 @@ def _carry_forward_subjects(db, school_id, student_id, source_year_id, target_ye
             .first()
         )
         if existing is not None:
-            if existing.state != "enrolled":
-                existing.state = "enrolled"
-                existing.is_optional = row.is_optional
+            # Preserve an explicit drop: never reactivate a dropped row.
+            if existing.state == "dropped":
+                continue
+            # An existing enrolled row is fine; refresh the optional flag.
+            existing.is_optional = row.is_optional
             continue
         db.add(StudentSubject(
             student_id=student_id,
@@ -1469,7 +1511,8 @@ def commit_promotion(
         # the target year doesn't start empty.
         if options and options.get("carry_forward_electives", True):
             _carry_forward_subjects(
-                db, school_id, student.student_id, source_year_id, target_year_id
+                db, school_id, student.student_id, source_year_id, target_year_id,
+                destination_class_id=to_class,
             )
         # `notify_parents` is best-effort: an in-app notification for the
         # promoted student's family. It never blocks the enrollment.
@@ -1657,15 +1700,21 @@ def preview_promotion_with_kpis(
     
     # Get all students in source year if specified
     if source_year_id is not None:
-        # Students enrolled in source year
-        student_ids_in_year = [
-            r.student_id for r in db.query(ClassEnrollment.student_id)
+        # Students enrolled in source year — load the enrollment class_id too
+        enrollments_in_year = {
+            r.student_id: r.class_id
+            for r in db.query(ClassEnrollment.student_id, ClassEnrollment.class_id)
             .filter(
                 ClassEnrollment.academic_year_id == source_year_id,
                 ClassEnrollment.status.in_(("enrolled", "promoted", "retained", "new"))
             ).all()
-        ]
-        query = query.filter(Student.student_id.in_(student_ids_in_year))
+        }
+        student_ids_in_year = list(enrollments_in_year.keys())
+        if student_ids_in_year:
+            query = query.filter(Student.student_id.in_(student_ids_in_year))
+        else:
+            # No enrollment rows exist for the source year; nothing to preview
+            query = query.filter(Student.is_active.is_(False))
     
     proposed, exceptions, already_done = [], [], []
     eligible_count = 0
@@ -1677,19 +1726,25 @@ def preview_promotion_with_kpis(
             already_done.append(student.student_id)
             continue
         
-        to_class = final_map.get(student.class_id)
+        # Use the source-year enrollment class, falling back to the current
+        # Student.class_id cache when enrollment rows don't exist (founding year).
+        source_class_id = enrollments_in_year.get(
+            student.student_id, student.class_id
+        ) if source_year_id is not None else student.class_id
+        
+        to_class = final_map.get(source_class_id)
         suggested = "promoted"
         exception_reason = None
         
         if to_class is None and source_year_id is None and not final_map:
             # Founding-year reconciliation
-            to_class, suggested = student.class_id, "enrolled"
+            to_class, suggested = source_class_id, "enrolled"
         elif to_class is None:
             exception_count += 1
             exceptions.append({
                 "student_id": student.student_id,
                 "student_name": student.name,
-                "from_class_id": student.class_id,
+                "from_class_id": source_class_id,
                 "reason": "no target class mapped; assign one at commit",
             })
             continue
@@ -1704,7 +1759,7 @@ def preview_promotion_with_kpis(
             exceptions.append({
                 "student_id": student.student_id,
                 "student_name": student.name,
-                "from_class_id": student.class_id,
+                "from_class_id": source_class_id,
                 "reason": f"target class {to_class} is not in this school",
             })
             continue
@@ -1712,13 +1767,13 @@ def preview_promotion_with_kpis(
         if suggested == "enrolled":
             final_status = "enrolled"
         else:
-            final_status = "retained" if to_class == student.class_id else "promoted"
+            final_status = "retained" if to_class == source_class_id else "promoted"
         
         eligible_count += 1
         proposed.append({
             "student_id": student.student_id,
             "student_name": student.name,
-            "from_class_id": student.class_id,
+            "from_class_id": source_class_id,
             "to_class_id": to_class,
             "suggested_status": final_status,
             "exception_reason": exception_reason,
