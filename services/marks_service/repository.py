@@ -1282,44 +1282,84 @@ def _expected_subjects_by_class(db: Session, exam, sessions: list) -> dict[int, 
     return result
 
 
+def _load_enrollment_by_student(
+    db: Session, exam, student_ids: list[int]
+) -> dict[int, tuple[bool, set[int]]]:
+    """Load ``StudentSubject`` enrollment for the exam's academic year.
+
+    Returns a dict mapping student_id -> ``(has_rows, enrolled_subject_ids)``:
+
+    * ``has_rows`` — True when the student has **any** ``StudentSubject`` row
+      for the year (including dropped/withdrawn rows).
+    * ``enrolled_subject_ids`` — the set of subject_ids whose row state is
+      ``"enrolled"``.
+
+    This mirrors the opt-in gate ``session_roster`` uses: a student with rows
+    is expected only in their enrolled subjects; a student with no rows at all
+    keeps the full class-wide set. A student whose rows are all dropped gets an
+    empty enrolled set — distinct from having no rows.
+    """
+    from common.models import StudentSubject
+
+    result: dict[int, tuple[bool, set[int]]] = {}
+    if not student_ids:
+        return result
+    for ss in db.query(
+        StudentSubject.student_id, StudentSubject.subject_id, StudentSubject.state
+    ).filter(
+        StudentSubject.student_id.in_(student_ids),
+        StudentSubject.academic_year_id == exam.year_id,
+    ).all():
+        has_rows, enrolled = result.get(ss.student_id, (False, set()))
+        if ss.state == "enrolled":
+            enrolled = enrolled | {ss.subject_id}
+        result[ss.student_id] = (True, enrolled)
+    return result
+
+
 def _expected_subjects_for_student(
     exam_class_id: int,
     expected_subjects_by_class: dict[int, set[int]],
-    student_subject_ids: set[int] | None,
+    has_rows: bool | None,
+    enrolled_subject_ids: set[int] | None,
 ) -> set[int]:
     """Resolve the set of subjects a student is expected to be marked in.
 
     ``expected_subjects_by_class`` is the class-wide subject set (from the
-    exam's sessions). When the student has ``StudentSubject`` enrollment rows
-    for the year (``student_subject_ids`` is not None), the
-    expectation is narrowed to the intersection with those enrolled subjects,
-    matching the opt-in gate ``session_roster`` applies. Students with no
-    enrollment rows keep the full class-wide set. An empty set means all
-    enrollment rows are dropped, so no subjects are expected.
+    exam's sessions). The expectation follows the opt-in gate ``session_roster``
+    uses:
+
+    * Student has **no** ``StudentSubject`` rows for the year (``has_rows`` is
+      falsy) → keep the full class-wide set.
+    * Student **has** rows (``has_rows`` truthy) → narrow to the intersection
+      with their enrolled subjects. A student whose rows are all dropped gets
+      an empty expectation, distinct from having no rows.
     """
     expected = expected_subjects_by_class.get(exam_class_id)
     if not expected:
         return set()
-    if student_subject_ids is not None:
-        return expected & student_subject_ids
-    return set(expected)
+    if not has_rows:
+        return set(expected)
+    return expected & (enrolled_subject_ids or set())
 
 
 def _has_missing_expected_subject(
     exam_class_id: int,
     student_marks: list,
     expected_subjects_by_class: dict[int, set[int]],
-    student_subject_ids: set[int] | None = None,
+    has_rows: bool | None = None,
+    enrolled_subject_ids: set[int] | None = None,
 ) -> bool:
     """True when any expected subject for the student's exam-year class lacks a
     visible published mark in ``student_marks``.
 
-    When the student has ``StudentSubject`` enrollment rows for the year, only
-    their enrolled subjects are expected (the opt-in gate ``session_roster``
-    uses); students without enrollment rows keep the full class-wide set.
+    Honours the opt-in ``StudentSubject`` rule: students with enrollment rows
+    are expected only in their enrolled subjects; students with no rows keep
+    the full class-wide set. A student whose rows are all dropped has an empty
+    expectation (not the class-wide set).
     """
     expected = _expected_subjects_for_student(
-        exam_class_id, expected_subjects_by_class, student_subject_ids
+        exam_class_id, expected_subjects_by_class, has_rows, enrolled_subject_ids
     )
     if not expected:
         return False
@@ -1346,7 +1386,7 @@ def _build_student_results_for_exam(
     visible published mark. The expectation honours per-student
     ``StudentSubject`` enrollment when present.
     """
-    from common.models import Mark, Subject as SubjectModel, StudentSubject
+    from common.models import Mark, Subject as SubjectModel
 
     session_ids = {s.session_id for s in sessions}
     subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
@@ -1354,15 +1394,9 @@ def _build_student_results_for_exam(
     student_ids = [s.student_id for s in students]
 
     # Bulk-load StudentSubject enrollment for the exam's year (opt-in gate).
-    enrollment_by_student: dict[int, set[int]] = {}
-    if student_ids and expected_subjects_by_class:
-        for ss in db.query(StudentSubject.student_id, StudentSubject.subject_id, StudentSubject.state).filter(
-            StudentSubject.student_id.in_(student_ids),
-            StudentSubject.academic_year_id == exam.year_id,
-        ).all():
-            enrolled_subjects = enrollment_by_student.setdefault(ss.student_id, set())
-            if ss.state == "enrolled":
-                enrolled_subjects.add(ss.subject_id)
+    # Tracks both "has any rows" and "enrolled subject ids" so that students
+    # with only dropped rows are distinguished from students with no rows.
+    enrollment_by_student = _load_enrollment_by_student(db, exam, student_ids)
 
     # Get all published marks for these students in these sessions
     marks_q = db.query(Mark).filter(
@@ -1407,13 +1441,14 @@ def _build_student_results_for_exam(
         # Determine result status: check for missing expected subjects.
         # Skip the expected-subject check when subject_id is set (subject-level
         # completeness is in summary).
-        student_enrolled_subjects = enrollment_by_student.get(student.student_id)
+        student_enrollment = enrollment_by_student.get(student.student_id)
         if not student_marks:
             status = "missing"
         elif summary["incomplete"] or (
             subject_id is None and expected_subjects_by_class and _has_missing_expected_subject(
                 exam_class_id, student_marks, expected_subjects_by_class,
-                student_enrolled_subjects,
+                student_enrollment[0] if student_enrollment else False,
+                student_enrollment[1] if student_enrollment else set(),
             )
         ):
             status = "incomplete"
@@ -1513,12 +1548,18 @@ def exam_results_overview(db: Session, school_id: int, exam) -> dict:
     # Expected subject set per class: the subjects of that class's sessions
     expected_subjects_by_class = _expected_subjects_by_class(db, exam, sessions)
     
+    # Bulk-load StudentSubject enrollment for the opt-in gate (same rule as
+    # listing/detail): students with rows are expected only in enrolled
+    # subjects; students with no rows keep the full class-wide set.
+    enrollment_by_student = _load_enrollment_by_student(
+        db, exam, [s.student_id for s in students]
+    )
+    
     results_published = 0
     incomplete_results = 0
     percentages = []
     
-    for student_row in students:
-        student = student_row
+    for student in students:
         student_marks = marks_by_student.get(student.student_id, [])
         exam_class_id = student_class_map.get(student.student_id, student.class_id)
         
@@ -1526,8 +1567,11 @@ def exam_results_overview(db: Session, school_id: int, exam) -> dict:
             continue  # missing, not counted in published/incomplete
         
         summary = _summarize_marks_rows(student_marks)
+        student_enrollment = enrollment_by_student.get(student.student_id)
         if summary["incomplete"] or _has_missing_expected_subject(
-            exam_class_id, student_marks, expected_subjects_by_class
+            exam_class_id, student_marks, expected_subjects_by_class,
+            student_enrollment[0] if student_enrollment else False,
+            student_enrollment[1] if student_enrollment else set(),
         ):
             incomplete_results += 1
         else:
@@ -1660,9 +1704,22 @@ def exam_results_student_detail(db: Session, school_id: int, exam, student_id: i
         })
     
     # Also include subjects with no marks (missing) — only from the student's class
+    # and only subjects the student is expected to have been marked in (honours
+    # the StudentSubject opt-in gate: students with rows are expected only in
+    # enrolled subjects; students with no rows keep the full class-wide set).
     session_subject_ids = set(session_subject_map.values())
     marked_subject_ids = {m.subject_id for m in marks}
-    missing_subject_ids = session_subject_ids - marked_subject_ids
+    enrollment_by_student = _load_enrollment_by_student(db, exam, [student_id])
+    enrollment = enrollment_by_student.get(student_id)
+    has_rows = enrollment[0] if enrollment else False
+    enrolled_subject_ids = enrollment[1] if enrollment else set()
+    if has_rows:
+        # Narrow the expected set to the intersection with enrolled subjects.
+        expected_subject_ids = session_subject_ids & enrolled_subject_ids
+    else:
+        # No StudentSubject rows — expect all class subjects.
+        expected_subject_ids = set(session_subject_ids)
+    missing_subject_ids = expected_subject_ids - marked_subject_ids
     
     for subj_id in missing_subject_ids:
         subjects.append({

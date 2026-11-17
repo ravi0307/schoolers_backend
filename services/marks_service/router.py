@@ -16,17 +16,18 @@ from urllib.parse import quote
 def _sanitize_filename(name: str) -> str:
     """Strip characters that break ``Content-Disposition`` headers.
 
-    Removes control characters (including embedded line breaks), backslashes,
-    and double quotes. Whitespace other than spaces is replaced with spaces so
-    the ASCII fallback stays safe.
+    Removes C0 controls (0x00-0x1F), C1 controls (0x80-0x9F including
+    embedded line breaks), backslashes, and double quotes. Whitespace other
+    than spaces is replaced with spaces so the ASCII fallback stays safe.
     """
     cleaned = []
     for ch in name:
+        code = ord(ch)
         if ch == "\\":
             continue
         if ch == '"':
             continue
-        if ord(ch) < 0x20 or ord(ch) == 0x7f:
+        if code < 0x20 or code == 0x7f or (0x80 <= code <= 0x9f):
             continue
         if ch.isspace():
             cleaned.append(" ")
