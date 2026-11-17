@@ -185,6 +185,51 @@ class MarksResultsTests(unittest.TestCase):
         self.db.commit()
         check(0, 0, set(), None)
 
+    def test_report_card_cohort_filters_exam_year_subject_enrollment(self):
+        self._publish(1, 1, score=40)
+        self._publish(1, 2, score=30)
+        self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
+        self.db.add(ExaminationSession(
+            session_id=4, exam_id=1, class_id=1, subject_id=4,
+            date=date(2026, 12, 18), start_time=time(9, 0),
+            end_time=time(12, 0), max_marks=100, status="completed"))
+        for student_id, science_score in ((1, 10), (2, 100)):
+            self.db.add(Mark(
+                student_id=student_id, subject_id=4, examination_session_id=4,
+                score=science_score, max_marks=100, assessment_status="present",
+                workflow_status="published", is_withheld=False))
+            # Rows from another year must preserve the all-subject fallback.
+            self.db.add(StudentSubject(student_id=student_id, subject_id=3,
+                                       academic_year_id=2, state="enrolled"))
+        self.db.commit()
+
+        def check(percentage, average, highest, rank):
+            card = repo.exam_results_report_card(self.db, 1, self.exam1, 1)
+            self.assertEqual(card["overall"]["percentage"], percentage)
+            self.assertEqual(card["class_average"], average)
+            self.assertEqual(card["highest_in_class"], highest)
+            self.assertEqual(card["rank"], rank)
+            self.assertEqual(card["total_students_in_class"], 2)
+
+        check(33.33, 60.0, 86.67, 2)
+        for student_id in (1, 2):
+            self.db.add_all([
+                StudentSubject(student_id=student_id, subject_id=3,
+                               academic_year_id=1, state="enrolled"),
+                StudentSubject(student_id=student_id, subject_id=4,
+                               academic_year_id=1, state="dropped"),
+            ])
+        self.db.commit()
+        # Maths alone yields 80% and 60%; dropped Science reverses their order
+        # if it leaks into the cohort calculation.
+        check(80.0, 70.0, 80.0, 1)
+
+        # A peer with only dropped rows contributes no percentage.
+        self.db.query(StudentSubject).filter_by(
+            student_id=2, academic_year_id=1).update({"state": "dropped"})
+        self.db.commit()
+        check(80.0, 80.0, 80.0, 1)
+
     def test_listing_enrollment_states_and_student_loader_contract(self):
         self._publish(1, 1, score=42)
         self.db.add(Subject(subject_id=4, school_id=1, name="Science"))

@@ -2080,6 +2080,9 @@ def exam_results_report_card(db: Session, school_id: int, exam, student_id: int)
     cohort_student_ids.add(detail["student_id"])
     
     # Calculate percentages for all students in cohort
+    enrollment_by_student = _load_enrollment_by_student(
+        db, exam, list(cohort_student_ids)
+    )
     class_percentages = []
     
     for stu_id in cohort_student_ids:
@@ -2090,6 +2093,13 @@ def exam_results_report_card(db: Session, school_id: int, exam, student_id: int)
             Mark.is_withheld.is_(False),
         ).all()
         
+        student_enrollment = enrollment_by_student.get(stu_id)
+        if student_enrollment and student_enrollment[0]:
+            marks = [
+                mark for mark in marks
+                if mark.subject_id in student_enrollment[1]
+            ]
+
         if marks:
             summary = _summarize_marks_rows(marks)
             if summary["percentage"] is not None:
