@@ -13,10 +13,32 @@ import repository as repo
 from urllib.parse import quote
 
 
+def _sanitize_filename(name: str) -> str:
+    """Strip characters that break ``Content-Disposition`` headers.
+
+    Removes control characters (including embedded line breaks), backslashes,
+    and double quotes. Whitespace other than spaces is replaced with spaces so
+    the ASCII fallback stays safe.
+    """
+    cleaned = []
+    for ch in name:
+        if ch == "\\":
+            continue
+        if ch == '"':
+            continue
+        if ord(ch) < 0x20 or ord(ch) == 0x7f:
+            continue
+        if ch.isspace():
+            cleaned.append(" ")
+        else:
+            cleaned.append(ch)
+    return "".join(cleaned)
+
+
 def _content_disposition(kind: str, name: str, suffix: str) -> str:
-    base = f"{name.replace(' ', '_')}_{suffix}"
+    base = f"{_sanitize_filename(name).replace(' ', '_')}_{suffix}"
     ascii_name = base.encode("ascii", "ignore").decode().replace('"', "") or "download"
-    return f'{kind}; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(base)}'
+    return f'{kind}; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(base, safe="")}'
 from schemas import (
     MarkUpsert, MarkRead, SessionMarkCreate, SessionMarkUpdate,
     WithholdPayload, UnwithholdPayload, CorrectMarkPayload, MarkReadV2,
