@@ -189,3 +189,136 @@ class CorrectionRead(BaseModel):
     approved_by: int | None = None
     approved_by_name: str | None = None
     approved_at: datetime | None = None
+
+
+# ---- Exam Results Dashboard (Phase 7) ----
+
+class ExamResultsOverviewRead(BaseModel):
+    """KPI overview for an examination."""
+    exam_id: int
+    exam_name: str
+    exam_status: str
+    total_students: int
+    results_published: int
+    incomplete_results: int
+    class_average: float | None = None
+    highest_score: float | None = None
+
+
+class ExamResultsListingParams(BaseModel):
+    """Query params for paginated, filtered, sorted student results."""
+    page: int = Field(default=1, ge=1)
+    page_size: int = Field(default=20, ge=1, le=100)
+    sort_by: str = Field(default="admission_no")
+    sort_order: str = Field(default="asc", pattern="^(asc|desc)$")
+    class_id: int | None = None
+    subject_id: int | None = None
+    search: str | None = None
+    result_status: str | None = None  # "published", "incomplete", "missing"
+
+
+class ExamResultsStudentRow(BaseModel):
+    """One student row in the results listing."""
+    student_id: int
+    admission_no: str
+    name: str
+    class_id: int
+    class_name: str
+    marks_obtained: int | None = None
+    maximum_marks: int | None = None
+    percentage: float | None = None
+    grade: str | None = None
+    result_status: str  # "published", "incomplete", "missing"
+    is_withheld: bool = False
+
+
+class ExamResultsListingRead(BaseModel):
+    """Paginated student results for an examination."""
+    exam_id: int
+    exam_name: str
+    exam_status: str
+    items: list[ExamResultsStudentRow]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class SubjectWiseResult(BaseModel):
+    """Subject-wise breakdown for a student."""
+    subject_id: int
+    subject_name: str
+    max_marks: int | None = None
+    score: int | None = None
+    percentage: float | None = None
+    grade: str | None = None
+    assessment_status: str
+    workflow_status: str
+    is_withheld: bool
+
+
+class ExamResultsStudentDetailRead(BaseModel):
+    """Individual student result with subject-wise breakdown and summary."""
+    exam_id: int
+    exam_name: str
+    exam_status: str
+    student_id: int
+    admission_no: str
+    name: str
+    class_id: int
+    class_name: str
+    subjects: list[SubjectWiseResult]
+    overall: dict  # obtained, possible, percentage, grade, incomplete, subjects_counted, subjects_total
+    remarks: str | None = None
+
+
+class ExamResultsHistoryItem(BaseModel):
+    """One historical examination result for a student."""
+    exam_id: int
+    exam_name: str
+    exam_status: str
+    academic_year: str
+    period: str | None = None
+    overall_percentage: float | None = None
+    overall_grade: str | None = None
+    result_status: str
+
+
+class ExamResultsHistoryRead(BaseModel):
+    """Historical results for a student across examinations."""
+    student_id: int
+    admission_no: str
+    name: str
+    class_id: int
+    class_name: str
+    history: list[ExamResultsHistoryItem]
+
+
+class ExamResultsExportParams(BaseModel):
+    """Export parameters."""
+    format: str = Field(default="csv", pattern="^(csv|excel|pdf)$")
+    class_id: int | None = None
+    subject_id: int | None = None
+    result_status: str | None = None
+    search: str | None = None
+
+
+class ReportCardRead(BaseModel):
+    """Report card data for printing."""
+    exam_id: int
+    exam_name: str
+    exam_status: str
+    academic_year: str
+    period: str | None = None
+    student_id: int
+    admission_no: str
+    name: str
+    class_id: int
+    class_name: str
+    subjects: list[SubjectWiseResult]
+    overall: dict
+    remarks: str | None = None
+    class_average: float | None = None
+    highest_in_class: float | None = None
+    rank: int | None = None
+    total_students_in_class: int | None = None

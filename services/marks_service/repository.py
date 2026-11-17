@@ -1158,3 +1158,657 @@ def session_roster(db: Session, session, exam):
         },
         "last_saved": last_saved,
     }
+
+
+# ---- Exam Results Dashboard (Phase 7) ----
+
+def _get_published_exam_sessions(db: Session, exam_id: int):
+    """Get all published sessions for an examination."""
+    from common.models import ExaminationSession as SessionModel
+    return db.query(SessionModel).filter(
+        SessionModel.exam_id == exam_id
+    ).all()
+
+
+def _get_class_students(db: Session, school_id: int, exam, class_id: int | None = None):
+    """Get students enrolled in the exam's academic year, optionally filtered by class."""
+    from common.models import ClassEnrollment, SchoolClass, Student
+    
+    # Use ClassEnrollment to get historical class membership
+    enrollments = db.query(ClassEnrollment.student_id, ClassEnrollment.class_id).filter(
+        ClassEnrollment.academic_year_id == exam.year_id,
+        ClassEnrollment.status.in_(["enrolled", "promoted", "retained", "new"]),
+    )
+    if class_id is not None:
+        enrollments = enrollments.filter(ClassEnrollment.class_id == class_id)
+    enrolled_student_ids = {e.student_id for e in enrollments.all()}
+    
+    if enrolled_student_ids:
+        students_q = db.query(Student, SchoolClass).join(
+            SchoolClass, Student.class_id == SchoolClass.class_id
+        ).filter(
+            Student.student_id.in_(enrolled_student_ids),
+            Student.is_active.is_(True),
+            Student.school_id == school_id,
+        ).order_by(Student.admission_no)
+    else:
+        # Legacy fallback
+        students_q = db.query(Student, SchoolClass).join(
+            SchoolClass, Student.class_id == SchoolClass.class_id
+        ).filter(
+            Student.is_active.is_(True),
+            Student.school_id == school_id,
+        )
+        if class_id is not None:
+            students_q = students_q.filter(Student.class_id == class_id)
+        students_q = students_q.order_by(Student.admission_no)
+    
+    return students_q.all()
+
+
+def _build_student_results_for_exam(
+    db: Session, school_id: int, exam, students: list, sessions: list,
+    subject_id: int | None = None, search: str | None = None,
+    result_status: str | None = None
+) -> list[dict]:
+    """Build student result rows for the listing."""
+    from common.models import Mark, Subject as SubjectModel
+    
+    session_ids = {s.session_id for s in sessions}
+    subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
+    
+    # Get all published marks for these students in these sessions
+    marks_q = db.query(Mark).filter(
+        Mark.student_id.in_([s.Student.student_id for s in students]),
+        Mark.examination_session_id.in_(session_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    )
+    if subject_id is not None:
+        marks_q = marks_q.filter(Mark.subject_id == subject_id)
+    marks = marks_q.all()
+    
+    # Group marks by student
+    marks_by_student = {}
+    for mark in marks:
+        marks_by_student.setdefault(mark.student_id, []).append(mark)
+    
+    results = []
+    for student_row in students:
+        student = student_row.Student
+        cls = student_row.SchoolClass
+        
+        student_marks = marks_by_student.get(student.student_id, [])
+        
+        # Filter by subject if specified
+        if subject_id is not None:
+            student_marks = [m for m in student_marks if m.subject_id == subject_id]
+        
+        # Calculate summary
+        summary = _summarize_marks_rows(student_marks)
+        
+        # Determine result status
+        if not student_marks:
+            status = "missing"
+        elif summary["incomplete"]:
+            status = "incomplete"
+        else:
+            status = "published"
+        
+        # Apply result_status filter
+        if result_status and status != result_status:
+            continue
+        
+        # Apply search filter
+        if search:
+            search_lower = search.lower()
+            if (search_lower not in (student.name or "").lower() and
+                search_lower not in (student.admission_no or "").lower()):
+                continue
+        
+        # Resolve grade from percentage using exam's grade scale
+        grade = None
+        if summary["percentage"] is not None and exam.grade_scale_id is not None:
+            grade_obj = _grade_for_percentage(db, exam.grade_scale_id, summary["percentage"])
+            if grade_obj:
+                grade = grade_obj["label"]
+        
+        results.append({
+            "student_id": student.student_id,
+            "admission_no": student.admission_no,
+            "name": student.name,
+            "class_id": student.class_id,
+            "class_name": cls.name,
+            "marks_obtained": summary["obtained"] if summary["obtained"] > 0 else None,
+            "maximum_marks": summary["possible"] if summary["possible"] > 0 else None,
+            "percentage": summary["percentage"],
+            "grade": grade,
+            "result_status": status,
+            "is_withheld": False,  # Already filtered out
+        })
+    
+    return results
+
+
+def _sort_results(results: list[dict], sort_by: str, sort_order: str) -> list[dict]:
+    """Sort results by the given field and order."""
+    reverse = sort_order == "desc"
+    
+    # Map frontend sort fields to actual keys
+    sort_key_map = {
+        "admission_no": "admission_no",
+        "name": "name",
+        "class_name": "class_name",
+        "marks_obtained": "marks_obtained",
+        "maximum_marks": "maximum_marks",
+        "percentage": "percentage",
+        "grade": "grade",
+        "result_status": "result_status",
+    }
+    
+    key = sort_key_map.get(sort_by, "admission_no")
+    
+    def sort_key(item):
+        val = item.get(key)
+        # Handle None values - put them at the end
+        if val is None:
+            return (1, "") if not reverse else (0, "")
+        return (0, val)
+    
+    return sorted(results, key=sort_key, reverse=reverse)
+
+
+def exam_results_overview(db: Session, school_id: int, exam) -> dict:
+    """Get KPI overview for an examination."""
+    sessions = _get_published_exam_sessions(db, exam.exam_id)
+    session_ids = {s.session_id for s in sessions}
+    
+    # Get all students in the exam's academic year
+    students = _get_class_students(db, school_id, exam)
+    total_students = len(students)
+    
+    # Get published marks
+    from common.models import Mark
+    marks = db.query(Mark).filter(
+        Mark.examination_session_id.in_(session_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    ).all()
+    
+    # Group by student
+    marks_by_student = {}
+    for mark in marks:
+        marks_by_student.setdefault(mark.student_id, []).append(mark)
+    
+    results_published = 0
+    incomplete_results = 0
+    percentages = []
+    
+    for student_row in students:
+        student = student_row.Student
+        student_marks = marks_by_student.get(student.student_id, [])
+        
+        if not student_marks:
+            continue  # missing, not counted in published/incomplete
+        
+        summary = _summarize_marks_rows(student_marks)
+        if summary["incomplete"]:
+            incomplete_results += 1
+        else:
+            results_published += 1
+        
+        if summary["percentage"] is not None:
+            percentages.append(summary["percentage"])
+    
+    class_average = round(sum(percentages) / len(percentages), 2) if percentages else None
+    highest_score = round(max(percentages), 2) if percentages else None
+    
+    return {
+        "exam_id": exam.exam_id,
+        "exam_name": exam.name,
+        "exam_status": exam.status,
+        "total_students": total_students,
+        "results_published": results_published,
+        "incomplete_results": incomplete_results,
+        "class_average": class_average,
+        "highest_score": highest_score,
+    }
+
+
+def exam_results_listing(
+    db: Session, school_id: int, exam,
+    page: int = 1, page_size: int = 20,
+    sort_by: str = "admission_no", sort_order: str = "asc",
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    search: str | None = None,
+    result_status: str | None = None,
+) -> dict:
+    """Get paginated, filtered, sorted student results for an examination."""
+    sessions = _get_published_exam_sessions(db, exam.exam_id)
+    students = _get_class_students(db, school_id, exam, class_id)
+    
+    # Build all results (unpaginated for total count)
+    all_results = _build_student_results_for_exam(
+        db, school_id, exam, students, sessions,
+        subject_id=subject_id, search=search, result_status=result_status
+    )
+    
+    # Sort
+    all_results = _sort_results(all_results, sort_by, sort_order)
+    
+    # Paginate
+    total = len(all_results)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(max(1, page), total_pages)
+    start = (page - 1) * page_size
+    end = start + page_size
+    items = all_results[start:end]
+    
+    return {
+        "exam_id": exam.exam_id,
+        "exam_name": exam.name,
+        "exam_status": exam.status,
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+    }
+
+
+def exam_results_student_detail(db: Session, school_id: int, exam, student_id: int) -> dict | None:
+    """Get individual student result with subject-wise breakdown."""
+    from common.models import Student, SchoolClass, Mark, Subject as SubjectModel
+    
+    # Get student
+    student_row = db.query(Student, SchoolClass).join(
+        SchoolClass, Student.class_id == SchoolClass.class_id
+    ).filter(
+        Student.student_id == student_id,
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    ).first()
+    
+    if not student_row:
+        return None
+    
+    student, cls = student_row
+    
+    # Get sessions
+    sessions = _get_published_exam_sessions(db, exam.exam_id)
+    session_ids = {s.session_id for s in sessions}
+    
+    # Get all published marks for this student in these sessions
+    marks = db.query(Mark).filter(
+        Mark.student_id == student_id,
+        Mark.examination_session_id.in_(session_ids),
+        Mark.workflow_status == "published",
+        Mark.is_withheld.is_(False),
+    ).all()
+    
+    # Build subject-wise results
+    subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
+    session_subject_map = {s.session_id: s.subject_id for s in sessions}
+    
+    subjects = []
+    for mark in marks:
+        subject_id = mark.subject_id
+        grade = _resolve_row_grade(db, exam, mark)
+        subjects.append({
+            "subject_id": subject_id,
+            "subject_name": subject_names.get(subject_id, f"Subject #{subject_id}"),
+            "max_marks": mark.max_marks,
+            "score": mark.score,
+            "percentage": round(mark.score / mark.max_marks * 100, 2) if mark.score is not None and mark.max_marks else None,
+            "grade": grade["label"] if grade else None,
+            "assessment_status": mark.assessment_status,
+            "workflow_status": mark.workflow_status,
+            "is_withheld": mark.is_withheld,
+        })
+    
+    # Also include subjects with no marks (missing)
+    session_subject_ids = set(session_subject_map.values())
+    marked_subject_ids = {m.subject_id for m in marks}
+    missing_subject_ids = session_subject_ids - marked_subject_ids
+    
+    for subj_id in missing_subject_ids:
+        subjects.append({
+            "subject_id": subj_id,
+            "subject_name": subject_names.get(subj_id, f"Subject #{subj_id}"),
+            "max_marks": None,
+            "score": None,
+            "percentage": None,
+            "grade": None,
+            "assessment_status": "missing",
+            "workflow_status": "none",
+            "is_withheld": False,
+        })
+    
+    # Sort subjects by name
+    subjects.sort(key=lambda x: x["subject_name"])
+    
+    # Calculate overall
+    summary = _summarize_marks_rows(marks)
+    grade = None
+    if summary["percentage"] is not None and exam.grade_scale_id is not None:
+        grade_obj = _grade_for_percentage(db, exam.grade_scale_id, summary["percentage"])
+        if grade_obj:
+            grade = grade_obj["label"]
+    
+    overall = {
+        "obtained": summary["obtained"],
+        "possible": summary["possible"],
+        "percentage": summary["percentage"],
+        "grade": grade,
+        "incomplete": summary["incomplete"],
+        "subjects_counted": summary["subjects_counted"],
+        "subjects_total": summary["subjects_total"],
+    }
+    
+    return {
+        "exam_id": exam.exam_id,
+        "exam_name": exam.name,
+        "exam_status": exam.status,
+        "student_id": student.student_id,
+        "admission_no": student.admission_no,
+        "name": student.name,
+        "class_id": student.class_id,
+        "class_name": cls.name,
+        "subjects": subjects,
+        "overall": overall,
+        "remarks": None,  # Could be added from a remarks field later
+    }
+
+
+def exam_results_history(db: Session, school_id: int, student_id: int) -> dict | None:
+    """Get historical examination results for a student."""
+    from common.models import Student, SchoolClass, Examination as ExamModel, ExaminationSession as SessionModel, Mark
+    
+    # Get student
+    student_row = db.query(Student, SchoolClass).join(
+        SchoolClass, Student.class_id == SchoolClass.class_id
+    ).filter(
+        Student.student_id == student_id,
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    ).first()
+    
+    if not student_row:
+        return None
+    
+    student, cls = student_row
+    
+    # Get all published examinations for this school
+    exams = db.query(ExamModel).filter(
+        ExamModel.school_id == school_id,
+        ExamModel.status == "published",
+    ).order_by(ExamModel.year_id.desc(), ExamModel.start_date.desc()).all()
+    
+    history = []
+    for exam in exams:
+        sessions = db.query(SessionModel).filter(SessionModel.exam_id == exam.exam_id).all()
+        session_ids = {s.session_id for s in sessions}
+        
+        marks = db.query(Mark).filter(
+            Mark.student_id == student_id,
+            Mark.examination_session_id.in_(session_ids),
+            Mark.workflow_status == "published",
+            Mark.is_withheld.is_(False),
+        ).all()
+        
+        if not marks:
+            # Student wasn't in this exam or has no results
+            continue
+        
+        summary = _summarize_marks_rows(marks)
+        grade = None
+        if summary["percentage"] is not None and exam.grade_scale_id is not None:
+            grade_obj = _grade_for_percentage(db, exam.grade_scale_id, summary["percentage"])
+            if grade_obj:
+                grade = grade_obj["label"]
+        
+        # Get academic year and period names
+        from common.models import AcademicYear, AcademicPeriod
+        year = db.query(AcademicYear).filter(AcademicYear.year_id == exam.year_id).first()
+        period = db.query(AcademicPeriod).filter(AcademicPeriod.period_id == exam.period_id).first() if exam.period_id else None
+        
+        result_status = "published" if not summary["incomplete"] else "incomplete"
+        
+        history.append({
+            "exam_id": exam.exam_id,
+            "exam_name": exam.name,
+            "exam_status": exam.status,
+            "academic_year": year.name if year else f"Year #{exam.year_id}",
+            "period": period.name if period else None,
+            "overall_percentage": summary["percentage"],
+            "overall_grade": grade,
+            "result_status": result_status,
+        })
+    
+    return {
+        "student_id": student.student_id,
+        "admission_no": student.admission_no,
+        "name": student.name,
+        "class_id": student.class_id,
+        "class_name": cls.name,
+        "history": history,
+    }
+
+
+def exam_results_export(
+    db: Session, school_id: int, exam,
+    format: str = "csv",
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    result_status: str | None = None,
+    search: str | None = None,
+) -> str | bytes:
+    """Export examination results in CSV, Excel, or PDF format."""
+    sessions = _get_published_exam_sessions(db, exam.exam_id)
+    students = _get_class_students(db, school_id, exam, class_id)
+    
+    all_results = _build_student_results_for_exam(
+        db, school_id, exam, students, sessions,
+        subject_id=subject_id, search=search, result_status=result_status
+    )
+    
+    if format == "csv":
+        import csv
+        from io import StringIO
+        output = StringIO()
+        writer = csv.writer(output)
+        writer.writerow([
+            "Student ID", "Admission No", "Name", "Class",
+            "Marks Obtained", "Maximum Marks", "Percentage", "Grade", "Result Status"
+        ])
+        for row in all_results:
+            writer.writerow([
+                row["student_id"],
+                row["admission_no"],
+                row["name"],
+                row["class_name"],
+                row["marks_obtained"] or "",
+                row["maximum_marks"] or "",
+                f"{row['percentage']:.2f}" if row["percentage"] is not None else "",
+                row["grade"] or "",
+                row["result_status"],
+            ])
+        return output.getvalue()
+    
+    elif format == "excel":
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, Alignment, Border, Side
+        from io import BytesIO
+        
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Exam Results"
+        
+        headers = [
+            "Student ID", "Admission No", "Name", "Class",
+            "Marks Obtained", "Maximum Marks", "Percentage", "Grade", "Result Status"
+        ]
+        
+        header_font = Font(bold=True)
+        thin_border = Border(
+            left=Side(style='thin'),
+            right=Side(style='thin'),
+            top=Side(style='thin'),
+            bottom=Side(style='thin')
+        )
+        
+        for col, header in enumerate(headers, 1):
+            cell = ws.cell(row=1, column=col, value=header)
+            cell.font = header_font
+            cell.border = thin_border
+            cell.alignment = Alignment(horizontal='center')
+        
+        for row_idx, row in enumerate(all_results, 2):
+            data = [
+                row["student_id"],
+                row["admission_no"],
+                row["name"],
+                row["class_name"],
+                row["marks_obtained"],
+                row["maximum_marks"],
+                round(row["percentage"], 2) if row["percentage"] is not None else None,
+                row["grade"],
+                row["result_status"],
+            ]
+            for col_idx, value in enumerate(data, 1):
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                cell.border = thin_border
+                if col_idx in (5, 6, 7):
+                    cell.alignment = Alignment(horizontal='center')
+        
+        # Auto-fit columns
+        for col in ws.columns:
+            max_length = 0
+            column = col[0].column_letter
+            for cell in col:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 30)
+            ws.column_dimensions[column].width = adjusted_width
+        
+        output = BytesIO()
+        wb.save(output)
+        return output.getvalue()
+    
+    elif format == "pdf":
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib import colors
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+        from reportlab.lib.units import inch
+        from io import BytesIO
+        
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=landscape(A4), rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=30)
+        elements = []
+        styles = getSampleStyleSheet()
+        
+        # Title
+        title = Paragraph(f"{exam.name} - Results", styles['Title'])
+        elements.append(title)
+        elements.append(Spacer(1, 12))
+        
+        # Table data
+        data = [["Student ID", "Admission No", "Name", "Class", "Marks Obtained", "Maximum Marks", "Percentage", "Grade", "Result Status"]]
+        for row in all_results:
+            data.append([
+                str(row["student_id"]),
+                row["admission_no"],
+                row["name"],
+                row["class_name"],
+                str(row["marks_obtained"]) if row["marks_obtained"] is not None else "",
+                str(row["maximum_marks"]) if row["maximum_marks"] is not None else "",
+                f"{row['percentage']:.2f}" if row["percentage"] is not None else "",
+                row["grade"] or "",
+                row["result_status"],
+            ])
+        
+        table = Table(data, repeatRows=1)
+        table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#104863')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+            ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.white),
+            ('TEXTCOLOR', (0, 1), (-1, -1), colors.black),
+            ('FONTNAME', (0, 1), (-1, -1), 'Helvetica'),
+            ('FONTSIZE', (0, 1), (-1, -1), 9),
+            ('ALIGN', (0, 1), (-1, -1), 'CENTER'),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f4f9fa')]),
+        ]))
+        
+        elements.append(table)
+        doc.build(elements)
+        return buffer.getvalue()
+    
+    else:
+        raise ValueError(f"Unsupported export format: {format}")
+
+
+def exam_results_report_card(db: Session, school_id: int, exam, student_id: int) -> dict | None:
+    """Get report card data for a student."""
+    detail = exam_results_student_detail(db, school_id, exam, student_id)
+    if not detail:
+        return None
+    
+    # Calculate class rank and stats
+    sessions = _get_published_exam_sessions(db, exam.exam_id)
+    session_ids = {s.session_id for s in sessions}
+    
+    # Get all students in the same class
+    from common.models import Student, Mark
+    class_students = db.query(Student).filter(
+        Student.class_id == detail["class_id"],
+        Student.is_active.is_(True),
+        Student.school_id == school_id,
+    ).all()
+    
+    # Calculate percentages for all students in class
+    class_percentages = []
+    student_percentages = {}
+    
+    for stu in class_students:
+        marks = db.query(Mark).filter(
+            Mark.student_id == stu.student_id,
+            Mark.examination_session_id.in_(session_ids),
+            Mark.workflow_status == "published",
+            Mark.is_withheld.is_(False),
+        ).all()
+        
+        if marks:
+            summary = _summarize_marks_rows(marks)
+            if summary["percentage"] is not None:
+                student_percentages[stu.student_id] = summary["percentage"]
+                class_percentages.append(summary["percentage"])
+    
+    class_average = round(sum(class_percentages) / len(class_percentages), 2) if class_percentages else None
+    highest_in_class = round(max(class_percentages), 2) if class_percentages else None
+    
+    # Calculate rank
+    student_pct = detail["overall"]["percentage"]
+    rank = None
+    if student_pct is not None:
+        sorted_pcts = sorted(class_percentages, reverse=True)
+        rank = sorted_pcts.index(student_pct) + 1
+    
+    return {
+        **detail,
+        "academic_year": "",  # Will be filled by caller
+        "period": None,
+        "class_average": class_average,
+        "highest_in_class": highest_in_class,
+        "rank": rank,
+        "total_students_in_class": len(class_students),
+    }
