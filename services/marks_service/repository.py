@@ -1561,13 +1561,18 @@ def exam_results_overview(db: Session, school_id: int, exam) -> dict:
     
     for student in students:
         student_marks = marks_by_student.get(student.student_id, [])
+        student_enrollment = enrollment_by_student.get(student.student_id)
+        if student_enrollment and student_enrollment[0]:
+            student_marks = [
+                mark for mark in student_marks
+                if mark.subject_id in student_enrollment[1]
+            ]
         exam_class_id = student_class_map.get(student.student_id, student.class_id)
         
         if not student_marks:
             continue  # missing, not counted in published/incomplete
         
         summary = _summarize_marks_rows(student_marks)
-        student_enrollment = enrollment_by_student.get(student.student_id)
         if summary["incomplete"] or _has_missing_expected_subject(
             exam_class_id, student_marks, expected_subjects_by_class,
             student_enrollment[0] if student_enrollment else False,
@@ -1683,6 +1688,13 @@ def exam_results_student_detail(db: Session, school_id: int, exam, student_id: i
         Mark.is_withheld.is_(False),
     ).all()
     
+    enrollment_by_student = _load_enrollment_by_student(db, exam, [student_id])
+    enrollment = enrollment_by_student.get(student_id)
+    has_rows = enrollment[0] if enrollment else False
+    enrolled_subject_ids = enrollment[1] if enrollment else set()
+    if has_rows:
+        marks = [mark for mark in marks if mark.subject_id in enrolled_subject_ids]
+
     # Build subject-wise results
     subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
     session_subject_map = {s.session_id: s.subject_id for s in sessions}
@@ -1709,10 +1721,6 @@ def exam_results_student_detail(db: Session, school_id: int, exam, student_id: i
     # enrolled subjects; students with no rows keep the full class-wide set).
     session_subject_ids = set(session_subject_map.values())
     marked_subject_ids = {m.subject_id for m in marks}
-    enrollment_by_student = _load_enrollment_by_student(db, exam, [student_id])
-    enrollment = enrollment_by_student.get(student_id)
-    has_rows = enrollment[0] if enrollment else False
-    enrolled_subject_ids = enrollment[1] if enrollment else set()
     if has_rows:
         # Narrow the expected set to the intersection with enrolled subjects.
         expected_subject_ids = session_subject_ids & enrolled_subject_ids

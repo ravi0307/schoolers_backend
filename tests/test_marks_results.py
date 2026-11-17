@@ -135,6 +135,56 @@ class MarksResultsTests(unittest.TestCase):
         repo.publish_session_marks(self.db, session)
         return mark
 
+    def test_overview_and_detail_filter_marks_by_year_enrollment(self):
+        self._publish(1, 1, score=40)
+        self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
+        self.db.add(ExaminationSession(
+            session_id=4, exam_id=1, class_id=1, subject_id=4,
+            date=date(2026, 12, 18), start_time=time(9, 0),
+            end_time=time(12, 0), max_marks=100, status="completed"))
+        self.db.add(Mark(
+            student_id=1, subject_id=4, examination_session_id=4,
+            score=10, max_marks=100, assessment_status="present",
+            workflow_status="published", is_withheld=False))
+        # Another year's enrollment must not disable the legacy fallback.
+        self.db.add(StudentSubject(student_id=1, subject_id=3,
+                                   academic_year_id=2, state="enrolled"))
+        self.db.commit()
+
+        def check(expected_obtained, expected_possible, expected_subjects, percentage):
+            detail = repo.exam_results_student_detail(self.db, 1, self.exam1, 1)
+            overall = detail["overall"]
+            self.assertEqual(overall["obtained"], expected_obtained)
+            self.assertEqual(overall["possible"], expected_possible)
+            self.assertEqual(overall["percentage"], percentage)
+            self.assertEqual({s["subject_id"] for s in detail["subjects"]}, expected_subjects)
+            overview = repo.exam_results_overview(self.db, 1, self.exam1)
+            self.assertEqual(overview["class_average"], percentage)
+            self.assertEqual(overview["highest_score"], percentage)
+            self.assertEqual(overview["results_published"], int(bool(expected_subjects)))
+            self.assertEqual(overview["incomplete_results"], 0)
+
+        check(50, 150, {3, 4}, 33.33)
+        maths = StudentSubject(student_id=1, subject_id=3,
+                               academic_year_id=1, state="enrolled")
+        self.db.add_all([
+            maths,
+            StudentSubject(student_id=1, subject_id=4,
+                           academic_year_id=1, state="dropped"),
+        ])
+        self.db.commit()
+        check(40, 50, {3}, 80.0)
+
+        # A dropped mark marked missing must not make an enrolled result incomplete.
+        self.db.query(Mark).filter_by(subject_id=4).update(
+            {"assessment_status": "missing", "score": None})
+        self.db.commit()
+        check(40, 50, {3}, 80.0)
+
+        maths.state = "dropped"
+        self.db.commit()
+        check(0, 0, set(), None)
+
     def test_listing_enrollment_states_and_student_loader_contract(self):
         self._publish(1, 1, score=42)
         self.db.add(Subject(subject_id=4, school_id=1, name="Science"))
