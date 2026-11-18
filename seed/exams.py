@@ -248,17 +248,24 @@ def _ensure_type(db: Session, school, summary: Summary) -> ExaminationType:
 
 
 def _ensure_scale(db: Session, school, summary: Summary) -> GradeScale:
-    scale, _ = _get_or_create(
+    scale, created = _get_or_create(
         db, GradeScale,
         key={"school_id": school.school_id, "name": SCALE_NAME, "version": 1},
-        defaults={"is_active": True},
+        defaults={"is_active": True, "description": "Standard letter grades (A+ to F)"},
         summary=summary,
     )
+    # Only a scale inserted by this invocation has authoritative seed provenance.
+    # Existing natural keys may belong to a school, even with the same layout.
     for label, rank, lo, hi in SCALE_LEVELS:
         _get_or_create(
             db, GradeLevel,
             key={"scale_id": scale.scale_id, "label": label},
-            defaults={"rank": rank, "min_score": lo, "max_score": hi},
+            defaults={
+                "rank": rank, "min_score": lo, "max_score": hi,
+                **({"grade_point": {"A": 10, "B": 8}[label],
+                    "remark": {"A": "Outstanding", "B": "Very Good"}[label]}
+                   if created else {}),
+            },
             summary=summary,
         )
     return scale

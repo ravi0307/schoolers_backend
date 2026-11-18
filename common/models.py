@@ -279,6 +279,7 @@ class GradeScale(AuditColumnsMixin, Base):
     scale_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     name = Column(String(60), nullable=False)
+    description = Column(String(120))
     version = Column(Integer, nullable=False, default=1, server_default="1")
     supersedes_id = Column(Integer, ForeignKey("grade_scales.scale_id", ondelete="SET NULL"))
     effective_from = Column(Date)
@@ -297,6 +298,8 @@ class GradeLevel(AuditColumnsMixin, Base):
     min_score = Column(Integer, nullable=True)
     max_score = Column(Integer, nullable=True)
     description = Column(String(255))
+    grade_point = Column(Integer, nullable=True)
+    remark = Column(String(255), nullable=True)
 
     __table_args__ = (UniqueConstraint("scale_id", "label"),)
 
