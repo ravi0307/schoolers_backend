@@ -567,12 +567,14 @@ def _clean_grade_label(value: str) -> str:
 
 class GradeScaleCreate(BaseModel):
     name: str
+    description: str | None = None
 
     _validate_name = field_validator("name")(_clean_scale_name)
 
 
 class GradeScaleUpdate(BaseModel):
     name: str | None = None
+    description: str | None = None
     is_active: bool | None = None
 
     _validate_name = field_validator("name")(_clean_optional_scale_name)
@@ -582,10 +584,12 @@ class GradeScaleRead(BaseModel):
     scale_id: int
     school_id: int
     name: str
+    description: str | None = None
     version: int
     supersedes_id: int | None
     effective_from: date | None
     is_active: bool
+    modified_at: dt.datetime | None = None
 
     class Config:
         from_attributes = True
@@ -597,6 +601,8 @@ class GradeLevelCreate(BaseModel):
     min_score: int | None = None
     max_score: int | None = None
     description: str | None = None
+    grade_point: int | None = None
+    remark: str | None = None
 
     _validate_label = field_validator("label")(_clean_grade_label)
 
@@ -617,6 +623,8 @@ class GradeLevelUpdate(BaseModel):
     min_score: int | None = None
     max_score: int | None = None
     description: str | None = None
+    grade_point: int | None = None
+    remark: str | None = None
 
     _validate_label = field_validator("label")(classmethod(
         lambda cls, v: None if v is None else _clean_grade_label(v)
@@ -631,6 +639,8 @@ class GradeLevelRead(BaseModel):
     min_score: int | None
     max_score: int | None
     description: str | None
+    grade_point: int | None
+    remark: str | None
 
     class Config:
         from_attributes = True

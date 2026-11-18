@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS schoolers.grade_scales (
     scale_id SERIAL PRIMARY KEY,
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     name VARCHAR(60) NOT NULL,
+    description VARCHAR(120),
     version INTEGER NOT NULL DEFAULT 1,
     supersedes_id INTEGER REFERENCES schoolers.grade_scales(scale_id) ON DELETE SET NULL,
     effective_from DATE,
@@ -68,10 +69,34 @@ CREATE TABLE IF NOT EXISTS schoolers.grade_levels (
     min_score INTEGER,
     max_score INTEGER,
     description VARCHAR(255),
+    grade_point INTEGER,
+    remark VARCHAR(255),
     modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT grade_levels_scale_id_label_key UNIQUE (scale_id, label)
 );
+-- Idempotent column additions for pre-existing tables.
+ALTER TABLE IF EXISTS schoolers.grade_scales
+    ADD COLUMN IF NOT EXISTS description VARCHAR(120);
+ALTER TABLE IF EXISTS schoolers.grade_levels
+    ADD COLUMN IF NOT EXISTS grade_point INTEGER;
+ALTER TABLE IF EXISTS schoolers.grade_levels
+    ADD COLUMN IF NOT EXISTS remark VARCHAR(255);
+-- Friendly copy for the seeded scales so the settings list reads like the design.
+UPDATE schoolers.grade_scales
+    SET description = 'Standard letter grades (A+ to F)'
+    WHERE name = 'Alpha' AND (description IS NULL OR description = '');
+UPDATE schoolers.grade_scales
+    SET description = 'Grade points with GPA calculation'
+    WHERE name = 'CGPA' AND (description IS NULL OR description = '');
+-- Demo grade points/remarks for the seeded Alpha levels (only where blank).
+UPDATE schoolers.grade_levels gl
+    SET grade_point = CASE gl.label WHEN 'A' THEN 10 WHEN 'B' THEN 8 ELSE gl.grade_point END,
+        remark = CASE gl.label WHEN 'A' THEN 'Outstanding' WHEN 'B' THEN 'Very Good' ELSE gl.remark END
+    FROM schoolers.grade_scales gs
+    WHERE gl.scale_id = gs.scale_id
+      AND gs.name = 'Alpha'
+      AND gl.grade_point IS NULL;
 CREATE INDEX IF NOT EXISTS idx_grade_levels_scale
     ON schoolers.grade_levels (scale_id);
 
