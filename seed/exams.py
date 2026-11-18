@@ -251,7 +251,7 @@ def _ensure_scale(db: Session, school, summary: Summary) -> GradeScale:
     scale, created = _get_or_create(
         db, GradeScale,
         key={"school_id": school.school_id, "name": SCALE_NAME, "version": 1},
-        defaults={"is_active": True, "description": "Standard letter grades (A+ to F)"},
+        defaults={"is_active": True, "description": "Letter grades A (80–100) and B (60–79)"},
         summary=summary,
     )
     # Only a scale inserted by this invocation has authoritative seed provenance.
