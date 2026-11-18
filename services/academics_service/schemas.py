@@ -567,14 +567,14 @@ def _clean_grade_label(value: str) -> str:
 
 class GradeScaleCreate(BaseModel):
     name: str
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=120)
 
     _validate_name = field_validator("name")(_clean_scale_name)
 
 
 class GradeScaleUpdate(BaseModel):
     name: str | None = None
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=120)
     is_active: bool | None = None
 
     _validate_name = field_validator("name")(_clean_optional_scale_name)
@@ -602,7 +602,7 @@ class GradeLevelCreate(BaseModel):
     max_score: int | None = None
     description: str | None = None
     grade_point: int | None = None
-    remark: str | None = None
+    remark: str | None = Field(default=None, max_length=255)
 
     _validate_label = field_validator("label")(_clean_grade_label)
 
@@ -624,7 +624,7 @@ class GradeLevelUpdate(BaseModel):
     max_score: int | None = None
     description: str | None = None
     grade_point: int | None = None
-    remark: str | None = None
+    remark: str | None = Field(default=None, max_length=255)
 
     _validate_label = field_validator("label")(classmethod(
         lambda cls, v: None if v is None else _clean_grade_label(v)

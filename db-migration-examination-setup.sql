@@ -90,13 +90,15 @@ UPDATE schoolers.grade_scales
     SET description = 'Grade points with GPA calculation'
     WHERE name = 'CGPA' AND (description IS NULL OR description = '');
 -- Demo grade points/remarks for the seeded Alpha levels (only where blank).
-UPDATE schoolers.grade_levels gl
-    SET grade_point = CASE gl.label WHEN 'A' THEN 10 WHEN 'B' THEN 8 ELSE gl.grade_point END,
-        remark = CASE gl.label WHEN 'A' THEN 'Outstanding' WHEN 'B' THEN 'Very Good' ELSE gl.remark END
-    FROM schoolers.grade_scales gs
+UPDATE schoolers.grade_levels AS gl
+    SET grade_point = COALESCE(gl.grade_point, CASE gl.label WHEN 'A' THEN 10 WHEN 'B' THEN 8 END),
+        remark = CASE WHEN gl.remark IS NULL OR gl.remark = ''
+            THEN CASE gl.label WHEN 'A' THEN 'Outstanding' WHEN 'B' THEN 'Very Good' ELSE gl.remark END
+            ELSE gl.remark END
+    FROM schoolers.grade_scales AS gs
     WHERE gl.scale_id = gs.scale_id
       AND gs.name = 'Alpha'
-      AND gl.grade_point IS NULL;
+      AND (gl.grade_point IS NULL OR gl.remark IS NULL OR gl.remark = '');
 CREATE INDEX IF NOT EXISTS idx_grade_levels_scale
     ON schoolers.grade_levels (scale_id);
 
