@@ -82,23 +82,10 @@ ALTER TABLE IF EXISTS schoolers.grade_levels
     ADD COLUMN IF NOT EXISTS grade_point INTEGER;
 ALTER TABLE IF EXISTS schoolers.grade_levels
     ADD COLUMN IF NOT EXISTS remark VARCHAR(255);
--- Friendly copy for the seeded scales so the settings list reads like the design.
-UPDATE schoolers.grade_scales
-    SET description = 'Standard letter grades (A+ to F)'
-    WHERE name = 'Alpha' AND (description IS NULL OR description = '');
-UPDATE schoolers.grade_scales
-    SET description = 'Grade points with GPA calculation'
-    WHERE name = 'CGPA' AND (description IS NULL OR description = '');
--- Demo grade points/remarks for the seeded Alpha levels (only where blank).
-UPDATE schoolers.grade_levels AS gl
-    SET grade_point = COALESCE(gl.grade_point, CASE gl.label WHEN 'A' THEN 10 WHEN 'B' THEN 8 END),
-        remark = CASE WHEN gl.remark IS NULL OR gl.remark = ''
-            THEN CASE gl.label WHEN 'A' THEN 'Outstanding' WHEN 'B' THEN 'Very Good' ELSE gl.remark END
-            ELSE gl.remark END
-    FROM schoolers.grade_scales AS gs
-    WHERE gl.scale_id = gs.scale_id
-      AND gs.name = 'Alpha'
-      AND (gl.grade_point IS NULL OR gl.remark IS NULL OR gl.remark = '');
+-- Seed provenance is not recorded on existing scales. Names, school, version,
+-- and level layouts cannot prove that a row was created by the seed (which
+-- reuses existing natural keys). Do not backfill descriptions or level defaults
+-- here. seed/exams.py supplies them only when it creates a new scale.
 CREATE INDEX IF NOT EXISTS idx_grade_levels_scale
     ON schoolers.grade_levels (scale_id);
 
