@@ -47,15 +47,18 @@ def _attach_reviewer_info(db: Session, leaves: list[LeaveRequest]) -> list[Leave
     """Add response-only reviewer fields from the audit columns.
 
     ``modified_by`` / ``modified_at`` are stamped by the audit layer on the
-    approve/reject update. Historical rows written directly by the seed have
-    no actor, so they stay NULL instead of inventing a reviewer.
+    approve/reject update. While a request is Pending these columns hold the
+    creator and creation time, so we leave reviewer fields NULL until a
+    decision exists. Historical rows written directly by the seed have no
+    actor, so they stay NULL instead of inventing a reviewer.
     """
     actor_ids = {leave.modified_by for leave in leaves if leave.modified_by is not None}
     names = _reviewer_names(db, actor_ids)
     for leave in leaves:
         name = names.get(leave.modified_by) if leave.modified_by is not None else None
-        leave.reviewed_by = name
-        leave.reviewed_at = leave.modified_at if name else None
+        decided = leave.status != "Pending"
+        leave.reviewed_by = name if decided else None
+        leave.reviewed_at = leave.modified_at if name and decided else None
     return leaves
 
 

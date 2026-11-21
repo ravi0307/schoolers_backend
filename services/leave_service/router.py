@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from common.config import settings
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import AppError, NotFoundError
@@ -84,7 +85,7 @@ async def upload_leave_attachment(
     without an Authorization header.
     """
     school = db.query(School).filter(School.school_id == school_id).first()
-    data = await file.read()
+    data = await file.read(settings.UPLOAD_MAX_BYTES + 1)
     try:
         filename = save_document(
             data,

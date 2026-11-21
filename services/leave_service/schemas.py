@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class LeaveRequestCreate(BaseModel):
@@ -8,8 +8,8 @@ class LeaveRequestCreate(BaseModel):
     from_date: date
     to_date: date
     reason: str | None = None
-    leave_type: str | None = None
-    attachment_url: str | None = None
+    leave_type: str | None = Field(default=None, max_length=30)
+    attachment_url: str | None = Field(default=None, max_length=500)
 
 
 class LeaveRequestReview(BaseModel):
