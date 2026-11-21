@@ -14,8 +14,8 @@ from common.exception_handlers import register_exception_handlers
 from router import router
 
 
-class UploadBodyLimitMiddleware(BaseHTTPMiddleware):
-    """Limit total request body size for multipart upload endpoints.
+class UploadBodyLimitMiddleware:
+    """ASGI middleware to limit total request body size.
 
     Counts bytes actually received during streaming to handle both Content-Length
     and chunked transfer encoding. Enforces the limit before multipart parsing
@@ -23,34 +23,80 @@ class UploadBodyLimitMiddleware(BaseHTTPMiddleware):
     """
 
     def __init__(self, app, max_bytes: int):
-        super().__init__(app)
+        self.app = app
         self.max_bytes = max_bytes
 
-    async def dispatch(self, request: Request, call_next):
-        if request.method in ("POST", "PUT", "PATCH"):
-            # Wrap the request stream to count bytes as they are received
-            body_iterator = request.stream()
-            total_received = 0
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
 
-            async def limited_body():
-                nonlocal total_received
-                async for chunk in body_iterator:
-                    total_received += len(chunk)
-                    if total_received > self.max_bytes:
-                        raise ValueError("Request body too large")
-                    yield chunk
+        total_received = 0
+        body_limit_exceeded = False
 
-            request._stream = limited_body()
+        async def limited_receive():
+            nonlocal total_received, body_limit_exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                body = message.get("body", b"")
+                total_received += len(body)
+                if total_received > self.max_bytes:
+                    body_limit_exceeded = True
+                    # Return an empty body to signal end of request
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        # Buffer the response so we can replace it if limit exceeded
+        response_started = False
+        response_status = 200
+        response_headers = []
+        response_body_chunks = []
+
+        async def buffering_send(message):
+            nonlocal response_started, response_status, response_headers, body_limit_exceeded
+            if message["type"] == "http.response.start":
+                response_started = True
+                response_status = message["status"]
+                response_headers = message.get("headers", [])
+                # Don't send yet, buffer it
+                return
+            if message["type"] == "http.response.body":
+                response_body_chunks.append(message.get("body", b""))
+                # Don't send yet, buffer it
+                return
 
         try:
-            return await call_next(request)
-        except ValueError as exc:
-            if "Request body too large" in str(exc):
-                return JSONResponse(
-                    status_code=413,
-                    content={"detail": f"Request body too large. Maximum {self.max_bytes} bytes allowed."},
-                )
-            raise
+            await self.app(scope, limited_receive, buffering_send)
+        except Exception:
+            pass  # We'll handle response below
+
+        if body_limit_exceeded:
+            import json
+            error_body = json.dumps(
+                {"detail": f"Request body too large. Maximum {self.max_bytes} bytes allowed."}
+            ).encode()
+            await send({
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [(b"content-type", b"application/json")],
+            })
+            await send({
+                "type": "http.response.body",
+                "body": error_body,
+            })
+        else:
+            # Send the original response
+            if response_started:
+                await send({
+                    "type": "http.response.start",
+                    "status": response_status,
+                    "headers": response_headers,
+                })
+                for chunk in response_body_chunks:
+                    await send({
+                        "type": "http.response.body",
+                        "body": chunk,
+                    })
 
 
 app = FastAPI(title="Schoolers Leave Service", debug=settings.DEBUG)
