@@ -50,7 +50,7 @@ class UploadBodyLimitMiddleware:
         response_started = False
         response_status = 200
         response_headers = []
-        response_body_chunks = []
+        response_body_messages = []
 
         async def buffering_send(message):
             nonlocal response_started, response_status, response_headers, body_limit_exceeded
@@ -61,14 +61,15 @@ class UploadBodyLimitMiddleware:
                 # Don't send yet, buffer it
                 return
             if message["type"] == "http.response.body":
-                response_body_chunks.append(message.get("body", b""))
+                response_body_messages.append(message)
                 # Don't send yet, buffer it
                 return
 
         try:
             await self.app(scope, limited_receive, buffering_send)
         except Exception:
-            pass  # We'll handle response below
+            if not body_limit_exceeded:
+                raise
 
         if body_limit_exceeded:
             import json
@@ -92,11 +93,8 @@ class UploadBodyLimitMiddleware:
                     "status": response_status,
                     "headers": response_headers,
                 })
-                for chunk in response_body_chunks:
-                    await send({
-                        "type": "http.response.body",
-                        "body": chunk,
-                    })
+                for message in response_body_messages:
+                    await send(message)
 
 
 app = FastAPI(title="Schoolers Leave Service", debug=settings.DEBUG)
