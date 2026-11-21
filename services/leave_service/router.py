@@ -16,6 +16,9 @@ from common.storage import (
 import repository as repo
 from schemas import LeaveRequestCreate, LeaveRequestRead, LeaveRequestReview
 
+
+router = APIRouter(prefix="/leave", tags=["leave"])
+
 router = APIRouter(prefix="/leave", tags=["leave"])
 
 
