@@ -48,7 +48,7 @@ class ExamFixtureSeedTests(unittest.TestCase):
         with self.Session() as db:
             school = db.get(School, 1)
             scale = exams_mod._ensure_scale(db, school, exams_mod.Summary())
-            self.assertEqual(scale.description, "Standard letter grades (A+ to F)")
+            self.assertEqual(scale.description, "Letter grades A (80–100) and B (60–79)")
             levels = db.query(GradeLevel).filter_by(scale_id=scale.scale_id).order_by(GradeLevel.rank).all()
             self.assertEqual([(l.grade_point, l.remark) for l in levels],
                              [(10, "Outstanding"), (8, "Very Good")])

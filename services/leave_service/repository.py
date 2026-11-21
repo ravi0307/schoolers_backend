@@ -32,7 +32,14 @@ def _reviewer_names(db: Session, user_ids: set[int]) -> dict[int, str]:
                 row = db.query(Staff.name).filter(Staff.staff_id == user.linked_person_id).first()
             if row:
                 name = row[0]
-        names[user.user_id] = name or user.username
+        if name:
+            names[user.user_id] = name
+        elif user.role == "admin":
+            # The school's own admin login has no linked person row, so its
+            # username ("blue.horizon") is not a useful approver name.
+            names[user.user_id] = "School Admin"
+        else:
+            names[user.user_id] = user.username
     return names
 
 
@@ -40,15 +47,18 @@ def _attach_reviewer_info(db: Session, leaves: list[LeaveRequest]) -> list[Leave
     """Add response-only reviewer fields from the audit columns.
 
     ``modified_by`` / ``modified_at`` are stamped by the audit layer on the
-    approve/reject update. Historical rows written directly by the seed have
-    no actor, so they stay NULL instead of inventing a reviewer.
+    approve/reject update. While a request is Pending these columns hold the
+    creator and creation time, so we leave reviewer fields NULL until a
+    decision exists. Historical rows written directly by the seed have no
+    actor, so they stay NULL instead of inventing a reviewer.
     """
     actor_ids = {leave.modified_by for leave in leaves if leave.modified_by is not None}
     names = _reviewer_names(db, actor_ids)
     for leave in leaves:
         name = names.get(leave.modified_by) if leave.modified_by is not None else None
-        leave.reviewed_by = name
-        leave.reviewed_at = leave.modified_at if name else None
+        decided = leave.status != "Pending"
+        leave.reviewed_by = name if decided else None
+        leave.reviewed_at = leave.modified_at if name and decided else None
     return leaves
 
 
@@ -89,7 +99,10 @@ def list_for_requester_names(
     )
     if requester_types:
         q = q.filter(LeaveRequest.requester_type.in_(requester_types))
-    return q.order_by(LeaveRequest.created_at.desc()).all()
+    rows = q.order_by(LeaveRequest.created_at.desc()).all()
+    # The requester's own history shows approval details too, so resolve the
+    # reviewer from the audit columns exactly like the admin view does.
+    return _attach_reviewer_info(db, rows)
 
 
 def child_names_of_parent(db: Session, school_id: int, parent_id: int | None) -> list[str]:
