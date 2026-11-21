@@ -32,7 +32,14 @@ def _reviewer_names(db: Session, user_ids: set[int]) -> dict[int, str]:
                 row = db.query(Staff.name).filter(Staff.staff_id == user.linked_person_id).first()
             if row:
                 name = row[0]
-        names[user.user_id] = name or user.username
+        if name:
+            names[user.user_id] = name
+        elif user.role == "admin":
+            # The school's own admin login has no linked person row, so its
+            # username ("blue.horizon") is not a useful approver name.
+            names[user.user_id] = "School Admin"
+        else:
+            names[user.user_id] = user.username
     return names
 
 
@@ -89,7 +96,10 @@ def list_for_requester_names(
     )
     if requester_types:
         q = q.filter(LeaveRequest.requester_type.in_(requester_types))
-    return q.order_by(LeaveRequest.created_at.desc()).all()
+    rows = q.order_by(LeaveRequest.created_at.desc()).all()
+    # The requester's own history shows approval details too, so resolve the
+    # reviewer from the audit columns exactly like the admin view does.
+    return _attach_reviewer_info(db, rows)
 
 
 def child_names_of_parent(db: Session, school_id: int, parent_id: int | None) -> list[str]:

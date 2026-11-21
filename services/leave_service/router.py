@@ -1,9 +1,17 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Query, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
-from common.exceptions import NotFoundError
+from common.exceptions import AppError, NotFoundError
+from common.models import School
+from common.storage import (
+    CATEGORY_DOCUMENTS,
+    media_type_for_filename,
+    resolve_upload_path,
+    save_document,
+)
 import repository as repo
 from schemas import LeaveRequestCreate, LeaveRequestRead, LeaveRequestReview
 
@@ -59,6 +67,52 @@ def list_my_leave_requests(
         names = [name] if name else []
         requester_types = [current_user.role.capitalize()]
     return repo.list_for_requester_names(db, school_id, names, requester_types)
+
+
+@router.post("/attachments", status_code=201)
+async def upload_leave_attachment(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent", "teacher", "staff", "pilot", "admin")),
+):
+    """Store an optional supporting document for a leave request.
+
+    Requesters upload here before creating the request, then send the returned
+    URL as ``attachment_url``. The file is private-write but publicly readable
+    by URL, the same pattern as school documents, so the drawer can link to it
+    without an Authorization header.
+    """
+    school = db.query(School).filter(School.school_id == school_id).first()
+    data = await file.read()
+    try:
+        filename = save_document(
+            data,
+            file.content_type or "",
+            school_id=school_id,
+            school_name=school.name if school else "",
+        )
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+    return {
+        "url": f"/api/v1/leave/attachments/{school_id}/{filename}",
+        "filename": filename,
+    }
+
+
+@router.get("/attachments/{school_id}/{filename}")
+def serve_leave_attachment(school_id: int, filename: str, db: Session = Depends(get_db)):
+    school = db.query(School).filter(School.school_id == school_id).first()
+    try:
+        path = resolve_upload_path(
+            filename,
+            school_id=school_id,
+            school_name=school.name if school else None,
+            category=CATEGORY_DOCUMENTS,
+        )
+    except FileNotFoundError:
+        raise NotFoundError("File not found") from None
+    return FileResponse(path, media_type=media_type_for_filename(filename))
 
 
 @router.patch("/{leave_id}/approve", response_model=LeaveRequestRead)

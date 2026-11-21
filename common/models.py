@@ -1072,6 +1072,12 @@ class LeaveRequest(AuditColumnsMixin, Base):
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
     reason = Column(String(255))
+    # Optional classification ("Sick Leave", "Personal Leave", ...) so the
+    # requester and the reviewing admin can tell kinds of absence apart.
+    leave_type = Column(String(30))
+    # Optional supporting document, stored as the public URL returned by the
+    # leave attachment upload endpoint.
+    attachment_url = Column(String(500))
     status = Column(String(10), nullable=False, default="Pending")
     review_remark = Column(String(500))
     created_at = Column(DateTime, server_default=func.now())
