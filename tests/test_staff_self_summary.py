@@ -17,7 +17,7 @@ Two things are asserted most heavily here:
 """
 import sys
 import unittest
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from pathlib import Path
 
 from sqlalchemy import create_engine
@@ -104,6 +104,7 @@ class StaffSelfSummaryTests(unittest.TestCase):
         """Call the route the way FastAPI would, with the anchors defaulted."""
         params = {
             "months": 6, "salary_end": None, "attendance_month": None,
+            "salary_all": False,
             "db": self.db, "current_user": self._caller(),
         }
         params.update(kwargs)
@@ -161,6 +162,20 @@ class StaffSelfSummaryTests(unittest.TestCase):
 
     # ---- scoping: no id anywhere, so nothing to tamper with ----
 
+    def test_the_holiday_feed_is_readable_by_staff_and_pilots(self):
+        # The calendar cannot tell a holiday from a blank day without this
+        # feed. Staff and pilots are school-scoped employees, so they may read
+        # their own school's holidays even though the route used to stop at
+        # parent/teacher/admin.
+        source = (
+            ROOT / "services" / "academics_service" / "router.py"
+        ).read_text(encoding="utf-8")
+        start = source.index('@router.get("/holidays"')
+        # The next route decorator ends the list_holidays handler.
+        block = source[start:source.index("@router.get", start + 1)]
+        self.assertIn('"staff"', block)
+        self.assertIn('"pilot"', block)
+
     def test_the_route_takes_no_staff_id_at_all(self):
         """There is no parameter to point at another person.
 
@@ -174,7 +189,7 @@ class StaffSelfSummaryTests(unittest.TestCase):
         self.assertNotIn("staff_id", names)
         self.assertEqual(
             names - {"db", "current_user"},
-            {"months", "salary_end", "attendance_month"},
+            {"months", "salary_end", "attendance_month", "salary_all"},
         )
 
     def test_a_session_with_no_staff_link_is_refused_not_answered_blankly(self):
@@ -235,6 +250,27 @@ class StaffSelfSummaryTests(unittest.TestCase):
         self.add_attendance(STAFF_ME, date(2026, 9, 10), "Absent")
         days = self.summary_for()["attendance"]["days"]
         self.assertEqual([d["date"] for d in days], ["2026-09-10", "2026-09-01"])
+
+    def test_a_day_carries_the_remark_left_when_it_was_marked(self):
+        # The calendar's day panel shows this note, so it has to survive the
+        # same trip the salary note does.
+        from common.models import StaffAttendance  # noqa: PLC0415
+
+        self.db.add(StaffAttendance(
+            school_id=SCHOOL_A, staff_id=STAFF_ME,
+            date=date(2026, 9, 3), status="Half day",
+            check_in=time(9, 0), check_out=time(12, 30),
+            remarks="Medical appointment",
+        ))
+        self.db.commit()
+        day = self.summary_for()["attendance"]["days"][0]
+        self.assertEqual(day["remarks"], "Medical appointment")
+        self.assertEqual(day["check_in"], "09:00:00")
+        self.assertEqual(day["check_out"], "12:30:00")
+
+    def test_a_day_without_a_remark_carries_none(self):
+        self.add_attendance(STAFF_ME, date(2026, 9, 3), "Present")
+        self.assertIsNone(self.summary_for()["attendance"]["days"][0]["remarks"])
 
     def test_a_month_filter_narrows_the_day_list(self):
         self.add_attendance(STAFF_ME, date(2026, 8, 31), "Present")
@@ -333,6 +369,34 @@ class StaffSelfSummaryTests(unittest.TestCase):
         self.add_salary(STAFF_ME, "2026-09", 30000)
         records = self.summary_for()["salary"]["records"]
         self.assertEqual([r["amount"] for r in records], [30000.0])
+
+    # ---- all-time salary history ----
+
+    def test_salary_all_returns_every_payment_on_record(self):
+        # The Salary History tab's "All time" filter cannot be a 24-month cap
+        # wearing the label: a payment from years ago must still be there.
+        self.add_salary(STAFF_ME, "2023-04", 18000, paid_on=date(2023, 4, 28))
+        self.add_salary(STAFF_ME, "2026-09", 30000, paid_on=date(2026, 9, 28))
+        out = self.summary_for(salary_all=True)["salary"]
+        self.assertEqual(out["window"], ["2023-04", "2026-09"])
+        self.assertEqual([r["month"] for r in out["records"]],
+                         ["2023-04", "2026-09"])
+        self.assertEqual(out["months_paid"], 2)
+        # With no window there are no months to call unpaid.
+        self.assertEqual(out["outstanding_months"], 0)
+        self.assertEqual(out["total_paid"], 48000.0)
+
+    def test_salary_all_with_no_payments_is_empty_not_a_fake_window(self):
+        out = self.summary_for(salary_all=True)["salary"]
+        self.assertEqual(out["window"], [])
+        self.assertEqual(out["window_size"], 0)
+        self.assertEqual(out["records"], [])
+        self.assertIsNone(out["average_monthly"])
+
+    def test_salary_all_keeps_a_pending_payment_without_a_paid_date(self):
+        self.add_salary(STAFF_ME, "2026-09", 30000)
+        record = self.summary_for(salary_all=True)["salary"]["records"][0]
+        self.assertIsNone(record["paid_on"])
 
     def test_an_unpaid_month_in_the_window_is_an_outstanding_month(self):
         self.add_salary(STAFF_ME, "2026-09", 30000)

@@ -174,7 +174,9 @@ def list_holidays(
     category: str | None = Query(default=None),
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin")),
+    current_user: CurrentUser = Depends(
+        require_role("parent", "teacher", "admin", "staff", "pilot")
+    ),
 ):
     """The school's holidays, optionally narrowed by year, dates or category.
 
