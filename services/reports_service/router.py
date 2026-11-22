@@ -170,6 +170,10 @@ def my_staff_summary(
         pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
         description="Narrow the attendance history to one month, YYYY-MM. Omit for the whole register.",
     ),
+    salary_all: bool = Query(
+        False,
+        description="Return every payment on record instead of the rolling salary window.",
+    ),
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role(*SELF_ROLES)),
 ):
@@ -191,7 +195,7 @@ def my_staff_summary(
 
     summary = repo.staff_self_summary(
         db, current_user.school_id, current_user.linked_person_id,
-        months, salary_end, attendance_month,
+        months, salary_end, attendance_month, salary_all,
     )
     if summary is None:
         # The session points at a staff row that is not in this school, which
