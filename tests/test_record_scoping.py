@@ -6,11 +6,13 @@ These cover the parent_student link checks used by the marks and attendance
 services (`is_parent_of`), which back the router-level guards.
 """
 import unittest
+from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from common.models import Base, Parent, ParentStudent, Student
+import services.academics_service.repository as academics_repo
 import services.marks_service.repository as marks_repo
 import services.attendance_service.repository as attendance_repo
 import services.people_service.repository as people_repo
@@ -26,9 +28,12 @@ def seed(db: Session):
         [
             Parent(parent_id=225, school_id=1, name="Mrs Sinha", phone="9000000001"),
             Parent(parent_id=999, school_id=1, name="Mr Choudhry", phone="9000000002"),
+            Parent(parent_id=777, school_id=1, name="Ms Rao", phone="9000000003"),
             Student(student_id=1, school_id=1, class_id=1, admission_no="A1", name="Riya"),
             Student(student_id=2, school_id=1, class_id=1, admission_no="A2", name="Arjun"),
+            Student(student_id=3, school_id=1, class_id=2, admission_no="A3", name="Zoya"),
             ParentStudent(parent_id=225, student_id=2),
+            ParentStudent(parent_id=777, student_id=3),
             ParentStudent(parent_id=999, student_id=1),
         ]
     )
@@ -109,6 +114,26 @@ class ParentScopingTests(unittest.TestCase):
         self.assertEqual(
             [s.student_id for s in people_repo.children_of_parent(self.db, 225)], [2]
         )
+
+    def test_academics_class_ids_for_parent_only_own_children(self):
+        # The timetable guard filters on these ids. Each parent sees exactly
+        # their own children's classes, never the whole school.
+        self.assertEqual(academics_repo.class_ids_for_parent(self.db, 1, 225), [1])
+        self.assertEqual(academics_repo.class_ids_for_parent(self.db, 1, 777), [2])
+        self.assertEqual(academics_repo.class_ids_for_parent(self.db, 1, 999), [1])
+        self.assertEqual(academics_repo.class_ids_for_parent(self.db, 1, 4242), [])
+        # A parent id from another school contributes no classes.
+        self.assertEqual(academics_repo.class_ids_for_parent(self.db, 2, 225), [])
+
+    def test_examination_timetable_router_guards_parent_scope(self):
+        router = (
+            Path(__file__).resolve().parents[1]
+            / "services" / "academics_service" / "router.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('current_user.role == "parent"', router)
+        self.assertIn("class_ids_for_parent", router)
+        self.assertIn("class_ids=allowed_class_ids", router)
+        self.assertIn("for your own children", router)
 
 
 if __name__ == "__main__":

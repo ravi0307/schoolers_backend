@@ -9,6 +9,7 @@ from common.models import (
     ExaminationType, GradeScale, GradeLevel,
     Examination, ExaminationSession, ExaminationSessionVersion,
     Mark, ClassSubject, StudentSubject,
+    Parent, ParentStudent,
 )
 from common.holidays import (
     expand_holiday_range,
@@ -1594,6 +1595,30 @@ def complete_session(db: Session, exam, session, user_id: int | None):
     return session, []
 
 
+def class_ids_for_parent(db: Session, school_id: int, parent_id: int) -> list[int]:
+    """Class ids the parent may read examination schedules for.
+
+    The join requires the parent and student to share a school, so a corrupt
+    or guessed linkage spanning schools contributes nothing. An empty list is
+    meaningful: it must filter everything out, never mean "no filter".
+    """
+    rows = (
+        db.query(Student.class_id)
+        .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+        .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+        .filter(
+            ParentStudent.parent_id == parent_id,
+            Parent.school_id == school_id,
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+            Student.class_id.isnot(None),
+        )
+        .distinct()
+        .all()
+    )
+    return [row[0] for row in rows]
+
+
 def timetable(
     db: Session,
     school_id: int,
@@ -1601,6 +1626,7 @@ def timetable(
     class_id: int | None = None,
     date_from=None,
     date_to=None,
+    class_ids: list[int] | None = None,
 ):
     """Session rows with their exam/class/subject names, ordered by slot."""
     query = (
@@ -1621,6 +1647,8 @@ def timetable(
         query = query.filter(Examination.year_id == year_id)
     if class_id is not None:
         query = query.filter(ExaminationSession.class_id == class_id)
+    if class_ids is not None:
+        query = query.filter(ExaminationSession.class_id.in_(class_ids))
     if date_from is not None:
         query = query.filter(ExaminationSession.date >= date_from)
     if date_to is not None:
