@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_examinations_enabled, require_school_scope, CurrentUser
-from common.exceptions import AppError, ConflictError, NotFoundError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 import repository as repo
 from schemas import (
     ClassCreate, ClassUpdate, ClassRead, SubjectRead, SubjectCreate, SubjectUpdate,
@@ -611,7 +611,21 @@ def examination_timetable(
     # NOTE: defined before /examinations/{exam_id} so "timetable" is not
     # captured as an exam id.
     require_examinations_enabled(db, school_id)
-    return repo.timetable(db, school_id, year_id, class_id, date_from, date_to)
+    allowed_class_ids = None
+    if current_user.role == "parent":
+        if not current_user.linked_person_id:
+            raise ForbiddenError("This parent account isn't linked to a parent record")
+        allowed_class_ids = repo.class_ids_for_parent(
+            db, school_id, current_user.linked_person_id, year_id
+        )
+        if class_id is not None and class_id not in allowed_class_ids:
+            raise ForbiddenError(
+                "You can only view the examination schedule for your own children"
+            )
+    return repo.timetable(
+        db, school_id, year_id, class_id, date_from, date_to,
+        class_ids=allowed_class_ids,
+    )
 
 
 @router.get("/examinations/{exam_id}", response_model=ExaminationRead)
