@@ -9,7 +9,7 @@ from common.models import (
     ExaminationType, GradeScale, GradeLevel,
     Examination, ExaminationSession, ExaminationSessionVersion,
     Mark, ClassSubject, StudentSubject,
-    Parent, ParentStudent,
+    Parent, ParentStudent, ClassEnrollment,
 )
 from common.holidays import (
     expand_holiday_range,
@@ -1595,27 +1595,56 @@ def complete_session(db: Session, exam, session, user_id: int | None):
     return session, []
 
 
-def class_ids_for_parent(db: Session, school_id: int, parent_id: int) -> list[int]:
+def class_ids_for_parent(db: Session, school_id: int, parent_id: int, year_id: int | None = None) -> list[int]:
     """Class ids the parent may read examination schedules for.
+
+    For a specific year: look up the enrollment table, which preserves
+    class assignments through promotion. A student promoted from 8-A to 9-A
+    would appear in 8-A's historical sessions for year 1, and 9-A's
+    sessions for year 2.
+
+    Without year context: fall back to current class cache. Used by
+    the non-year-filtered attendance/marks endpoints.
 
     The join requires the parent and student to share a school, so a corrupt
     or guessed linkage spanning schools contributes nothing. An empty list is
     meaningful: it must filter everything out, never mean "no filter".
     """
-    rows = (
-        db.query(Student.class_id)
-        .join(ParentStudent, ParentStudent.student_id == Student.student_id)
-        .join(Parent, Parent.parent_id == ParentStudent.parent_id)
-        .filter(
-            ParentStudent.parent_id == parent_id,
-            Parent.school_id == school_id,
-            Student.school_id == school_id,
-            Student.is_active.is_(True),
-            Student.class_id.isnot(None),
+    _ACTIVE_ENROLLMENT = ("enrolled", "promoted", "retained", "new")
+    
+    if year_id is not None:
+        # Historical view: use enrollment history for the specific year
+        rows = (
+            db.query(ClassEnrollment.class_id)
+            .join(Student, Student.student_id == ClassEnrollment.student_id)
+            .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+            .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+            .filter(
+                ParentStudent.parent_id == parent_id,
+                Parent.school_id == school_id,
+                Student.school_id == school_id,
+                ClassEnrollment.academic_year_id == year_id,
+                ClassEnrollment.status.in_(_ACTIVE_ENROLLMENT),
+            )
+            .distinct()
+            .all()
         )
-        .distinct()
-        .all()
-    )
+    else:
+        # Current view: use the student's current class
+        rows = (
+            db.query(Student.class_id)
+            .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+            .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+            .filter(
+                ParentStudent.parent_id == parent_id,
+                Parent.school_id == school_id,
+                Student.school_id == school_id,
+                Student.is_active.is_(True),
+                Student.class_id.isnot(None),
+            )
+            .distinct()
+            .all()
+        )
     return [row[0] for row in rows]
 
 

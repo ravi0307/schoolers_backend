@@ -616,7 +616,7 @@ def examination_timetable(
         if not current_user.linked_person_id:
             raise ForbiddenError("This parent account isn't linked to a parent record")
         allowed_class_ids = repo.class_ids_for_parent(
-            db, school_id, current_user.linked_person_id
+            db, school_id, current_user.linked_person_id, year_id
         )
         if class_id is not None and class_id not in allowed_class_ids:
             raise ForbiddenError(
