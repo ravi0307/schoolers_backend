@@ -159,6 +159,26 @@ class TimetablePromotionTests(unittest.TestCase):
         class_ids = academics_repo.class_ids_for_parent(self.db, 1, 225)
         self.assertEqual(class_ids, [2])
 
+    def test_parent_sees_both_children_when_one_has_no_enrollment_for_year(self):
+        self.db.add_all([
+            Student(student_id=11, school_id=1, class_id=2, admission_no="A11", name="Student B"),
+            ParentStudent(parent_id=225, student_id=11),
+            ClassEnrollment(student_id=11, class_id=2, academic_year_id=2, status="enrolled"),
+            ExaminationSession(exam_id=1, class_id=2, subject_id=3,
+                               date=date(2026, 12, 15), start_time=time(9, 0), end_time=time(12, 0),
+                               max_marks=100, status="scheduled"),
+        ])
+        self.db.commit()
+
+        rows = self.router.examination_timetable(1, None, None, None, self.db, 1, self.parent)
+        self.assertEqual({row["class_id"] for row in rows}, {1, 2})
+
+    def test_withdrawn_enrollment_does_not_allow_current_class_fallback(self):
+        self.db.get(ClassEnrollment, 1).status = "withdrawn"
+        self.db.commit()
+
+        self.assertEqual(academics_repo.class_ids_for_parent(self.db, 1, 225, year_id=1), [])
+
     def test_parent_cannot_access_other_class_in_own_year(self):
         """Even with year context, parent cannot request a class they don't own."""
         # Parent's child is in class 1 during year 1, not class 2

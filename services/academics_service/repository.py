@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from common.models import (
@@ -1601,7 +1601,8 @@ def class_ids_for_parent(db: Session, school_id: int, parent_id: int, year_id: i
     For a specific year: look up the enrollment table, which preserves
     class assignments through promotion. A student promoted from 8-A to 9-A
     would appear in 8-A's historical sessions for year 1, and 9-A's
-    sessions for year 2.
+    sessions for year 2. If a child has no enrollment for that year, use
+    their current class if they are active.
 
     Without year context: fall back to current class cache. Used by
     the non-year-filtered attendance/marks endpoints.
@@ -1611,20 +1612,32 @@ def class_ids_for_parent(db: Session, school_id: int, parent_id: int, year_id: i
     meaningful: it must filter everything out, never mean "no filter".
     """
     _ACTIVE_ENROLLMENT = ("enrolled", "promoted", "retained", "new")
-    
+
     if year_id is not None:
-        # Historical view: use enrollment history for the specific year
         rows = (
-            db.query(ClassEnrollment.class_id)
-            .join(Student, Student.student_id == ClassEnrollment.student_id)
+            db.query(func.coalesce(ClassEnrollment.class_id, Student.class_id))
+            .select_from(Student)
+            .outerjoin(
+                ClassEnrollment,
+                and_(
+                    ClassEnrollment.student_id == Student.student_id,
+                    ClassEnrollment.academic_year_id == year_id,
+                ),
+            )
             .join(ParentStudent, ParentStudent.student_id == Student.student_id)
             .join(Parent, Parent.parent_id == ParentStudent.parent_id)
             .filter(
                 ParentStudent.parent_id == parent_id,
                 Parent.school_id == school_id,
                 Student.school_id == school_id,
-                ClassEnrollment.academic_year_id == year_id,
-                ClassEnrollment.status.in_(_ACTIVE_ENROLLMENT),
+                or_(
+                    ClassEnrollment.status.in_(_ACTIVE_ENROLLMENT),
+                    and_(
+                        ClassEnrollment.enroll_id.is_(None),
+                        Student.is_active.is_(True),
+                        Student.class_id.is_not(None),
+                    ),
+                ),
             )
             .distinct()
             .all()
