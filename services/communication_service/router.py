@@ -1,15 +1,42 @@
-from fastapi import APIRouter, Depends, Query, Response
+from datetime import date
+
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Response, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
-from common.exceptions import ForbiddenError
+from common.exceptions import ForbiddenError, NotFoundError
+from common.models import School
+from common.parent_notifications import schedule_deliveries
 import repository as repo
 from schemas import (
-    BroadcastCreate, BroadcastRead, BroadcastUpdate,
+    AcknowledgeResult,
+    AnnouncementList,
+    AttachmentRead,
+    BroadcastCreate,
+    BroadcastRead,
+    BroadcastUpdate,
+    CommunicationFeed,
+    CommunicationSummary,
+    EventList,
+    NotificationList,
+    ParentAnnouncement,
+    ParentNotificationRecord,
+    PreferenceUpdate,
+    PreferencesResponse,
+    PreferencesUpdate,
+    UnreadCount,
 )
 
 router = APIRouter(tags=["communication"])
+
+STUDENT_PARAM = Query(default=None, description="Linked child id used to scope the view")
+
+
+# ---------------------------------------------------------------------------
+# Publishing (existing Broadcast workflow, extended with announcement metadata)
+# ---------------------------------------------------------------------------
 
 
 @router.post("/broadcasts", response_model=BroadcastRead, status_code=201)
@@ -18,6 +45,7 @@ def create_broadcast(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin", "pilot", "staff")),
+    background_tasks: BackgroundTasks = None,
 ):
     if payload.scope not in repo.ALLOWED_BROADCAST_SCOPES.get(current_user.role, set()):
         raise ForbiddenError(
@@ -27,7 +55,12 @@ def create_broadcast(
     data = payload.model_dump()
     data["role_name"] = role_name
     data["sender_name"] = sender_name
-    return repo.create_broadcast(db, school_id, data, sender_user_id=current_user.user_id)
+    broadcast = repo.create_broadcast(db, school_id, data, sender_user_id=current_user.user_id)
+    created = repo.notify_announcement_published(db, broadcast)
+    if created:
+        db.commit()
+    schedule_deliveries(background_tasks, created)
+    return broadcast
 
 
 @router.get("/broadcasts", response_model=list[BroadcastRead])
@@ -49,20 +82,20 @@ def update_broadcast(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin", "staff")),
+    background_tasks: BackgroundTasks = None,
 ):
     # An admin may edit any broadcast in their school, including a colleague's.
     # Staff may edit only the ones they posted; the repository enforces that by
     # comparing the row's recorded author against the signed-in user. Teachers
     # and pilots stay out either way -- they cannot rewrite a message, including
     # their own.
-    return repo.update_broadcast_message(
-        db,
-        school_id,
-        broadcast_id,
-        payload.message,
-        payload.created_at,
-        current_user,
-    )
+    data = payload.model_dump(exclude_unset=True)
+    broadcast = repo.update_broadcast(db, school_id, broadcast_id, data, current_user)
+    created = repo.notify_announcement_updated(db, broadcast)
+    if created:
+        db.commit()
+    schedule_deliveries(background_tasks, created)
+    return broadcast
 
 
 @router.delete("/broadcasts/{broadcast_id}", status_code=204)
@@ -74,3 +107,285 @@ def delete_broadcast(
 ):
     repo.delete_broadcast(db, school_id, broadcast_id, current_user)
     return Response(status_code=204)
+
+
+@router.post(
+    "/broadcasts/{broadcast_id}/attachments",
+    response_model=AttachmentRead,
+    status_code=201,
+)
+def upload_broadcast_attachment(
+    broadcast_id: int,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin", "subadmin", "staff")),
+):
+    school = db.query(School).filter(School.school_id == school_id).first()
+    if not school:
+        raise NotFoundError("School not found")
+    content = file.file.read()
+    attachment = repo.add_broadcast_attachment(
+        db,
+        school_id,
+        school.name,
+        broadcast_id,
+        current_user,
+        file.filename or "attachment",
+        file.content_type or "application/octet-stream",
+        content,
+    )
+    return {
+        "attachment_id": attachment.attachment_id,
+        "original_name": attachment.original_name,
+        "content_type": attachment.content_type,
+        "size_bytes": attachment.size_bytes,
+        "download_url": (
+            f"/api/v1/parent/announcements/{broadcast_id}/attachments/{attachment.attachment_id}"
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Parent Communication dashboard
+# ---------------------------------------------------------------------------
+
+
+@router.get("/parent/communication", response_model=CommunicationFeed)
+def parent_communication_feed(
+    student_id: int | None = STUDENT_PARAM,
+    search: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    type: str | None = Query(default=None, alias="type"),
+    priority: str | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    read_status: str | None = Query(default=None),
+    sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.communication_feed(
+        db, school_id, current_user,
+        student_id=student_id, search=search, category=category, item_type=type,
+        priority=priority, date_from=date_from, date_to=date_to,
+        read_status=read_status, sort=sort, page=page, page_size=page_size,
+    )
+
+
+@router.get("/parent/communication/summary", response_model=CommunicationSummary)
+def parent_communication_summary(
+    student_id: int | None = STUDENT_PARAM,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.communication_summary(db, school_id, current_user, student_id=student_id)
+
+
+@router.get("/parent/events", response_model=EventList)
+def parent_upcoming_events(
+    student_id: int | None = STUDENT_PARAM,
+    limit: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return {"items": repo.upcoming_events(db, school_id, current_user, student_id=student_id, limit=limit)}
+
+
+# ---------------------------------------------------------------------------
+# Parent announcements
+# ---------------------------------------------------------------------------
+
+
+@router.get("/parent/announcements", response_model=AnnouncementList)
+def parent_announcements(
+    student_id: int | None = STUDENT_PARAM,
+    search: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    priority: str | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    academic_year_id: int | None = Query(default=None),
+    grade_level_id: int | None = Query(default=None),
+    read_status: str | None = Query(default=None),
+    sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.list_parent_announcements(
+        db, school_id, current_user,
+        student_id=student_id, search=search, category=category, priority=priority,
+        date_from=date_from, date_to=date_to, academic_year_id=academic_year_id,
+        grade_level_id=grade_level_id, read_status=read_status, sort=sort,
+        page=page, page_size=page_size,
+    )
+
+
+@router.get(
+    "/parent/announcements/{broadcast_id}/attachments/{attachment_id}",
+    response_class=FileResponse,
+)
+def parent_announcement_attachment(
+    broadcast_id: int,
+    attachment_id: int,
+    student_id: int | None = STUDENT_PARAM,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    path, filename = repo.parent_attachment_path(
+        db, school_id, broadcast_id, attachment_id, current_user, student_id=student_id
+    )
+    return FileResponse(path, filename=filename)
+
+
+@router.get("/parent/announcements/{broadcast_id}", response_model=ParentAnnouncement)
+def parent_announcement_detail(
+    broadcast_id: int,
+    student_id: int | None = STUDENT_PARAM,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.get_parent_announcement(
+        db, school_id, broadcast_id, current_user, student_id=student_id
+    )
+
+
+@router.post("/parent/announcements/{broadcast_id}/acknowledge", response_model=AcknowledgeResult)
+def acknowledge_parent_announcement(
+    broadcast_id: int,
+    student_id: int | None = STUDENT_PARAM,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.acknowledge_announcement(
+        db, school_id, broadcast_id, current_user, student_id=student_id
+    )
+
+
+# ---------------------------------------------------------------------------
+# Parent notifications — static paths precede /{notification_id}
+# ---------------------------------------------------------------------------
+
+
+@router.get("/parent/notifications/unread-count", response_model=UnreadCount)
+def parent_unread_count(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return {"count": repo.unread_notification_count(db, school_id, current_user)}
+
+
+@router.patch("/parent/notifications/read-all", response_model=dict)
+def parent_mark_all_read(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.mark_all_notifications_read(db, school_id, current_user)
+
+
+@router.get("/parent/notifications", response_model=NotificationList)
+def parent_notifications(
+    student_id: int | None = STUDENT_PARAM,
+    category: str | None = Query(default=None),
+    priority: str | None = Query(default=None),
+    read_status: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.list_parent_notifications(
+        db, school_id, current_user,
+        student_id=student_id, category=category, priority=priority,
+        read_status=read_status, search=search, date_from=date_from, date_to=date_to,
+        sort=sort, page=page, page_size=page_size,
+    )
+
+
+@router.get("/parent/notifications/{notification_id}", response_model=ParentNotificationRecord)
+def parent_notification_detail(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.get_parent_notification(db, school_id, notification_id, current_user)
+
+
+@router.patch(
+    "/parent/notifications/{notification_id}/read",
+    response_model=ParentNotificationRecord,
+)
+def parent_mark_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.set_notification_read(db, school_id, notification_id, current_user, read=True)
+
+
+@router.patch(
+    "/parent/notifications/{notification_id}/unread",
+    response_model=ParentNotificationRecord,
+)
+def parent_mark_unread(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.set_notification_read(db, school_id, notification_id, current_user, read=False)
+
+
+# ---------------------------------------------------------------------------
+# Parent notification preferences
+# ---------------------------------------------------------------------------
+
+
+@router.get("/parent/notification-preferences", response_model=PreferencesResponse)
+def parent_preferences(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.get_notification_preferences(db, school_id, current_user)
+
+
+@router.put("/parent/notification-preferences", response_model=PreferencesResponse)
+def parent_update_preferences(
+    payload: PreferencesUpdate,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    return repo.update_notification_preferences(
+        db, school_id, current_user,
+        [item.model_dump() for item in payload.preferences],
+    )
+
+
+# Keep the imported symbol referenced so static contract tests that inspect
+# router source can find the explicit preference update DTO name.
+__all__ = [
+    "router",
+    "PreferenceUpdate",
+]

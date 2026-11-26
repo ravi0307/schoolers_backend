@@ -1,11 +1,16 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_examinations_enabled, require_school_scope, CurrentUser
 from common.exceptions import AppError, ConflictError, NotFoundError
+from common.parent_notifications import (
+    notify_parents_for_parent_ids,
+    parents_for_exam,
+    schedule_deliveries,
+)
 import repository as repo
 from schemas import (
     ClassCreate, ClassUpdate, ClassRead, SubjectRead, SubjectCreate, SubjectUpdate,
@@ -647,12 +652,37 @@ def publish_examination(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
+    background_tasks: BackgroundTasks = None,
 ):
     require_examinations_enabled(db, school_id)
     exam = repo.get_examination(db, school_id, exam_id)
     if exam is None:
         raise NotFoundError("Examination not found")
-    return repo.publish_examination(db, exam)
+    exam = repo.publish_examination(db, exam)
+
+    parent_ids = [
+        parent.parent_id for parent, _ in parents_for_exam(db, school_id, exam.exam_id)
+    ]
+    created = notify_parents_for_parent_ids(
+        db,
+        school_id,
+        parent_ids,
+        category="academics",
+        title=f"Examination scheduled: {exam.name}",
+        message=(
+            f"The examination '{exam.name}' has been published. "
+            "Please check the examination schedule in the Parent Portal."
+        ),
+        source_module="academics",
+        source_type="examination",
+        source_event_key=f"exam:{exam.exam_id}:published",
+        priority="important",
+        deep_link="/parent/exams",
+    )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
+    return exam
 
 
 @router.post("/examinations/{exam_id}/unpublish", response_model=ExaminationRead)

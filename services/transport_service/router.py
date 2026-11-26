@@ -1,13 +1,14 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.enums import TripDirection, TripStatus
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import RouteStop
+from common.models import RouteStop, Trip
+from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 import repository as repo
 from schemas import (
     VehicleCreate, VehicleUpdate, VehicleRead,
@@ -471,6 +472,7 @@ def update_pickup_drop_status(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("pilot")),
+    background_tasks: BackgroundTasks = None,
 ):
     if current_user.role != "pilot":
         raise ForbiddenError("Only the assigned Pilot may record student activities")
@@ -523,6 +525,31 @@ def update_pickup_drop_status(
     )
     if not rs:
         raise NotFoundError("Student is not on this route")
+
+    labels = {
+        "picked": "Student boarded successfully",
+        "dropped": "Student dropped successfully",
+        "pending": "Transport status reset",
+    }
+    created = notify_parents_for_student(
+        db,
+        student_id,
+        category="transport",
+        title=labels.get(payload.status, "Transport update"),
+        message=(
+            f"{route.name}: {labels.get(payload.status, payload.status).lower()} "
+            f"on {date.today().isoformat()}."
+        ),
+        source_module="transport",
+        source_type="transport_pickdrop",
+        source_event_key=(
+            f"transport:{route_id}:{student_id}:{payload.status}:{date.today().isoformat()}"
+        ),
+        deep_link="/parent/transport",
+    )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
     return rs
 
 
@@ -789,10 +816,66 @@ def update_trip_student(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("pilot")),
+    background_tasks: BackgroundTasks = None,
 ):
     """Record one student's boarding/drop outcome on an in-progress trip.
     Stops are validated against the trip's route; timestamps are server time."""
     _require_own_school(school_id, current_user)
-    return repo.update_trip_student(
+    result = repo.update_trip_student(
         db, school_id, trip_id, student_id, current_user, payload.model_dump()
     )
+
+    trip = db.query(Trip).filter(Trip.trip_id == trip_id, Trip.school_id == school_id).first()
+    created = []
+    boarding_labels = {
+        "picked": "Student boarded successfully",
+        "did_not_board": "Student did not board",
+    }
+    drop_labels = {
+        "dropped": "Student dropped successfully",
+        "drop_not_recorded": "Drop was not recorded",
+    }
+    if payload.boarding_status in boarding_labels:
+        created.extend(
+            notify_parents_for_student(
+                db,
+                student_id,
+                category="transport",
+                title=boarding_labels[payload.boarding_status],
+                message=(
+                    f"{trip.direction.capitalize()} trip on {trip.trip_date.isoformat()}: "
+                    f"{boarding_labels[payload.boarding_status].lower()}."
+                    if trip else boarding_labels[payload.boarding_status]
+                ),
+                source_module="transport",
+                source_type="trip_boarding",
+                source_event_key=(
+                    f"trip:{trip_id}:{student_id}:boarding:{payload.boarding_status}"
+                ),
+                deep_link="/parent/transport",
+            )
+        )
+    if payload.drop_status in drop_labels:
+        created.extend(
+            notify_parents_for_student(
+                db,
+                student_id,
+                category="transport",
+                title=drop_labels[payload.drop_status],
+                message=(
+                    f"{trip.direction.capitalize()} trip on {trip.trip_date.isoformat()}: "
+                    f"{drop_labels[payload.drop_status].lower()}."
+                    if trip else drop_labels[payload.drop_status]
+                ),
+                source_module="transport",
+                source_type="trip_drop",
+                source_event_key=(
+                    f"trip:{trip_id}:{student_id}:drop:{payload.drop_status}"
+                ),
+                deep_link="/parent/transport",
+            )
+        )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
+    return result

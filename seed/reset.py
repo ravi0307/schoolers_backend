@@ -22,6 +22,11 @@ SCHEMA = "schoolers"
 TENANT_TABLES: list[str] = [
     "support_ticket_messages",
     "support_tickets",
+    "parent_notification_deliveries",  # FK -> parent_notifications/schools/users
+    "announcement_acknowledgements",   # FK -> broadcasts/parents/schools/users
+    "parent_notifications",            # FK -> schools/users/parents/students
+    "parent_notification_preferences", # FK -> schools/parents/users
+    "broadcast_attachments",           # FK -> broadcasts/schools/users
     "email_deliveries",            # email outbox (FK -> schools/users)
     "auth_refresh_sessions",       # tokens (FK -> users)
     "marks",

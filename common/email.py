@@ -140,6 +140,36 @@ def send_school_notification_email(
     return _deliver(db, recipients, subject, text, html)
 
 
+def send_parent_notification_email(
+    school_name: str,
+    title: str,
+    message: str,
+    recipients: list[str],
+    *,
+    db=None,
+    school_email: str | None = None,
+    school_phone: str | None = None,
+) -> bool:
+    """Parent-inbox notification email, using the shared outbox when given a db.
+
+    Each logical message gets one outbox row through `dispatch_email`, so a
+    retry after an ambiguous SMTP failure cannot send the same notification
+    twice. The in-app read state is entirely independent of this delivery.
+    """
+    subject = school_subject(school_name, truncate_words(collapse(title)))
+    paragraphs = [para.strip() for para in str(message).split("\n\n") if para.strip()]
+    text, html = render_email(
+        greeting="Hello,",
+        paragraphs=[
+            f"You have a new update from {collapse(school_name)}.",
+            *paragraphs,
+        ],
+        closing="Sign in to the Parent Portal to view the full details or manage preferences.",
+        signature=school_signature(school_name, school_email, school_phone),
+    )
+    return _deliver(db, recipients, subject, text, html)
+
+
 # ---------------------------------------------------------------------------
 # Account-lifecycle notifications (best-effort)
 # ---------------------------------------------------------------------------

@@ -1094,12 +1094,231 @@ class Broadcast(AuditColumnsMixin, Base):
     # name can change after the fact. NULL for rows written before this column
     # existed, and for seed data with no author.
     sender_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    # Communication metadata is optional for legacy broadcasts: old rows are
+    # treated as General/Normal/Published announcements by the API layer.
+    title = Column(String(200), nullable=True)
+    description = Column(Text, nullable=True)
+    category = Column(
+        String(30), nullable=False, default="general", server_default="general"
+    )
+    priority = Column(
+        String(20), nullable=False, default="normal", server_default="normal"
+    )
+    publication_status = Column(
+        String(20), nullable=False, default="published", server_default="published"
+    )
+    published_at = Column(
+        DateTime, default=datetime.now,
+        server_default=text("timezone('Asia/Kolkata', now())"),
+    )
+    expires_at = Column(DateTime, nullable=True)
+    academic_year_id = Column(
+        Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"), nullable=True
+    )
+    grade_level_id = Column(
+        Integer, ForeignKey("grade_levels.level_id", ondelete="SET NULL"), nullable=True
+    )
+    acknowledgement_required = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     message = Column(Text, nullable=False)
     created_at = Column(
         DateTime,
         server_default=text("timezone('Asia/Kolkata', now())"),
     )
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ('general', 'academic', 'events', 'holidays', 'transport', 'administration')",
+            name="broadcasts_category_check",
+        ),
+        CheckConstraint(
+            "priority IN ('normal', 'important', 'urgent')",
+            name="broadcasts_priority_check",
+        ),
+        CheckConstraint(
+            "publication_status IN ('draft', 'published', 'expired', 'archived')",
+            name="broadcasts_publication_status_check",
+        ),
+        Index("idx_broadcasts_publication", "school_id", "publication_status", "published_at"),
+    )
+
+
+class BroadcastAttachment(AuditColumnsMixin, Base):
+    """An authorized file attached to a school announcement."""
+
+    __tablename__ = "broadcast_attachments"
+
+    attachment_id = Column(Integer, primary_key=True)
+    broadcast_id = Column(
+        Integer, ForeignKey("broadcasts.broadcast_id", ondelete="CASCADE"), nullable=False
+    )
+    school_id = Column(
+        Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False
+    )
+    original_name = Column(String(255), nullable=False)
+    storage_key = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    size_bytes = Column(Integer, nullable=False, default=0)
+    uploaded_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("idx_broadcast_attachments_broadcast", "broadcast_id", "is_active"),
+    )
+
+
+class ParentNotification(AuditColumnsMixin, Base):
+    """One parent-facing communication record.
+
+    Read state lives on this row because every notification is generated for a
+    specific parent. Delivery state is tracked separately in
+    ParentNotificationDelivery so a failed email never flips an in-app item to
+    "read", and vice versa.
+    """
+
+    __tablename__ = "parent_notifications"
+
+    notification_id = Column(Integer, primary_key=True)
+    school_id = Column(
+        Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False
+    )
+    recipient_user_id = Column(
+        Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    parent_id = Column(
+        Integer, ForeignKey("parents.parent_id", ondelete="CASCADE"), nullable=False
+    )
+    student_id = Column(
+        Integer, ForeignKey("students.student_id", ondelete="SET NULL"), nullable=True
+    )
+    category = Column(String(30), nullable=False, default="general", server_default="general")
+    title = Column(String(200), nullable=False)
+    message = Column(Text, nullable=False)
+    priority = Column(String(20), nullable=False, default="normal", server_default="normal")
+    source_module = Column(String(40), nullable=False)
+    source_type = Column(String(60), nullable=False)
+    source_event_key = Column(String(255), nullable=False)
+    deep_link = Column(String(500), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    read_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "school_id",
+            "recipient_user_id",
+            "source_type",
+            "source_event_key",
+            name="uq_parent_notification_event",
+        ),
+        Index("idx_parent_notifications_inbox", "school_id", "recipient_user_id", "created_at"),
+        Index("idx_parent_notifications_unread", "recipient_user_id", "read_at"),
+        CheckConstraint(
+            "category IN ('attendance', 'transport', 'academics', 'leave', "
+            "'gallery', 'fees', 'general', 'announcement')",
+            name="parent_notifications_category_check",
+        ),
+        CheckConstraint(
+            "priority IN ('normal', 'important', 'urgent')",
+            name="parent_notifications_priority_check",
+        ),
+    )
+
+
+class ParentNotificationDelivery(AuditColumnsMixin, Base):
+    """Per-channel delivery attempt for a parent notification."""
+
+    __tablename__ = "parent_notification_deliveries"
+
+    delivery_id = Column(Integer, primary_key=True)
+    notification_id = Column(
+        Integer,
+        ForeignKey("parent_notifications.notification_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    school_id = Column(
+        Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False
+    )
+    channel = Column(String(20), nullable=False)
+    status = Column(String(20), nullable=False, default="queued", server_default="queued")
+    attempts = Column(Integer, nullable=False, default=0)
+    provider_reference = Column(String(255), nullable=True)
+    last_attempt_at = Column(DateTime, nullable=True)
+    delivered_at = Column(DateTime, nullable=True)
+    failure_reason = Column(Text, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("notification_id", "channel", name="uq_parent_notification_delivery"),
+        Index("idx_parent_notification_delivery_queue", "status", "last_attempt_at"),
+        CheckConstraint(
+            "channel IN ('in_app', 'email', 'sms', 'push')",
+            name="parent_notification_delivery_channel_check",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'sent', 'delivered', 'failed')",
+            name="parent_notification_delivery_status_check",
+        ),
+    )
+
+
+class ParentNotificationPreference(AuditColumnsMixin, Base):
+    """Parent-controlled optional delivery preferences.
+
+    In-app records are always kept; preferences gate optional channels. Safety
+    and urgent categories are enforced independently in the notification
+    service and cannot be disabled here.
+    """
+
+    __tablename__ = "parent_notification_preferences"
+
+    preference_id = Column(Integer, primary_key=True)
+    school_id = Column(
+        Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False
+    )
+    parent_id = Column(
+        Integer, ForeignKey("parents.parent_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
+    category = Column(String(30), nullable=False)
+    channel = Column(String(20), nullable=False)
+    enabled = Column(Boolean, nullable=False, default=True, server_default="true")
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("parent_id", "category", "channel", name="uq_parent_notification_pref"),
+        Index("idx_parent_notification_prefs", "school_id", "parent_id"),
+        CheckConstraint(
+            "channel IN ('in_app', 'email', 'sms', 'push')",
+            name="parent_notification_pref_channel_check",
+        ),
+    )
+
+
+class AnnouncementAcknowledgement(AuditColumnsMixin, Base):
+    """A parent's acknowledgement of an announcement that requires it."""
+
+    __tablename__ = "announcement_acknowledgements"
+
+    acknowledgement_id = Column(Integer, primary_key=True)
+    broadcast_id = Column(
+        Integer, ForeignKey("broadcasts.broadcast_id", ondelete="CASCADE"), nullable=False
+    )
+    parent_id = Column(
+        Integer, ForeignKey("parents.parent_id", ondelete="CASCADE"), nullable=False
+    )
+    school_id = Column(
+        Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False
+    )
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    acknowledged_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("broadcast_id", "parent_id", name="uq_announcement_ack"),
+        Index("idx_announcement_ack_school_parent", "school_id", "parent_id"),
+    )
 
 
 class Media(AuditColumnsMixin, Base):

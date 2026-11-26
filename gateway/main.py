@@ -59,6 +59,10 @@ ROUTE_MAP = {
     "pilots": "transport",
     "leave": "leave",
     "broadcasts": "communication",
+    # Parent Portal Communication lives in the communication service. All
+    # /api/v1/parent/* routes are parent-inbox scoped; the people service owns
+    # the separate plural /api/v1/parents/* directory endpoints.
+    "parent": "communication",
     "media": "media",
     "barter": "barter",
     "activities": "activities",

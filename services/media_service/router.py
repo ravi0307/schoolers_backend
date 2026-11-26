@@ -6,7 +6,7 @@ gallery read-only. Files are stored through the shared storage helpers and
 served back under /media/files/{filename} so <img>/<video> tags render them
 without needing an Authorization header (mirrors the schools uploads route).
 """
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -14,6 +14,12 @@ from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import AppError, NotFoundError
 from common.models import Media, School
+from common.parent_notifications import (
+    notify_parents_for_parent_ids,
+    parents_for_class,
+    parents_for_school,
+    schedule_deliveries,
+)
 from common.storage import (
     ALLOWED_VIDEO_TYPES,
     delete_stored_media,
@@ -44,6 +50,7 @@ async def upload_media(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin", "staff")),
+    background_tasks: BackgroundTasks = None,
 ):
     content_type = file.content_type or ""
     data = await file.read()
@@ -53,7 +60,7 @@ async def upload_media(
     except ValueError as exc:
         raise AppError(str(exc)) from exc
 
-    return repo.create_media(
+    media = repo.create_media(
         db,
         school_id,
         {
@@ -67,6 +74,32 @@ async def upload_media(
             "media_kind": _media_kind_for(content_type),
         },
     )
+
+    recipients = (
+        parents_for_class(db, school_id, class_id)
+        if class_id is not None
+        else parents_for_school(db, school_id)
+    )
+    created = notify_parents_for_parent_ids(
+        db,
+        school_id,
+        [parent.parent_id for parent, _ in recipients],
+        category="gallery",
+        title=f"New gallery item: {media.title}",
+        message=(
+            f"A new {media.media_kind} was added to the school gallery: "
+            f"{media.title}."
+        ),
+        source_module="media",
+        source_type="gallery_media",
+        source_event_key=f"media:{media.media_id}:published",
+        priority="normal",
+        deep_link=f"/parent/gallery?classId={class_id or ''}",
+    )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
+    return media
 
 
 @router.get("", response_model=list[MediaRead])
