@@ -937,6 +937,8 @@ CREATE TABLE IF NOT EXISTS schoolers.trips (
     pilot_id INTEGER REFERENCES schoolers.pilots(pilot_id) ON DELETE SET NULL,
     driver_name VARCHAR(100),
     vehicle VARCHAR(60) NOT NULL,
+    scheduled_start VARCHAR(15),
+    scheduled_end VARCHAR(15),
     status VARCHAR(15) NOT NULL DEFAULT 'scheduled',
     started_at TIMESTAMP,
     ended_at TIMESTAMP,
@@ -961,7 +963,9 @@ ALTER TABLE schoolers.trips
     ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS reopened_at TIMESTAMP,
     ADD COLUMN IF NOT EXISTS reopened_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    ADD COLUMN IF NOT EXISTS reopen_reason VARCHAR(255);
+    ADD COLUMN IF NOT EXISTS reopen_reason VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS scheduled_start VARCHAR(15),
+    ADD COLUMN IF NOT EXISTS scheduled_end VARCHAR(15);
 
 ALTER TABLE schoolers.trips
     ALTER COLUMN cancellation_reason TYPE VARCHAR(255);
@@ -976,6 +980,27 @@ SET driver_name = s.name
 FROM schoolers.pilots p
 JOIN schoolers.staff s ON s.staff_id = p.staff_id
 WHERE t.pilot_id = p.pilot_id AND t.driver_name IS NULL;
+
+-- Legacy trips have no stored schedule. Seed the snapshot from the timetable
+-- once, at migration time; later stop-time edits must not rewrite it again.
+UPDATE schoolers.trips t
+SET scheduled_start = (
+        SELECT rs.stop_time
+        FROM schoolers.route_stops rs
+        WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+          AND rs.stop_time IS NOT NULL
+        ORDER BY rs.stop_order, rs.stop_id
+        LIMIT 1
+    ),
+    scheduled_end = (
+        SELECT rs.stop_time
+        FROM schoolers.route_stops rs
+        WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+          AND rs.stop_time IS NOT NULL
+        ORDER BY rs.stop_order DESC, rs.stop_id DESC
+        LIMIT 1
+    )
+WHERE t.scheduled_start IS NULL AND t.scheduled_end IS NULL;
 
 ALTER TABLE schoolers.trips
     ALTER COLUMN vehicle SET NOT NULL;
@@ -1005,6 +1030,9 @@ CREATE TABLE IF NOT EXISTS schoolers.trip_students (
     drop_status VARCHAR(10) NOT NULL DEFAULT 'pending',
     drop_at TIMESTAMP,
     drop_stop_id INTEGER REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
+    is_rider BOOLEAN NOT NULL DEFAULT true,
+    scheduled_stop_id INTEGER REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
+    scheduled_time VARCHAR(15),
     created_at TIMESTAMP NOT NULL DEFAULT now(),
     modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP NOT NULL DEFAULT now(),
@@ -1018,6 +1046,37 @@ ALTER TABLE schoolers.trip_students
     ALTER COLUMN boarding_status TYPE VARCHAR(20),
     ALTER COLUMN drop_status TYPE VARCHAR(20);
 
+ALTER TABLE schoolers.trip_students
+    ADD COLUMN IF NOT EXISTS is_rider BOOLEAN NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS scheduled_stop_id INTEGER
+        REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS scheduled_time VARCHAR(15);
+
+-- Best-effort backfill for trips created before participation was snapshotted.
+-- New trips set these fields at creation from the route's own assignment.
+UPDATE schoolers.trip_students ts
+SET is_rider = (
+        CASE
+            WHEN rs.student_id IS NULL THEN false
+            WHEN t.direction = 'pickup' AND rs.pickup_stop_id IS NOT NULL THEN true
+            WHEN t.direction = 'drop' AND rs.drop_stop_id IS NOT NULL THEN true
+            ELSE false
+        END
+    ),
+    scheduled_stop_id = CASE
+        WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+        ELSE rs.drop_stop_id
+    END,
+    scheduled_time = stop_row.stop_time
+FROM schoolers.trips t
+LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
+LEFT JOIN schoolers.route_stops stop_row
+    ON stop_row.stop_id = CASE
+        WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+        ELSE rs.drop_stop_id
+    END
+WHERE ts.trip_id = t.trip_id AND ts.scheduled_time IS NULL;
+
 -- One scheduled run per (route, date, leg). Prevents a pilot accidentally
 -- starting two pickup trips for the same route on the same day; a cancelled
 -- run is reopened in place, so this does not block recovery.
@@ -1027,6 +1086,32 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_trips_route_date_direction
 -- A student participates at most once per trip; upserts update the same row.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_trip_students_trip_student
     ON schoolers.trip_students (trip_id, student_id);
+
+-- ----------------------------------------------------------------------------
+-- Trip-scoped stop progress. The live route_stop_progress table is keyed by
+-- (route_id, stop_id) and is reset on every route restart; it cannot retain
+-- one run's arrival timestamps after the next run starts. Parent/admin trip
+-- history therefore reads these per-trip rows, written by the same pilot
+-- actions that update the live view. The timetable is snapshotted here too so
+-- a later stop-time edit cannot rewrite a completed run.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.trip_stop_progress (
+    progress_id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    trip_id INTEGER NOT NULL REFERENCES schoolers.trips(trip_id) ON DELETE CASCADE,
+    stop_id INTEGER NOT NULL REFERENCES schoolers.route_stops(stop_id) ON DELETE CASCADE,
+    scheduled_time VARCHAR(15),
+    arrived_at TIMESTAMP,
+    pickup_completed_at TIMESTAMP,
+    drop_completed_at TIMESTAMP,
+    is_completed BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT trip_stop_progress_trip_stop_unique UNIQUE (trip_id, stop_id)
+);
+
+CREATE INDEX IF NOT EXISTS trip_stop_progress_trip_idx
+    ON schoolers.trip_stop_progress (trip_id);
 
 -- ============================================================================
 -- STUDENT ROLL NUMBERS: auto-generated, school-scoped, unique

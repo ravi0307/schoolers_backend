@@ -7,7 +7,7 @@ from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.enums import TripDirection, TripStatus
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import RouteStop, Trip, TripStudent
+from common.models import RouteStop, Student, Trip, TripStudent
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 import repository as repo
 from schemas import (
@@ -806,12 +806,23 @@ def _notify_trip_lifecycle(
 ) -> None:
     """Tell every affected family about a whole-journey event through the
     existing parent-notification infrastructure. One notification per student,
-    deduplicated by the trip/student/event key on the notification row."""
+    deduplicated by the trip/student/event key on the notification row.
+
+    Only children snapshotted as riders of this trip's own leg are notified.
+    The school check is a second boundary for legacy rows created before that
+    snapshot existed: a school admin's trip never writes into another school's
+    parent inbox.
+    """
     student_ids = [
         row[0]
         for row in (
             db.query(TripStudent.student_id)
-            .filter(TripStudent.trip_id == trip.trip_id)
+            .join(Student, Student.student_id == TripStudent.student_id)
+            .filter(
+                TripStudent.trip_id == trip.trip_id,
+                TripStudent.is_rider.is_(True),
+                Student.school_id == trip.school_id,
+            )
             .all()
         )
     ]

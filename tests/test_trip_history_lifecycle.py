@@ -32,6 +32,7 @@ import sys
 import unittest
 from datetime import date, datetime, timedelta
 from itertools import product
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
@@ -45,6 +46,7 @@ from common.models import (
     ParentStudent,
     Pilot,
     Route,
+    RouteStopProgress,
     RouteStudent,
     RouteStop,
     School,
@@ -65,6 +67,7 @@ TRIP_TABLES = [
     "route_students",
     "route_status_history",
     "route_stop_progress",
+    "trip_stop_progress",
     "trip_students",
     "trips",
     "parent_student",
@@ -768,6 +771,186 @@ class TripLifecycleTests(unittest.TestCase):
         self.assertEqual(live.status, "picked")
         self.assertEqual(self.db.query(Trip).count(), before, "no trip/trip_student rows are created by the live PATCH")
         self.assertEqual(self.db.query(TripStudent).count(), 0)
+
+    # --- Review follow-ups: history fidelity and alert boundaries ----------
+
+    def _assign_stops(self, student_id, *, pickup_stop_id=None, drop_stop_id=None):
+        row = self.db.query(RouteStudent).filter(
+            RouteStudent.route_id == 1, RouteStudent.student_id == student_id
+        ).one()
+        row.pickup_stop_id = pickup_stop_id
+        row.drop_stop_id = drop_stop_id
+        self.db.commit()
+
+    def _notified_students(self, trip_id, action="complete"):
+        """Run a whole-journey lifecycle event with delivery stubbed out.
+
+        Outcome updates intentionally bypass the router here: they raise their
+        own per-student notifications, which would otherwise be counted as
+        whole-journey alerts.
+        """
+        if action == "complete":
+            trip = self._db_trip(trip_id)
+            self._start(trip_id)
+            field = "boarding_status" if trip.direction == "pickup" else "drop_status"
+            value = "picked" if trip.direction == "pickup" else "dropped"
+            for row in self.db.query(TripStudent).filter(
+                TripStudent.trip_id == trip_id
+            ).all():
+                setattr(row, field, value)
+            self.db.commit()
+        with patch.object(self.router, "notify_parents_for_student", return_value=[]) as notify:
+            if action == "complete":
+                self._complete(trip_id)
+            else:
+                self._cancel(trip_id)
+        return {call.args[1] for call in notify.call_args_list}
+
+    def test_pilot_stop_actions_are_linked_to_the_trip_and_survive_restart(self):
+        """Devin #1: the reader needs a writer that records the trip id."""
+        from services.transport_service.schemas import (
+            CompleteRoute, MarkArrivedAtStop, MarkDropCompleted,
+            MarkPickupCompleted, StartRoute,
+        )
+
+        pickup = self._create(trip_date=date.today(), direction="pickup")
+        drop = self._create(trip_date=date.today(), direction="drop")
+        self.router.start_route(
+            route_id=1, payload=StartRoute(mode="running"),
+            db=self.db, school_id=1, current_user=self.pilot1,
+        )
+        for stop_id, payload in (
+            (1, MarkArrivedAtStop(stop_id=1)),
+            (1, MarkPickupCompleted(stop_id=1)),
+            (2, MarkArrivedAtStop(stop_id=2)),
+            (2, MarkDropCompleted(stop_id=2)),
+        ):
+            handler = {
+                MarkArrivedAtStop: self.router.mark_arrived_at_stop,
+                MarkPickupCompleted: self.router.mark_pickup_completed,
+                MarkDropCompleted: self.router.mark_drop_completed,
+            }[type(payload)]
+            handler(route_id=1, payload=payload, db=self.db, school_id=1, current_user=self.pilot1)
+
+        pickup_id, drop_id = pickup["trip_id"], drop["trip_id"]
+        pickup_detail = self.router.get_trip_detail(db=self.db, school_id=1, trip_id=pickup_id,
+                                                    current_user=self.admin1)
+        drop_detail = self.router.get_trip_detail(db=self.db, school_id=1, trip_id=drop_id,
+                                                  current_user=self.admin1)
+        self.assertEqual([row["stop_id"] for row in pickup_detail["stop_progress"]], [1])
+        self.assertEqual([row["stop_id"] for row in drop_detail["stop_progress"]], [2])
+        self.assertIsNotNone(pickup_detail["stop_progress"][0]["arrived_at"])
+        self.assertIsNotNone(pickup_detail["stop_progress"][0]["pickup_completed_at"])
+        self.assertIsNotNone(drop_detail["stop_progress"][0]["drop_completed_at"])
+
+        # The live progress view is reset by an admin restart; trip history is not.
+        self.router.complete_route(
+            route_id=1, payload=CompleteRoute(confirm=True),
+            db=self.db, school_id=1, current_user=self.pilot1,
+        )
+        self.router.restart_route(
+            route_id=1, db=self.db, school_id=1, current_user=self.admin1,
+        )
+        live = self.db.query(RouteStopProgress).filter_by(route_id=1).all()
+        self.assertEqual(len(live), 2)
+        self.assertTrue(all(not row.is_completed for row in live),
+                        "restart clears the live view but must not touch history")
+        for trip_id, key in ((pickup_id, "pickup_completed_at"), (drop_id, "drop_completed_at")):
+            parent_detail = self.router.parent_child_trip_detail(
+                db=self.db, school_id=1, student_id=101, trip_id=trip_id,
+                current_user=self.parent1,
+            )
+            self.assertEqual(len(parent_detail["stop_progress"]), 1)
+            self.assertIsNotNone(parent_detail["stop_progress"][0][key])
+
+    def test_lifecycle_alerts_only_children_assigned_to_the_trips_leg(self):
+        """Devin #2: a pickup-only rider must not receive a drop-trip alert."""
+        self._assign_stops(101, pickup_stop_id=1, drop_stop_id=2)
+        self._assign_stops(102, drop_stop_id=2)  # rides home only
+
+        pickup = self._create(direction="pickup")
+        self.assertEqual(self._notified_students(pickup["trip_id"]), {101})
+
+        drop = self._create(direction="drop")
+        self.assertEqual(self._notified_students(drop["trip_id"]), {101, 102})
+
+        # On cancel, too, only the leg's riders are alerted.
+        cancelled = self._create(direction="pickup", trip_date=date(2026, 9, 2))
+        self.assertEqual(self._notified_students(cancelled["trip_id"], action="cancel"), {101})
+
+    def test_trip_creation_excludes_cross_school_roster_rows(self):
+        """Devin #4: a school admin's trip must not include another school's child."""
+        self._assign_stops(101, pickup_stop_id=1, drop_stop_id=2)
+        self._assign_stops(102, pickup_stop_id=1, drop_stop_id=2)
+        # Move the school-2 child from their own school's route onto route 1.
+        cross = self.db.query(RouteStudent).filter(RouteStudent.student_id == 201).one()
+        cross.route_id = 1
+        cross.pickup_stop_id = 1
+        self.db.commit()
+        detail = self._create()
+        roster = {
+            row.student_id
+            for row in self.db.query(TripStudent).filter(
+                TripStudent.trip_id == detail["trip_id"]
+            )
+        }
+        self.assertEqual(roster, {101, 102})
+        self.assertEqual(self._notified_students(detail["trip_id"]), {101, 102})
+
+    def test_legacy_cross_school_trip_student_is_not_notified(self):
+        """The school check also guards rows created before rider snapshots."""
+        self._assign_stops(101, pickup_stop_id=1, drop_stop_id=2)
+        self._assign_stops(102, pickup_stop_id=1, drop_stop_id=2)
+        trip = self._create()
+        self.db.add(TripStudent(trip_id=trip["trip_id"], student_id=201, is_rider=True))
+        self.db.commit()
+        self.assertEqual(self._notified_students(trip["trip_id"]), {101, 102})
+
+    def test_later_assignment_changes_do_not_rewrite_trip_participation(self):
+        self._assign_stops(101, pickup_stop_id=1, drop_stop_id=2)
+        self._assign_stops(102, drop_stop_id=2)
+        trip = self._create(direction="pickup")
+        # Reassign the live roster after the trip has been snapshotted.
+        self._assign_stops(101, drop_stop_id=2)
+        self._assign_stops(102, pickup_stop_id=1, drop_stop_id=2)
+        self.assertEqual(self._notified_students(trip["trip_id"]), {101})
+
+    def test_completed_trip_schedule_is_immutable_after_timetable_edits(self):
+        """Devin #3: history reads snapshots, not the live timetable."""
+        self._assign_stops(101, pickup_stop_id=1, drop_stop_id=2)
+        trip = self._create()
+        trip_id = trip["trip_id"]
+        stored = self._db_trip(trip_id)
+        snapshot = (stored.scheduled_start, stored.scheduled_end)
+        self.assertEqual(snapshot, ("07:45", "07:45"))
+
+        participant = self.db.query(TripStudent).filter(
+            TripStudent.trip_id == trip_id, TripStudent.student_id == 101
+        ).one()
+        self.assertTrue(participant.is_rider)
+        self.assertEqual(participant.scheduled_time, "07:45")
+
+        stop = self.db.query(RouteStop).filter(RouteStop.stop_id == 1).one()
+        stop.stop_time = "09:30"
+        self._assign_stops(101, drop_stop_id=2)  # live reassignment
+        self.db.commit()
+
+        self.assertEqual((stored.scheduled_start, stored.scheduled_end), snapshot)
+        self.assertEqual(participant.scheduled_time, "07:45")
+        detail = self.router.parent_child_trip_detail(
+            db=self.db, school_id=1, student_id=101, trip_id=trip_id,
+            current_user=self.parent1,
+        )
+        self.assertEqual(detail["scheduled_start"], "07:45")
+        self.assertEqual(detail["scheduled_end"], "07:45")
+        self.assertEqual(detail["scheduled_time"], "07:45")
+        rows = self.router.parent_child_trips(
+            db=self.db, school_id=1, student_id=101, include_active=True,
+            current_user=self.parent1,
+        )
+        row = next(row for row in rows if row["trip_id"] == trip_id)
+        self.assertEqual((row["scheduled_start"], row["scheduled_end"]), snapshot)
+        self.assertEqual(row["scheduled_time"], "07:45")
 
     # --- Guard rails --------------------------------------------------------
 

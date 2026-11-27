@@ -37,6 +37,7 @@ from common.models import (
     Staff,
     Student,
     Trip,
+    TripStopProgress,
     TripStudent,
     User,
 )
@@ -51,6 +52,7 @@ TRIP_TABLES = [
     "route_students",
     "trip_students",
     "route_stop_progress",
+    "trip_stop_progress",
     "trips",
     "parent_student",
     "students",
@@ -137,14 +139,17 @@ def seed_trips(db):
         [
             Trip(trip_id=1, school_id=1, route_id=1, trip_date=date(2026, 9, 1), direction="pickup",
                  status="completed", pilot_id=1, driver_name="Ramesh", vehicle="KA-01-AB-1234",
+                 scheduled_start="07:45", scheduled_end="07:45",
                  started_at=datetime(2026, 9, 1, 7, 30), ended_at=datetime(2026, 9, 1, 8, 45)),
             Trip(trip_id=2, school_id=1, route_id=1, trip_date=date(2026, 9, 1), direction="drop",
                  status="completed", pilot_id=1, driver_name="Ramesh", vehicle="KA-01-AB-1234"),
             Trip(trip_id=3, school_id=1, route_id=1, trip_date=date(2026, 9, 2), direction="pickup",
                  status="in_progress", pilot_id=1, driver_name="Ramesh", vehicle="KA-01-AB-1234",
+                 scheduled_start="07:45", scheduled_end="07:45",
                  started_at=datetime(2026, 9, 2, 7, 30)),
             Trip(trip_id=4, school_id=1, route_id=1, trip_date=date(2026, 9, 3), direction="pickup",
                  status="cancelled", pilot_id=1, driver_name="Ramesh", vehicle="KA-01-AB-1234",
+                 scheduled_start="07:45", scheduled_end="07:45",
                  cancelled_at=datetime(2026, 9, 3, 6, 0), cancelled_by=10, cancellation_reason="Rain"),
             Trip(trip_id=5, school_id=1, route_id=2, trip_date=date(2026, 9, 4), direction="pickup",
                  status="completed", pilot_id=2, driver_name="Suresh", vehicle="KA-01-CD-5678"),
@@ -153,7 +158,8 @@ def seed_trips(db):
             Trip(trip_id=7, school_id=2, route_id=3, trip_date=date(2026, 9, 5), direction="pickup",
                  status="completed", pilot_id=3, driver_name="Cross", vehicle="KA-03-AB-9999"),
             Trip(trip_id=8, school_id=1, route_id=1, trip_date=date(2026, 9, 6), direction="pickup",
-                 status="scheduled", pilot_id=1, driver_name="Ramesh", vehicle="KA-01-AB-1234"),
+                 status="scheduled", pilot_id=1, driver_name="Ramesh", vehicle="KA-01-AB-1234",
+                 scheduled_start="07:45", scheduled_end="07:45"),
         ]
     )
     db.commit()
@@ -161,7 +167,8 @@ def seed_trips(db):
         [
             TripStudent(trip_id=1, student_id=101, boarding_status="picked",
                         boarding_at=datetime(2026, 9, 1, 7, 40), boarding_stop_id=1,
-                        drop_status="dropped", drop_at=datetime(2026, 9, 1, 8, 35), drop_stop_id=2),
+                        drop_status="dropped", drop_at=datetime(2026, 9, 1, 8, 35), drop_stop_id=2,
+                        is_rider=True, scheduled_stop_id=1, scheduled_time="07:45"),
             TripStudent(trip_id=1, student_id=102, boarding_status="did_not_board",
                         drop_status="pending"),
             TripStudent(trip_id=3, student_id=101, boarding_status="pending", drop_status="pending"),
@@ -581,10 +588,18 @@ class TripHistoryApiTests(unittest.TestCase):
         self.assertEqual(detail["cancellation_reason"], "Rain")
 
     def test_admin_detail_includes_only_trip_linked_stop_progress(self):
+        # Live rows are deliberately ignored: only the trip-scoped run survives
+        # a route restart and belongs in trip history.
         self.db.add(RouteStopProgress(
             route_id=1,
             stop_id=1,
             trip_id=1,
+            arrived_at=datetime(2026, 9, 1, 6, 0),
+        ))
+        self.db.add(TripStopProgress(
+            trip_id=1,
+            stop_id=1,
+            scheduled_time="07:45",
             arrived_at=datetime(2026, 9, 1, 7, 38),
             pickup_completed_at=datetime(2026, 9, 1, 7, 42),
             is_completed=True,
@@ -599,6 +614,29 @@ class TripHistoryApiTests(unittest.TestCase):
             detail["stop_progress"][0]["arrived_at"],
             datetime(2026, 9, 1, 7, 38),
         )
+        self.assertEqual(detail["stop_progress"][0]["scheduled_time"], "07:45")
+
+    def test_parent_detail_includes_only_this_trips_stop_progress(self):
+        self.db.add_all([
+            TripStopProgress(
+                trip_id=1, stop_id=1, scheduled_time="07:45",
+                arrived_at=datetime(2026, 9, 1, 7, 38),
+                pickup_completed_at=datetime(2026, 9, 1, 7, 42), is_completed=True,
+            ),
+            # Same route/stop on a different run must never leak into trip 1.
+            TripStopProgress(
+                trip_id=2, stop_id=1, scheduled_time="08:15",
+                arrived_at=datetime(2026, 9, 1, 15, 10),
+            ),
+        ])
+        self.db.commit()
+        detail = self.router.parent_child_trip_detail(
+            db=self.db, school_id=1, student_id=101, trip_id=1,
+            current_user=self._parent(10),
+        )
+        self.assertEqual(len(detail["stop_progress"]), 1)
+        self.assertEqual(detail["stop_progress"][0]["arrived_at"], datetime(2026, 9, 1, 7, 38))
+        self.assertEqual(detail["stop_progress"][0]["scheduled_time"], "07:45")
 
     def test_admin_detail_validates_against_response_schema(self):
         from services.transport_service.schemas import AdminTripDetailRead
@@ -880,7 +918,7 @@ class TripHistoryApiTests(unittest.TestCase):
         self.assertEqual([r["trip_id"] for r in rows], [5])
         self.assertEqual(rows[0]["boarding_status"], "pending")
 
-    def test_parent_scheduled_times_come_from_route_stops(self):
+    def test_parent_scheduled_times_come_from_trip_snapshots(self):
         rows = self.router.parent_child_trips(
             db=self.db, school_id=1, student_id=101, include_active=True,
             current_user=self._parent(10),

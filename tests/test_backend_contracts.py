@@ -486,6 +486,13 @@ class BackendContractTests(unittest.TestCase):
             "vehicle_number TO vehicle",
             "cancelled_reason TO cancellation_reason",
             "schoolers.trip_students",
+            "schoolers.trip_stop_progress",
+            "CONSTRAINT trip_stop_progress_trip_stop_unique UNIQUE (trip_id, stop_id)",
+            "scheduled_start VARCHAR(15)",
+            "scheduled_end VARCHAR(15)",
+            "is_rider BOOLEAN NOT NULL DEFAULT true",
+            "scheduled_stop_id INTEGER",
+            "scheduled_time VARCHAR(15)",
         )
         for fragment in required_fragments:
             with self.subTest(fragment=fragment):
