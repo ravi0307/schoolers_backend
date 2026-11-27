@@ -821,6 +821,7 @@ def _attendance_days(db: Session, school_id: int, staff_id: int,
     q = db.query(
         StaffAttendance.date, StaffAttendance.status,
         StaffAttendance.check_in, StaffAttendance.check_out,
+        StaffAttendance.remarks,
     ).filter(
         StaffAttendance.staff_id == staff_id,
         StaffAttendance.school_id == school_id,
@@ -837,8 +838,9 @@ def _attendance_days(db: Session, school_id: int, staff_id: int,
             "status": status,
             "check_in": str(check_in) if check_in else None,
             "check_out": str(check_out) if check_out else None,
+            "remarks": remarks,
         }
-        for day, status, check_in, check_out in (
+        for day, status, check_in, check_out, remarks in (
             q.order_by(StaffAttendance.date.desc()).all()
         )
     ]
@@ -899,6 +901,7 @@ def _staff_attendance(db: Session, staff_id: int,
     day_query = db.query(
         StaffAttendance.date, StaffAttendance.status,
         StaffAttendance.check_in, StaffAttendance.check_out,
+        StaffAttendance.remarks,
     ).filter(StaffAttendance.staff_id == staff_id)
     if school_id is not None:
         day_query = day_query.filter(StaffAttendance.school_id == school_id)
@@ -911,8 +914,9 @@ def _staff_attendance(db: Session, staff_id: int,
             "status": status,
             "check_in": str(check_in) if check_in else None,
             "check_out": str(check_out) if check_out else None,
+            "remarks": remarks,
         }
-        for day, status, check_in, check_out in rows
+        for day, status, check_in, check_out, remarks in rows
     ]
     summary.update({
         "from_date": days[-1]["date"] if days else None,
@@ -925,23 +929,32 @@ def _staff_attendance(db: Session, staff_id: int,
 
 def _salary(db: Session, school_id: int, staff_id: int,
             months: int, today: date | None,
-            window: list[str] | None = None) -> dict:
+            window: list[str] | None = None,
+            all_months: bool = False) -> dict:
     """The staff member's salary across a month window.
 
     The default window mirrors the accounts grid -- the same "last N months"
     the admin just used -- so the report and the grid cannot disagree about an
     unpaid month. An explicit window is used for a financial year.
+
+    `all_months` returns every payment on record instead of a rolling window.
+    The window is then the recorded months themselves, so an all-time history
+    never invents a dash for a month that predates the account.
     """
-    if window is None:
-        window = _recent_months(months, today)
     query = db.query(StaffSalary).filter(
         StaffSalary.staff_id == staff_id,
         StaffSalary.school_id == school_id,
     )
-    # An explicit window (even empty) restricts results; None means no window filter.
-    if window is not None:
-        query = query.filter(StaffSalary.month.in_(window))
-    rows = query.order_by(StaffSalary.month).all()
+    if all_months:
+        rows = query.order_by(StaffSalary.month).all()
+        window = [row.month for row in rows]
+    else:
+        if window is None:
+            window = _recent_months(months, today)
+        # An explicit window (even empty) restricts results; None means no window filter.
+        if window is not None:
+            query = query.filter(StaffSalary.month.in_(window))
+        rows = query.order_by(StaffSalary.month).all()
     records = [
         {
             "month": row.month,
@@ -975,13 +988,17 @@ def staff_self_summary(
     months: int = DEFAULT_SALARY_MONTHS,
     salary_end: str | None = None,
     attendance_month: str | None = None,
+    salary_all: bool = False,
 ) -> dict | None:
     """One staff member's own salary and attendance, for their profile page."""
     staff = _staff_or_none(db, school_id, staff_id)
     if staff is None:
         return None
 
-    salary = _salary(db, school_id, staff_id, months, _month_anchor(salary_end))
+    salary = _salary(
+        db, school_id, staff_id, months, _month_anchor(salary_end),
+        all_months=salary_all,
+    )
     attendance = _attendance_counts(db, school_id, staff.staff_id, attendance_month)
     days = _attendance_days(db, school_id, staff.staff_id, attendance_month)
 

@@ -508,6 +508,7 @@ def _announcement_read_ids(
 ) -> tuple[set[int], set[int]]:
     """Batch-load read state for candidate rows (acknowledged, notification-read).
 
+    Both publish and update broadcast event keys count as notification reads.
     Keeps read filtering correct without one query per announcement before the
     page is selected.
     """
@@ -523,14 +524,21 @@ def _announcement_read_ids(
         )
         .all()
     }
-    keys = {f"broadcast:{broadcast_id}:published" for broadcast_id in ids}
+    published_keys = {f"broadcast:{broadcast_id}:published" for broadcast_id in ids}
+    key_filters = [ParentNotification.source_event_key.in_(published_keys)]
+    key_filters.extend(
+        ParentNotification.source_event_key.startswith(
+            f"broadcast:{broadcast_id}:updated:"
+        )
+        for broadcast_id in ids
+    )
     notification_read = {
         int(row[0].split(":")[1])
         for row in db.query(ParentNotification.source_event_key)
         .filter(
             ParentNotification.recipient_user_id == user_id,
             ParentNotification.source_type == "broadcast",
-            ParentNotification.source_event_key.in_(keys),
+            or_(*key_filters),
             ParentNotification.read_at.is_not(None),
         )
         .all()
@@ -665,6 +673,7 @@ def _notifiable_broadcast(broadcast: Broadcast) -> bool:
     return (
         broadcast.publication_status == "published"
         and broadcast.priority in ("important", "urgent")
+        and (broadcast.expires_at is None or broadcast.expires_at >= _now())
     )
 
 

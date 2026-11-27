@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from common.models import (
@@ -9,6 +9,7 @@ from common.models import (
     ExaminationType, GradeScale, GradeLevel,
     Examination, ExaminationSession, ExaminationSessionVersion,
     Mark, ClassSubject, StudentSubject,
+    Parent, ParentStudent, ClassEnrollment,
 )
 from common.holidays import (
     expand_holiday_range,
@@ -1594,6 +1595,72 @@ def complete_session(db: Session, exam, session, user_id: int | None):
     return session, []
 
 
+def class_ids_for_parent(db: Session, school_id: int, parent_id: int, year_id: int | None = None) -> list[int]:
+    """Class ids the parent may read examination schedules for.
+
+    For a specific year: look up the enrollment table, which preserves
+    class assignments through promotion. A student promoted from 8-A to 9-A
+    would appear in 8-A's historical sessions for year 1, and 9-A's
+    sessions for year 2. If a child has no enrollment for that year, use
+    their current class if they are active.
+
+    Without year context: fall back to current class cache. Used by
+    the non-year-filtered attendance/marks endpoints.
+
+    The join requires the parent and student to share a school, so a corrupt
+    or guessed linkage spanning schools contributes nothing. An empty list is
+    meaningful: it must filter everything out, never mean "no filter".
+    """
+    _ACTIVE_ENROLLMENT = ("enrolled", "promoted", "retained", "new")
+
+    if year_id is not None:
+        rows = (
+            db.query(func.coalesce(ClassEnrollment.class_id, Student.class_id))
+            .select_from(Student)
+            .outerjoin(
+                ClassEnrollment,
+                and_(
+                    ClassEnrollment.student_id == Student.student_id,
+                    ClassEnrollment.academic_year_id == year_id,
+                ),
+            )
+            .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+            .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+            .filter(
+                ParentStudent.parent_id == parent_id,
+                Parent.school_id == school_id,
+                Student.school_id == school_id,
+                or_(
+                    ClassEnrollment.status.in_(_ACTIVE_ENROLLMENT),
+                    and_(
+                        ClassEnrollment.enroll_id.is_(None),
+                        Student.is_active.is_(True),
+                        Student.class_id.is_not(None),
+                    ),
+                ),
+            )
+            .distinct()
+            .all()
+        )
+    else:
+        # Current view: use the student's current class
+        rows = (
+            db.query(Student.class_id)
+            .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+            .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+            .filter(
+                ParentStudent.parent_id == parent_id,
+                Parent.school_id == school_id,
+                Student.school_id == school_id,
+                Student.is_active.is_(True),
+                Student.class_id.isnot(None),
+            )
+            .distinct()
+            .all()
+        )
+    return [row[0] for row in rows]
+
+
 def timetable(
     db: Session,
     school_id: int,
@@ -1601,6 +1668,7 @@ def timetable(
     class_id: int | None = None,
     date_from=None,
     date_to=None,
+    class_ids: list[int] | None = None,
 ):
     """Session rows with their exam/class/subject names, ordered by slot."""
     query = (
@@ -1621,6 +1689,8 @@ def timetable(
         query = query.filter(Examination.year_id == year_id)
     if class_id is not None:
         query = query.filter(ExaminationSession.class_id == class_id)
+    if class_ids is not None:
+        query = query.filter(ExaminationSession.class_id.in_(class_ids))
     if date_from is not None:
         query = query.filter(ExaminationSession.date >= date_from)
     if date_to is not None:

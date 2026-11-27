@@ -33,7 +33,14 @@ def _reviewer_names(db: Session, user_ids: set[int]) -> dict[int, str]:
                 row = db.query(Staff.name).filter(Staff.staff_id == user.linked_person_id).first()
             if row:
                 name = row[0]
-        names[user.user_id] = name or user.username
+        if name:
+            names[user.user_id] = name
+        elif user.role == "admin":
+            # The school's own admin login has no linked person row, so its
+            # username ("blue.horizon") is not a useful approver name.
+            names[user.user_id] = "School Admin"
+        else:
+            names[user.user_id] = user.username
     return names
 
 
@@ -41,23 +48,37 @@ def _attach_reviewer_info(db: Session, leaves: list[LeaveRequest]) -> list[Leave
     """Add response-only reviewer fields from the audit columns.
 
     ``modified_by`` / ``modified_at`` are stamped by the audit layer on the
-    approve/reject update. Historical rows written directly by the seed have
-    no actor, so they stay NULL instead of inventing a reviewer.
+    approve/reject update. While a request is Pending these columns hold the
+    creator and creation time, so we leave reviewer fields NULL until a
+    decision exists. Historical rows written directly by the seed have no
+    actor, so they stay NULL instead of inventing a reviewer.
     """
     actor_ids = {leave.modified_by for leave in leaves if leave.modified_by is not None}
     names = _reviewer_names(db, actor_ids)
     for leave in leaves:
         name = names.get(leave.modified_by) if leave.modified_by is not None else None
-        leave.reviewed_by = name
-        leave.reviewed_at = leave.modified_at if name else None
+        decided = leave.status != "Pending"
+        leave.reviewed_by = name if decided else None
+        leave.reviewed_at = leave.modified_at if name and decided else None
     return leaves
 
 
-def create(db: Session, school_id: int, data: dict) -> LeaveRequest:
+def create(
+    db: Session, school_id: int, data: dict, *, commit: bool = True
+) -> LeaveRequest:
+    """Create a leave request.
+
+    Callers that also write parent notifications pass ``commit=False`` so the
+    leave and those notifications commit as one unit. ``flush`` still assigns
+    the id needed by notification event keys.
+    """
     leave = LeaveRequest(school_id=school_id, **data)
     db.add(leave)
-    db.commit()
-    db.refresh(leave)
+    if commit:
+        db.commit()
+        db.refresh(leave)
+    else:
+        db.flush()
     return leave
 
 
@@ -101,7 +122,10 @@ def list_for_requester_names(
     )
     if requester_types:
         q = q.filter(LeaveRequest.requester_type.in_(requester_types))
-    return q.order_by(LeaveRequest.created_at.desc()).all()
+    rows = q.order_by(LeaveRequest.created_at.desc()).all()
+    # The requester's own history shows approval details too, so resolve the
+    # reviewer from the audit columns exactly like the admin view does.
+    return _attach_reviewer_info(db, rows)
 
 
 def child_student_ids_of_parent(db: Session, school_id: int, parent_id: int | None) -> list[int]:
@@ -151,14 +175,16 @@ def resolve_student_id(
         return student_id
     if parent_id is not None:
         matches = [
-            row[0]
+            row.student_id
             for row in query.filter(
                 Student.student_id.in_(child_student_ids_of_parent(db, school_id, parent_id)),
                 Student.name == requester_name,
             ).all()
         ]
     else:
-        matches = [row[0] for row in query.filter(Student.name == requester_name).all()]
+        matches = [
+            row.student_id for row in query.filter(Student.name == requester_name).all()
+        ]
     return matches[0] if len(matches) == 1 else None
 
 
@@ -213,6 +239,8 @@ def set_status(
     leave: LeaveRequest,
     status: str,
     remark: str | None = None,
+    *,
+    commit: bool = True,
 ) -> LeaveRequest:
     allowed = _REVIEW_TRANSITIONS.get(leave.status, set())
     if status not in allowed:
@@ -238,6 +266,7 @@ def set_status(
         db.rollback()
         raise ConflictError("Leave request was already reviewed")
 
-    db.commit()
+    if commit:
+        db.commit()
     db.refresh(leave)
     return _attach_reviewer_info(db, [leave])[0]

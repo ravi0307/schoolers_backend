@@ -1,13 +1,22 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from common.config import settings
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
-from common.exceptions import NotFoundError
-from common.models import Student
+from common.exceptions import AppError, ForbiddenError, NotFoundError
+from common.models import School, Student
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
+from common.storage import (
+    CATEGORY_DOCUMENTS,
+    media_type_for_filename,
+    resolve_upload_path,
+    save_document,
+)
 import repository as repo
 from schemas import LeaveRequestCreate, LeaveRequestRead, LeaveRequestReview
+
 
 router = APIRouter(prefix="/leave", tags=["leave"])
 
@@ -22,10 +31,12 @@ def _notify_leave(
     source_type: str,
     priority: str = "normal",
 ):
-    """Notify only the parents of the verified child on a leave request.
+    """Notify the verified child's parents and return the created notifications.
 
     Legacy rows without a student_id are deliberately silent: resolving those
     by display name would notify unrelated families with a namesake child.
+    This helper does not commit; the route commits the leave and notifications
+    together and schedules delivery only after that commit succeeds.
     """
     if leave.requester_type != "Student" or not leave.student_id:
         return
@@ -40,7 +51,9 @@ def _notify_leave(
     )
     if not student:
         return
-    created = notify_parents_for_student(
+    # The caller owns the transaction: the business write and these
+    # notification rows commit together, then deliveries are scheduled.
+    return notify_parents_for_student(
         db,
         student.student_id,
         category="leave",
@@ -55,9 +68,6 @@ def _notify_leave(
         priority=priority,
         deep_link="/parent/leave",
     )
-    if created:
-        db.commit()
-        schedule_deliveries(background_tasks, created)
 
 
 @router.post("", response_model=LeaveRequestRead, status_code=201)
@@ -79,6 +89,10 @@ def create_leave_request(
             data["requester_name"] = own_name
 
     if data.get("requester_type") == "Student":
+        # An unlinked parent must never reach the resolver with parent_id=None:
+        # that would accept any student_id in the school (an IDOR).
+        if current_user.role == "parent" and current_user.linked_person_id is None:
+            raise ForbiddenError("Parent account is not linked to a student record")
         # Store the verified child id at creation time. Notifications and the
         # parent's own history must never depend on a non-unique name.
         student_id = repo.resolve_student_id(
@@ -96,11 +110,13 @@ def create_leave_request(
     else:
         data.pop("student_id", None)
 
-    leave = repo.create(db, school_id, data)
-    _notify_leave(
+    leave = repo.create(db, school_id, data, commit=False)
+    created = _notify_leave(
         db, background_tasks, school_id, leave,
         title="Leave request submitted", source_type="submitted",
     )
+    db.commit()
+    schedule_deliveries(background_tasks, created)
     return leave
 
 
@@ -142,6 +158,52 @@ def list_my_leave_requests(
     )
 
 
+@router.post("/attachments", status_code=201)
+async def upload_leave_attachment(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent", "teacher", "staff", "pilot", "admin")),
+):
+    """Store an optional supporting document for a leave request.
+
+    Requesters upload here before creating the request, then send the returned
+    URL as ``attachment_url``. The file is private-write but publicly readable
+    by URL, the same pattern as school documents, so the drawer can link to it
+    without an Authorization header.
+    """
+    school = db.query(School).filter(School.school_id == school_id).first()
+    data = await file.read(settings.UPLOAD_MAX_BYTES + 1)
+    try:
+        filename = save_document(
+            data,
+            file.content_type or "",
+            school_id=school_id,
+            school_name=school.name if school else "",
+        )
+    except ValueError as exc:
+        raise AppError(str(exc)) from exc
+    return {
+        "url": f"/api/v1/leave/attachments/{school_id}/{filename}",
+        "filename": filename,
+    }
+
+
+@router.get("/attachments/{school_id}/{filename}")
+def serve_leave_attachment(school_id: int, filename: str, db: Session = Depends(get_db)):
+    school = db.query(School).filter(School.school_id == school_id).first()
+    try:
+        path = resolve_upload_path(
+            filename,
+            school_id=school_id,
+            school_name=school.name if school else None,
+            category=CATEGORY_DOCUMENTS,
+        )
+    except FileNotFoundError:
+        raise NotFoundError("File not found") from None
+    return FileResponse(path, media_type=media_type_for_filename(filename))
+
+
 @router.patch("/{leave_id}/approve", response_model=LeaveRequestRead)
 def approve(
     leave_id: int,
@@ -154,11 +216,15 @@ def approve(
     leave = repo.get(db, school_id, leave_id)
     if not leave:
         raise NotFoundError("Leave request not found")
-    leave = repo.set_status(db, leave, "Approved", remark=payload.remark if payload else None)
-    _notify_leave(
+    leave = repo.set_status(
+        db, leave, "Approved", remark=payload.remark if payload else None, commit=False
+    )
+    created = _notify_leave(
         db, background_tasks, school_id, leave,
         title="Leave request approved", source_type="approved", priority="important",
     )
+    db.commit()
+    schedule_deliveries(background_tasks, created)
     return leave
 
 
@@ -174,9 +240,13 @@ def reject(
     leave = repo.get(db, school_id, leave_id)
     if not leave:
         raise NotFoundError("Leave request not found")
-    leave = repo.set_status(db, leave, "Rejected", remark=payload.remark if payload else None)
-    _notify_leave(
+    leave = repo.set_status(
+        db, leave, "Rejected", remark=payload.remark if payload else None, commit=False
+    )
+    created = _notify_leave(
         db, background_tasks, school_id, leave,
         title="Leave request rejected", source_type="rejected", priority="important",
     )
+    db.commit()
+    schedule_deliveries(background_tasks, created)
     return leave

@@ -349,6 +349,53 @@ class ParentCommunicationTests(unittest.TestCase):
             .count(),
         )
 
+    def test_expired_broadcast_never_notifies_parents(self):
+        expired = self._broadcast(
+            23, SCHOOL_A, "school", "Expired urgent", "urgent",
+            expires_at=datetime.now() - timedelta(minutes=1),
+        )
+        self.db.add(expired)
+        self.db.commit()
+        self.assertEqual([], repo.notify_announcement_published(self.db, expired))
+        self.assertEqual([], repo.notify_announcement_updated(self.db, expired))
+        self.assertEqual(
+            0,
+            self.db.query(ParentNotification)
+            .filter(
+                ParentNotification.source_event_key.in_(
+                    [
+                        "broadcast:23:published",
+                        "broadcast:23:updated:urgent:published",
+                    ]
+                )
+            )
+            .count(),
+        )
+
+    def test_update_notification_marks_announcement_read(self):
+        # A read update notification uses a key with priority/status suffixes;
+        # it must count as read just like the publish notification does.
+        self._make_notification(
+            30, source_type="broadcast",
+            key="broadcast:1:updated:important:published", read_at=NOW,
+        )
+        # An unread update for a different announcement must not mark it read.
+        self._make_notification(
+            31, source_type="broadcast",
+            key="broadcast:2:updated:important:published",
+        )
+        read = repo.list_parent_announcements(
+            self.db, SCHOOL_A, self.parent_user, read_status="read", page_size=50
+        )
+        read_ids = {item["broadcast_id"] for item in read["items"]}
+        self.assertIn(1, read_ids)
+        self.assertNotIn(2, read_ids)
+        unread = repo.list_parent_announcements(
+            self.db, SCHOOL_A, self.parent_user,
+            read_status="unread", page_size=50,
+        )
+        self.assertNotIn(1, {item["broadcast_id"] for item in unread["items"]})
+
     def test_route_broadcast_notifies_only_parents_on_that_route(self):
         broadcast = self._broadcast(
             21, SCHOOL_A, "route", "Route one urgent", "important", route_id=1

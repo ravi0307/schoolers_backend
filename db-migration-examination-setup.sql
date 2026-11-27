@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS schoolers.grade_scales (
     scale_id SERIAL PRIMARY KEY,
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     name VARCHAR(60) NOT NULL,
+    description VARCHAR(120),
     version INTEGER NOT NULL DEFAULT 1,
     supersedes_id INTEGER REFERENCES schoolers.grade_scales(scale_id) ON DELETE SET NULL,
     effective_from DATE,
@@ -68,10 +69,23 @@ CREATE TABLE IF NOT EXISTS schoolers.grade_levels (
     min_score INTEGER,
     max_score INTEGER,
     description VARCHAR(255),
+    grade_point INTEGER,
+    remark VARCHAR(255),
     modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT grade_levels_scale_id_label_key UNIQUE (scale_id, label)
 );
+-- Idempotent column additions for pre-existing tables.
+ALTER TABLE IF EXISTS schoolers.grade_scales
+    ADD COLUMN IF NOT EXISTS description VARCHAR(120);
+ALTER TABLE IF EXISTS schoolers.grade_levels
+    ADD COLUMN IF NOT EXISTS grade_point INTEGER;
+ALTER TABLE IF EXISTS schoolers.grade_levels
+    ADD COLUMN IF NOT EXISTS remark VARCHAR(255);
+-- Seed provenance is not recorded on existing scales. Names, school, version,
+-- and level layouts cannot prove that a row was created by the seed (which
+-- reuses existing natural keys). Do not backfill descriptions or level defaults
+-- here. seed/exams.py supplies them only when it creates a new scale.
 CREATE INDEX IF NOT EXISTS idx_grade_levels_scale
     ON schoolers.grade_levels (scale_id);
 

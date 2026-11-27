@@ -279,6 +279,7 @@ class GradeScale(AuditColumnsMixin, Base):
     scale_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     name = Column(String(60), nullable=False)
+    description = Column(String(120))
     version = Column(Integer, nullable=False, default=1, server_default="1")
     supersedes_id = Column(Integer, ForeignKey("grade_scales.scale_id", ondelete="SET NULL"))
     effective_from = Column(Date)
@@ -297,6 +298,8 @@ class GradeLevel(AuditColumnsMixin, Base):
     min_score = Column(Integer, nullable=True)
     max_score = Column(Integer, nullable=True)
     description = Column(String(255))
+    grade_point = Column(Integer, nullable=True)
+    remark = Column(String(255), nullable=True)
 
     __table_args__ = (UniqueConstraint("scale_id", "label"),)
 
@@ -1072,6 +1075,12 @@ class LeaveRequest(AuditColumnsMixin, Base):
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
     reason = Column(String(255))
+    # Optional classification ("Sick Leave", "Personal Leave", ...) so the
+    # requester and the reviewing admin can tell kinds of absence apart.
+    leave_type = Column(String(30))
+    # Optional supporting document, stored as the public URL returned by the
+    # leave attachment upload endpoint.
+    attachment_url = Column(String(500))
     status = Column(String(10), nullable=False, default="Pending")
     review_remark = Column(String(500))
     created_at = Column(DateTime, server_default=func.now())

@@ -221,6 +221,8 @@ class StaffAttendanceDay(BaseModel):
     status: str
     check_in: str | None = None
     check_out: str | None = None
+    # The note whoever marked the day left against it, when there was one.
+    remarks: str | None = None
 
 
 class StaffReportAttendance(BaseModel):
