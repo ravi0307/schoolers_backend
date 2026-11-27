@@ -24,6 +24,7 @@ from schemas import (
     ParentAnnouncement,
     ParentNotificationRecord,
     PreferenceUpdate,
+    ReadStatus,
     PreferencesResponse,
     PreferencesUpdate,
     UnreadCount,
@@ -161,7 +162,7 @@ def parent_communication_feed(
     important_only: bool = Query(default=False),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
-    read_status: str | None = Query(default=None),
+    read_status: ReadStatus = Query(default=None),
     sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
@@ -214,7 +215,7 @@ def parent_announcements(
     date_to: date | None = Query(default=None),
     academic_year_id: int | None = Query(default=None),
     grade_level_id: int | None = Query(default=None),
-    read_status: str | None = Query(default=None),
+    read_status: ReadStatus = Query(default=None),
     sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
@@ -284,20 +285,26 @@ def acknowledge_parent_announcement(
 
 @router.get("/parent/notifications/unread-count", response_model=UnreadCount)
 def parent_unread_count(
+    student_id: int | None = STUDENT_PARAM,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent")),
 ):
-    return {"count": repo.unread_notification_count(db, school_id, current_user)}
+    return {
+        "count": repo.unread_notification_count(
+            db, school_id, current_user, student_id=student_id
+        )
+    }
 
 
 @router.patch("/parent/notifications/read-all", response_model=dict)
 def parent_mark_all_read(
+    student_id: int | None = STUDENT_PARAM,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent")),
 ):
-    return repo.mark_all_notifications_read(db, school_id, current_user)
+    return repo.mark_all_notifications_read(db, school_id, current_user, student_id=student_id)
 
 
 @router.get("/parent/notifications", response_model=NotificationList)
@@ -305,7 +312,7 @@ def parent_notifications(
     student_id: int | None = STUDENT_PARAM,
     category: str | None = Query(default=None),
     priority: str | None = Query(default=None),
-    read_status: str | None = Query(default=None),
+    read_status: ReadStatus = Query(default=None),
     search: str | None = Query(default=None),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
@@ -327,11 +334,14 @@ def parent_notifications(
 @router.get("/parent/notifications/{notification_id}", response_model=ParentNotificationRecord)
 def parent_notification_detail(
     notification_id: int,
+    student_id: int | None = STUDENT_PARAM,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent")),
 ):
-    return repo.get_parent_notification(db, school_id, notification_id, current_user)
+    return repo.get_parent_notification(
+        db, school_id, notification_id, current_user, student_id=student_id
+    )
 
 
 @router.patch(

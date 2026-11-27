@@ -526,6 +526,41 @@ class BackendContractTests(unittest.TestCase):
                 self.assertIn(fragment, consolidated)
                 self.assertIn(fragment, standalone)
 
+    def test_barter_marketplace_tables_are_in_both_migration_files(self):
+        """The parent barter marketplace must exist in fresh and repaired DBs."""
+        consolidated = (ROOT / "db-migrations.sql").read_text(encoding="utf-8")
+        standalone = (ROOT / "db-migration-parent-barter.sql").read_text(encoding="utf-8")
+        required_fragments = (
+            "ADD COLUMN IF NOT EXISTS seller_user_id INTEGER",
+            "ADD COLUMN IF NOT EXISTS status VARCHAR(12) NOT NULL DEFAULT 'active'",
+            "ALTER TABLE schoolers.barter_listings ADD PRIMARY KEY (listing_id)",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_requests",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_transactions",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_favourites",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_images",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_inquiries",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_reports",
+            "barter_favourites_user_listing_unique UNIQUE (user_id, listing_id)",
+            "idx_barter_requests_one_accepted",
+        )
+        for fragment in required_fragments:
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, consolidated)
+                self.assertIn(fragment, standalone)
+        for migration in (consolidated, standalone):
+            # INTEGER SERIAL is invalid Postgres and silently broke fresh runs.
+            self.assertNotIn("INTEGER SERIAL", migration)
+
+        router = (ROOT / "services" / "barter_service" / "router.py").read_text(encoding="utf-8")
+        self.assertIn('require_role("parent")', router)
+        self.assertIn("require_school_scope", router)
+        for route in (
+            '"/listings"', '"/my-listings"', '"/summary"', '"/requests"',
+            '"/transactions"', '"/favourites"', '"/images"', '"/inquiries"',
+            '"/reports"',
+        ):
+            self.assertIn(route, router)
+
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""
         router = (ROOT / "services" / "academics_service" / "router.py").read_text(encoding="utf-8")

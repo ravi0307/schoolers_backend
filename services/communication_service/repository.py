@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from types import SimpleNamespace
 from typing import Sequence
 
 from sqlalchemy import and_, or_
@@ -87,6 +88,48 @@ def _published_filter():
     )
 
 
+def _active_notification_filter():
+    """Inbox rows that are still current, independent of their read state."""
+    return and_(
+        ParentNotification.is_active.is_(True),
+        or_(
+            ParentNotification.expires_at.is_(None),
+            ParentNotification.expires_at >= _now(),
+        ),
+    )
+
+
+def _notification_scope_filter(school_id: int, user_id: int, student: Student | None = None):
+    """Only this parent's current notifications; child scope also keeps
+    school-wide notices, which are not tied to a single student."""
+    clauses = [
+        ParentNotification.school_id == school_id,
+        ParentNotification.recipient_user_id == user_id,
+        _active_notification_filter(),
+    ]
+    if student:
+        clauses.append(
+            or_(
+                ParentNotification.student_id == student.student_id,
+                ParentNotification.student_id.is_(None),
+            )
+        )
+    return and_(*clauses)
+
+
+def _notification_student(db: Session, notification: ParentNotification) -> Student | None:
+    if not notification.student_id:
+        return None
+    return (
+        db.query(Student)
+        .filter(
+            Student.student_id == notification.student_id,
+            Student.school_id == notification.school_id,
+        )
+        .first()
+    )
+
+
 def _validate_targets(db: Session, school_id: int, data: dict) -> None:
     class_id = data.get("class_id")
     if class_id is not None:
@@ -165,19 +208,31 @@ def create_broadcast(
     return b
 
 
-def _parent_visible_filter(db: Session, parent_id: int):
+def _parent_visible_filter(db: Session, school_id: int, parent_id: int):
     """Broadcasts a parent may see: school-wide, their children's classes,
-    and the transport routes their children ride."""
+    and the transport routes their children ride.
+
+    Every linked-student subquery is school-scoped so a stale or malformed
+    parent_student row can never widen visibility across tenants.
+    """
     child_classes = (
         db.query(Student.class_id)
         .join(ParentStudent, ParentStudent.student_id == Student.student_id)
-        .filter(ParentStudent.parent_id == parent_id)
+        .filter(
+            ParentStudent.parent_id == parent_id,
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+        )
     )
     child_routes = (
         db.query(RouteStudent.route_id)
         .join(Student, Student.student_id == RouteStudent.student_id)
         .join(ParentStudent, ParentStudent.student_id == Student.student_id)
-        .filter(ParentStudent.parent_id == parent_id)
+        .filter(
+            ParentStudent.parent_id == parent_id,
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+        )
     )
     return or_(
         Broadcast.scope == "school",
@@ -289,7 +344,7 @@ def list_broadcasts(
         # Parents never see drafts, expired or archived announcements.
         q = q.filter(_published_filter())
         if current_user.linked_person_id is not None:
-            q = q.filter(_parent_visible_filter(db, current_user.linked_person_id))
+            q = q.filter(_parent_visible_filter(db, school_id, current_user.linked_person_id))
         else:
             # An unlinked parent has no children to scope by — only school-wide
             # announcements are safe to show, never class/route/pilot feeds.
@@ -417,7 +472,11 @@ def _linked_student(db: Session, school_id: int, parent: Parent, student_id: int
 def _child_visible_filter(db: Session, student: Student):
     child_routes = (
         db.query(RouteStudent.route_id)
-        .filter(RouteStudent.student_id == student.student_id)
+        .join(Student, Student.student_id == RouteStudent.student_id)
+        .filter(
+            RouteStudent.student_id == student.student_id,
+            Student.school_id == student.school_id,
+        )
     )
     return or_(
         Broadcast.scope == "school",
@@ -435,7 +494,7 @@ def _visible_announcements_query(
             Broadcast.school_id == school_id,
             Broadcast.is_active.is_(True),
             _published_filter(),
-            _parent_visible_filter(db, parent.parent_id),
+            _parent_visible_filter(db, school_id, parent.parent_id),
         )
     )
     if student:
@@ -891,12 +950,8 @@ def list_parent_notifications(
     parent, user = _parent_context(db, current_user)
     student = _linked_student(db, school_id, parent, student_id) if student_id else None
     query = db.query(ParentNotification).filter(
-        ParentNotification.school_id == school_id,
-        ParentNotification.recipient_user_id == user.user_id,
-        ParentNotification.is_active.is_(True),
+        _notification_scope_filter(school_id, user.user_id, student)
     )
-    if student:
-        query = query.filter(ParentNotification.student_id == student.student_id)
     if category:
         query = query.filter(ParentNotification.category == category)
     if priority:
@@ -936,28 +991,24 @@ def list_parent_notifications(
 
 
 def get_parent_notification(
-    db: Session, school_id: int, notification_id: int, current_user: CurrentUser
+    db: Session, school_id: int, notification_id: int, current_user: CurrentUser,
+    *, student_id: int | None = None,
 ) -> dict:
     parent, user = _parent_context(db, current_user)
+    student = _linked_student(db, school_id, parent, student_id) if student_id else None
     notification = (
         db.query(ParentNotification)
         .filter(
             ParentNotification.notification_id == notification_id,
-            ParentNotification.school_id == school_id,
-            ParentNotification.recipient_user_id == user.user_id,
-            ParentNotification.is_active.is_(True),
+            _notification_scope_filter(school_id, user.user_id, student),
         )
         .first()
     )
     if not notification:
         raise NotFoundError("Notification not found")
-    student = (
-        db.query(Student)
-        .filter(Student.student_id == notification.student_id)
-        .first()
-        if notification.student_id else None
-    )
-    return _notification_view(db, notification, student)
+    if student and notification.student_id not in (None, student.student_id):
+        raise NotFoundError("Notification not found")
+    return _notification_view(db, notification, _notification_student(db, notification))
 
 
 def _get_owned_notification(db, school_id, notification_id, user_id) -> ParentNotification:
@@ -965,9 +1016,7 @@ def _get_owned_notification(db, school_id, notification_id, user_id) -> ParentNo
         db.query(ParentNotification)
         .filter(
             ParentNotification.notification_id == notification_id,
-            ParentNotification.school_id == school_id,
-            ParentNotification.recipient_user_id == user_id,
-            ParentNotification.is_active.is_(True),
+            _notification_scope_filter(school_id, user_id),
         )
         .first()
     )
@@ -984,17 +1033,19 @@ def set_notification_read(
     notification.read_at = _now() if read else None
     db.commit()
     db.refresh(notification)
-    return _notification_view(db, notification)
+    return _notification_view(db, notification, _notification_student(db, notification))
 
 
-def mark_all_notifications_read(db: Session, school_id: int, current_user: CurrentUser) -> dict:
-    _, user = _parent_context(db, current_user)
+def mark_all_notifications_read(
+    db: Session, school_id: int, current_user: CurrentUser,
+    *, student_id: int | None = None,
+) -> dict:
+    parent, user = _parent_context(db, current_user)
+    student = _linked_student(db, school_id, parent, student_id) if student_id else None
     updated = (
         db.query(ParentNotification)
         .filter(
-            ParentNotification.school_id == school_id,
-            ParentNotification.recipient_user_id == user.user_id,
-            ParentNotification.is_active.is_(True),
+            _notification_scope_filter(school_id, user.user_id, student),
             ParentNotification.read_at.is_(None),
         )
         .update({"read_at": _now()}, synchronize_session=False)
@@ -1003,14 +1054,16 @@ def mark_all_notifications_read(db: Session, school_id: int, current_user: Curre
     return {"updated": updated}
 
 
-def unread_notification_count(db: Session, school_id: int, current_user: CurrentUser) -> int:
-    _, user = _parent_context(db, current_user)
+def unread_notification_count(
+    db: Session, school_id: int, current_user: CurrentUser,
+    *, student_id: int | None = None,
+) -> int:
+    parent, user = _parent_context(db, current_user)
+    student = _linked_student(db, school_id, parent, student_id) if student_id else None
     return (
         db.query(ParentNotification)
         .filter(
-            ParentNotification.school_id == school_id,
-            ParentNotification.recipient_user_id == user.user_id,
-            ParentNotification.is_active.is_(True),
+            _notification_scope_filter(school_id, user.user_id, student),
             ParentNotification.read_at.is_(None),
         )
         .count()
@@ -1040,6 +1093,7 @@ def communication_feed(
     priority_filter: str | tuple[str, ...] | None = (
         ("important", "urgent") if important_only else priority
     )
+    parent, user = _parent_context(db, current_user)
     items: list[dict] = []
     if item_type in (None, "announcement"):
         announcements = list_parent_announcements(
@@ -1047,7 +1101,18 @@ def communication_feed(
             category=category, priority=priority_filter, date_from=date_from, date_to=date_to,
             read_status=read_status, sort=sort, fetch_all=True,
         )["items"]
+        acknowledged, notification_read = _announcement_read_ids(
+            db,
+            [SimpleNamespace(broadcast_id=item["broadcast_id"]) for item in announcements],
+            parent,
+            user.user_id,
+        )
         for item in announcements:
+            read = (
+                item["broadcast_id"] in acknowledged
+                if item["acknowledgement_required"]
+                else item["broadcast_id"] in notification_read
+            )
             items.append({
                 "id": item["broadcast_id"],
                 "type": "announcement",
@@ -1059,7 +1124,7 @@ def communication_feed(
                 "created_at": item["published_at"],
                 "student_id": item["student_id"],
                 "child_name": item["child_name"],
-                "read": item["acknowledged_at"] is not None if item["acknowledgement_required"] else False,
+                "read": read,
                 "attachment_indicator": item["attachment_indicator"],
                 "acknowledgement_required": item["acknowledgement_required"],
                 "acknowledged": item["acknowledged_at"] is not None,
@@ -1155,22 +1220,16 @@ def communication_summary(
     important_announcements = announcements.filter(
         Broadcast.priority.in_(["important", "urgent"])
     ).count()
+    notification_scope = _notification_scope_filter(school_id, user.user_id, student)
     unread = (
         db.query(ParentNotification)
-        .filter(
-            ParentNotification.school_id == school_id,
-            ParentNotification.recipient_user_id == user.user_id,
-            ParentNotification.is_active.is_(True),
-            ParentNotification.read_at.is_(None),
-        )
+        .filter(notification_scope, ParentNotification.read_at.is_(None))
         .count()
     )
     important_notifications = (
         db.query(ParentNotification)
         .filter(
-            ParentNotification.school_id == school_id,
-            ParentNotification.recipient_user_id == user.user_id,
-            ParentNotification.is_active.is_(True),
+            notification_scope,
             ParentNotification.priority.in_(["important", "urgent"]),
         )
         .count()

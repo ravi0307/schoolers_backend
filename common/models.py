@@ -1395,16 +1395,186 @@ class Media(AuditColumnsMixin, Base):
 
 
 class BarterListing(AuditColumnsMixin, Base):
+    """A school-scoped marketplace listing.
+
+    `price` stays as the original display string for backwards compatibility
+    with seeded listings; `price_amount` is the numeric value used for range
+    filters and sorting. `is_active` is kept in sync with `status` so old
+    callers that only know the flag keep working.
+    """
     __tablename__ = "barter_listings"
 
     listing_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    # Identity is derived from the authenticated parent, never from the form.
+    seller_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     title = Column(String(150), nullable=False)
     price = Column(String(20), nullable=False)
     icon = Column(String(10))
     listed_by = Column(String(100), nullable=False)
+    description = Column(Text)
+    category = Column(String(40))
+    listing_type = Column(String(10), nullable=False, default="sale", server_default="sale")
+    condition = Column(String(20))
+    price_amount = Column(Numeric(12, 2))
+    negotiable = Column(Boolean, nullable=False, default=False, server_default="false")
+    exchange_item = Column(String(150))
+    exchange_preferences = Column(Text)
+    pickup_location = Column(String(120))
+    availability_notes = Column(Text)
+    status = Column(String(12), nullable=False, default="active", server_default="active")
+    expires_at = Column(DateTime)
+    views = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        CheckConstraint(
+            "listing_type IN ('sale', 'exchange', 'free')",
+            name="barter_listings_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'active', 'reserved', 'completed', 'withdrawn', 'expired')",
+            name="barter_listings_status_check",
+        ),
+        Index("ix_barter_listings_school_status", "school_id", "status"),
+    )
+
+
+class BarterRequest(AuditColumnsMixin, Base):
+    """An offer, purchase request or exchange proposal on a listing."""
+
+    __tablename__ = "barter_requests"
+
+    request_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    requester_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    owner_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    request_type = Column(String(12), nullable=False, default="purchase", server_default="purchase")
+    offered_price = Column(Numeric(12, 2))
+    exchange_listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
+    message = Column(Text)
+    counter_price = Column(Numeric(12, 2))
+    status = Column(String(12), nullable=False, default="pending", server_default="pending")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "request_type IN ('purchase', 'offer', 'exchange', 'request')",
+            name="barter_requests_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'rejected', 'countered', 'withdrawn', 'completed')",
+            name="barter_requests_status_check",
+        ),
+        Index("ix_barter_requests_school_listing", "school_id", "listing_id"),
+        Index("ix_barter_requests_school_requester", "school_id", "requester_user_id"),
+    )
+
+
+class BarterTransaction(AuditColumnsMixin, Base):
+    """Historical record of a completed or in-progress barter deal."""
+
+    __tablename__ = "barter_transactions"
+
+    transaction_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
+    request_id = Column(Integer, ForeignKey("barter_requests.request_id", ondelete="SET NULL"))
+    seller_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    buyer_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    transaction_type = Column(String(12), nullable=False)
+    final_price = Column(Numeric(12, 2))
+    status = Column(String(12), nullable=False, default="pending", server_default="pending")
+    seller_confirmed_at = Column(DateTime)
+    buyer_confirmed_at = Column(DateTime)
+    completed_at = Column(DateTime)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "transaction_type IN ('sale', 'exchange', 'free')",
+            name="barter_transactions_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'completed', 'cancelled')",
+            name="barter_transactions_status_check",
+        ),
+        Index("ix_barter_transactions_school", "school_id", "created_at"),
+    )
+
+
+class BarterFavourite(AuditColumnsMixin, Base):
+    __tablename__ = "barter_favourites"
+
+    favourite_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "listing_id", name="barter_favourites_user_listing_unique"),
+        Index("ix_barter_favourites_school_user", "school_id", "user_id"),
+    )
+
+
+class BarterImage(AuditColumnsMixin, Base):
+    """Reference to a file in the shared storage, scoped to a school.
+
+    Listing images are attached only after the uploader and the school have
+    been re-checked, and serving goes through an authenticated barter endpoint.
+    """
+    __tablename__ = "barter_images"
+
+    image_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"))
+    uploader_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    file_url = Column(String(255), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("ix_barter_images_school_listing", "school_id", "listing_id"),
+    )
+
+
+class BarterInquiry(AuditColumnsMixin, Base):
+    """A listing-specific conversation between two parents in one school."""
+
+    __tablename__ = "barter_inquiries"
+
+    inquiry_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    sender_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    recipient_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    status = Column(String(10), nullable=False, default="open", server_default="open")
+    messages = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint("status IN ('open', 'closed')", name="barter_inquiries_status_check"),
+        Index("ix_barter_inquiries_school", "school_id", "updated_at"),
+    )
+
+
+class BarterReport(AuditColumnsMixin, Base):
+    __tablename__ = "barter_reports"
+
+    report_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    reporter_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    reason = Column(String(40), nullable=False)
+    details = Column(Text)
+    status = Column(String(12), nullable=False, default="open", server_default="open")
+    created_at = Column(DateTime, server_default=func.now())
 
 
 class Activity(AuditColumnsMixin, Base):

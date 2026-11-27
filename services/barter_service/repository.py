@@ -1,37 +1,1264 @@
+"""Data access for the school-scoped parent barter marketplace.
+
+Every public function takes the school id resolved by `require_school_scope`
+from the signed token and re-resolves the parent behind that token. Listing
+ids are only ever looked up together with that school id, so a parent in one
+school cannot read, mutate or transact on another school's data even by
+passing a different id in the request.
+"""
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from common.models import BarterListing
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
+from common.models import (
+    BarterFavourite,
+    BarterImage,
+    BarterInquiry,
+    BarterListing,
+    BarterReport,
+    BarterRequest,
+    BarterTransaction,
+    School,
+    User,
+)
+from common.parent_notifications import resolve_parent_user
+from common.storage import resolve_upload_path, save_media
+try:  # the service runs with its own directory on PYTHONPATH
+    from schemas import CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES
+except ModuleNotFoundError:  # imported from the repository root by tests
+    from services.barter_service.schemas import CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES
+
+PAGE_SIZE_CAP = 100
+
+TERMINAL_STATUSES = {"completed", "withdrawn", "expired"}
+ACTIVE_STATUSES = {"active", "reserved", "draft"}
+STATUS_TRANSITIONS = {
+    "draft": {"active"},
+    "active": {"draft", "reserved", "withdrawn", "expired"},
+    "reserved": {"active", "completed", "withdrawn"},
+    "completed": set(),
+    "withdrawn": {"active"},
+    "expired": {"active"},
+}
+
+REQUEST_TYPE_FOR_LISTING = {
+    "sale": {"purchase", "offer"},
+    "exchange": {"exchange"},
+    "free": {"request"},
+}
+TRANSACTION_TYPE_FOR_LISTING = {
+    "sale": "sale",
+    "exchange": "exchange",
+    "free": "free",
+}
 
 
-def list_listings(db: Session, school_id: int) -> list[BarterListing]:
-    return db.query(BarterListing).filter(BarterListing.school_id == school_id, BarterListing.is_active.is_(True)).order_by(
-        BarterListing.created_at.desc()
-    ).all()
+def _now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def create_listing(db: Session, school_id: int, data: dict) -> BarterListing:
-    listing = BarterListing(school_id=school_id, **data)
+def _iso(value) -> str | None:
+    return value.isoformat() if value else None
+
+
+def _parent(db: Session, school_id: int | None, current_user):
+    """Resolve the verified parent behind the request (never from the body)."""
+    if school_id is None:
+        raise ForbiddenError("User is not associated with a school")
+    parent, _user = resolve_parent_user(
+        db, current_user.user_id, school_id, current_user.linked_person_id
+    )
+    return parent
+
+
+def _school_name(db: Session, school_id: int) -> str:
+    school = db.query(School).filter(School.school_id == school_id).first()
+    return school.name if school else ""
+
+
+def _lock(query, db: Session):
+    if db.get_bind().dialect.name == "postgresql":
+        return query.with_for_update()
+    return query
+
+
+def _listing_row(db: Session, school_id: int, listing_id: int) -> BarterListing:
+    listing = (
+        db.query(BarterListing)
+        .filter(
+            BarterListing.school_id == school_id,
+            BarterListing.listing_id == listing_id,
+        )
+        .first()
+    )
+    if not listing:
+        # Deliberately the same answer for "other school" and "does not exist".
+        raise NotFoundError("Listing not found")
+    return listing
+
+
+def _visible_listing(db: Session, school_id: int, listing_id: int) -> BarterListing:
+    listing = _listing_row(db, school_id, listing_id)
+    if (
+        not listing.is_active
+        or listing.status != "active"
+        or (listing.expires_at is not None and listing.expires_at <= _now())
+    ):
+        raise NotFoundError("Listing is not available")
+    return listing
+
+
+def _owns(listing: BarterListing, user_id: int, parent_name: str) -> bool:
+    if listing.seller_user_id == user_id:
+        return True
+    # Legacy rows were created before seller_user_id existed.
+    return listing.seller_user_id is None and listing.listed_by == parent_name
+
+
+def _owned_listing(db: Session, school_id: int, current_user, listing_id: int):
+    parent = _parent(db, school_id, current_user)
+    listing = _listing_row(db, school_id, listing_id)
+    if not _owns(listing, current_user.user_id, parent.name):
+        raise ForbiddenError("Only the listing owner can do that")
+    return listing, parent
+
+
+def _owner_user_id(db: Session, school_id: int, listing: BarterListing) -> int:
+    if listing.seller_user_id is not None:
+        return listing.seller_user_id
+    user = (
+        db.query(User)
+        .filter(User.school_id == school_id, User.linked_person_id.is_not(None))
+        .join(School, School.school_id == User.school_id)
+        .filter(User.role == "parent")
+        .all()
+    )
+    # Legacy fallback: resolve by the recorded display name in this school only.
+    from common.models import Parent
+
+    for candidate in user:
+        person = db.query(Parent).filter(Parent.parent_id == candidate.linked_person_id).first()
+        if person and person.name == listing.listed_by:
+            return candidate.user_id
+    raise ForbiddenError("Listing owner is no longer available")
+
+
+def _images_for(db: Session, school_id: int, listing_id: int) -> list[dict]:
+    rows = (
+        db.query(BarterImage)
+        .filter(
+            BarterImage.school_id == school_id,
+            BarterImage.listing_id == listing_id,
+            BarterImage.is_active.is_(True),
+        )
+        .order_by(BarterImage.image_id)
+        .all()
+    )
+    return [{"image_id": row.image_id, "file_url": row.file_url} for row in rows]
+
+
+def _attach_images(
+    db: Session, school_id: int, user_id: int, listing_id: int, image_ids: list[int]
+) -> None:
+    if not image_ids:
+        return
+    existing = _images_for(db, school_id, listing_id)
+    if len(existing) + len(image_ids) > 8:
+        raise AppError("A listing can have at most 8 images")
+    for image_id in image_ids:
+        image = (
+            db.query(BarterImage)
+            .filter(
+                BarterImage.image_id == image_id,
+                BarterImage.school_id == school_id,
+                BarterImage.uploader_user_id == user_id,
+                BarterImage.is_active.is_(True),
+                or_(
+                    BarterImage.listing_id.is_(None),
+                    BarterImage.listing_id == listing_id,
+                ),
+            )
+            .first()
+        )
+        if not image:
+            raise ForbiddenError("Image is not available for this listing")
+        image.listing_id = listing_id
+
+
+def _price_string(listing_type: str, amount) -> str:
+    if listing_type == "free":
+        return "Free"
+    if listing_type == "exchange":
+        return "Exchange"
+    return f"₹{amount:g}" if amount is not None else "₹0"
+
+
+def _listing_dict(
+    db: Session,
+    school_id: int,
+    listing: BarterListing,
+    user_id: int,
+    parent_name: str,
+    favourite_ids: set[int] | None = None,
+    school_name: str | None = None,
+) -> dict:
+    is_favourite = (
+        listing.listing_id in favourite_ids
+        if favourite_ids is not None
+        else db.query(BarterFavourite)
+        .filter(
+            BarterFavourite.school_id == school_id,
+            BarterFavourite.user_id == user_id,
+            BarterFavourite.listing_id == listing.listing_id,
+        )
+        .first()
+        is not None
+    )
+    return {
+        "listing_id": listing.listing_id,
+        "school_id": listing.school_id,
+        "title": listing.title,
+        "price": listing.price,
+        "icon": listing.icon,
+        "listed_by": listing.listed_by,
+        "seller_name": listing.listed_by,
+        "seller_user_id": listing.seller_user_id,
+        "description": listing.description,
+        "category": listing.category,
+        "listing_type": listing.listing_type or "sale",
+        "condition": listing.condition,
+        "price_amount": float(listing.price_amount) if listing.price_amount is not None else None,
+        "negotiable": bool(listing.negotiable),
+        "exchange_item": listing.exchange_item,
+        "exchange_preferences": listing.exchange_preferences,
+        "pickup_location": listing.pickup_location,
+        "availability_notes": listing.availability_notes,
+        "status": listing.status or "active",
+        "expires_at": _iso(listing.expires_at),
+        "views": listing.views or 0,
+        "created_at": _iso(listing.created_at),
+        "updated_at": _iso(listing.modified_at),
+        "school_name": school_name if school_name is not None else _school_name(db, school_id),
+        "images": _images_for(db, school_id, listing.listing_id),
+        "is_favourite": is_favourite,
+        "is_own": _owns(listing, user_id, parent_name),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Marketplace
+# ---------------------------------------------------------------------------
+def list_listings(
+    db: Session,
+    school_id: int,
+    current_user,
+    *,
+    search: str | None = None,
+    category: str | None = None,
+    listing_type: str | None = None,
+    condition: str | None = None,
+    min_price: float | None = None,
+    max_price: float | None = None,
+    location: str | None = None,
+    availability: str | None = None,
+    sort: str = "newest",
+    page: int = 1,
+    page_size: int = 10,
+    scope: str = "all",
+) -> dict:
+    parent = _parent(db, school_id, current_user)
+    query = db.query(BarterListing).filter(BarterListing.school_id == school_id)
+    if scope == "requests":
+        requested = (
+            db.query(BarterRequest.listing_id)
+            .filter(
+                BarterRequest.school_id == school_id,
+                BarterRequest.requester_user_id == current_user.user_id,
+            )
+        )
+        query = query.filter(BarterListing.listing_id.in_(requested))
+    else:
+        query = query.filter(
+            BarterListing.is_active.is_(True),
+            BarterListing.status == "active",
+            or_(
+                BarterListing.expires_at.is_(None),
+                BarterListing.expires_at > _now(),
+            ),
+        )
+
+    if search:
+        pattern = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                BarterListing.title.ilike(pattern),
+                BarterListing.description.ilike(pattern),
+            )
+        )
+    if category:
+        query = query.filter(BarterListing.category == category)
+    if listing_type:
+        query = query.filter(BarterListing.listing_type == listing_type)
+    if condition:
+        query = query.filter(BarterListing.condition == condition)
+    if min_price is not None:
+        query = query.filter(BarterListing.price_amount >= min_price)
+    if max_price is not None:
+        query = query.filter(BarterListing.price_amount <= max_price)
+    if location:
+        query = query.filter(BarterListing.pickup_location.ilike(f"%{location.strip()}%"))
+    if availability:
+        query = query.filter(BarterListing.status == availability)
+
+    if sort == "price_asc":
+        query = query.order_by(BarterListing.price_amount.asc().nulls_last(), BarterListing.created_at.desc())
+    elif sort == "price_desc":
+        query = query.order_by(BarterListing.price_amount.desc().nulls_last(), BarterListing.created_at.desc())
+    else:
+        query = query.order_by(BarterListing.created_at.desc(), BarterListing.listing_id.desc())
+
+    total = query.count()
+    page = max(1, page)
+    page_size = min(PAGE_SIZE_CAP, max(1, page_size))
+    rows = query.offset((page - 1) * page_size).limit(page_size).all()
+    favourite_ids = {
+        row.listing_id
+        for row in db.query(BarterFavourite.listing_id)
+        .filter(
+            BarterFavourite.school_id == school_id,
+            BarterFavourite.user_id == current_user.user_id,
+        )
+        .all()
+    }
+    school_name = _school_name(db, school_id)
+    return {
+        "items": [
+            _listing_dict(db, school_id, row, current_user.user_id, parent.name, favourite_ids, school_name)
+            for row in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def get_listing(db: Session, school_id: int, current_user, listing_id: int) -> dict:
+    parent = _parent(db, school_id, current_user)
+    listing = _visible_listing(db, school_id, listing_id)
+    if not _owns(listing, current_user.user_id, parent.name):
+        listing.views = (listing.views or 0) + 1
+        db.commit()
+        db.refresh(listing)
+    return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
+
+
+def summary(db: Session, school_id: int, current_user) -> dict:
+    parent = _parent(db, school_id, current_user)
+    available = (
+        db.query(func.count(BarterListing.listing_id))
+        .filter(
+            BarterListing.school_id == school_id,
+            BarterListing.is_active.is_(True),
+            BarterListing.status == "active",
+            or_(BarterListing.expires_at.is_(None), BarterListing.expires_at > _now()),
+        )
+        .scalar()
+        or 0
+    )
+    mine = (
+        db.query(func.count(BarterListing.listing_id))
+        .filter(
+            BarterListing.school_id == school_id,
+            BarterListing.status.in_(("active", "reserved")),
+            or_(
+                BarterListing.seller_user_id == current_user.user_id,
+                (BarterListing.seller_user_id.is_(None) & (BarterListing.listed_by == parent.name)),
+            ),
+        )
+        .scalar()
+        or 0
+    )
+    pending = (
+        db.query(func.count(BarterRequest.request_id))
+        .filter(
+            BarterRequest.school_id == school_id,
+            BarterRequest.status == "pending",
+            or_(
+                BarterRequest.requester_user_id == current_user.user_id,
+                BarterRequest.owner_user_id == current_user.user_id,
+            ),
+        )
+        .scalar()
+        or 0
+    )
+    completed = (
+        db.query(func.count(BarterTransaction.transaction_id))
+        .filter(
+            BarterTransaction.school_id == school_id,
+            BarterTransaction.status == "completed",
+            or_(
+                BarterTransaction.seller_id == current_user.user_id,
+                BarterTransaction.buyer_id == current_user.user_id,
+            ),
+        )
+        .scalar()
+        or 0
+    )
+    return {
+        "available_items": available,
+        "my_active_listings": mine,
+        "my_pending_requests": pending,
+        "completed_exchanges": completed,
+        "school_name": _school_name(db, school_id),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Listing management
+# ---------------------------------------------------------------------------
+def create_listing(db: Session, school_id: int, current_user, data: dict) -> dict:
+    parent = _parent(db, school_id, current_user)
+    listing_type = data.get("listing_type") or "sale"
+    status = data.get("status") or "active"
+    amount = data.get("price_amount")
+    condition = data.get("condition")
+    category = data.get("category")
+
+    # Repeat the business rules here as well as in the schema so direct
+    # repository callers cannot publish an invalid listing.
+    if listing_type not in LISTING_TYPES:
+        raise AppError("Unknown listing type")
+    if status not in ("draft", "active"):
+        raise AppError("A new listing can only be draft or active")
+    if category is not None and category not in CATEGORIES:
+        raise AppError("Unknown category")
+    if condition is not None and condition not in CONDITIONS:
+        raise AppError("Unknown condition")
+    if status == "active":
+        if not condition:
+            raise AppError("Item condition is required for a published listing")
+        if listing_type == "sale" and (amount is None or amount < 0):
+            raise AppError("A published sale listing needs a non-negative asking price")
+        if listing_type == "exchange" and not (data.get("exchange_item") or data.get("exchange_preferences")):
+            raise AppError("An exchange listing needs an expected item or preferences")
+    if listing_type in ("free", "exchange"):
+        amount = None
+
+    listing = BarterListing(
+        school_id=school_id,
+        seller_user_id=current_user.user_id,
+        listed_by=parent.name,
+        title=data["title"].strip(),
+        price=_price_string(listing_type, amount),
+        icon=data.get("icon"),
+        description=data.get("description"),
+        category=data.get("category"),
+        listing_type=listing_type,
+        condition=data.get("condition"),
+        price_amount=amount,
+        negotiable=bool(data.get("negotiable")),
+        exchange_item=data.get("exchange_item"),
+        exchange_preferences=data.get("exchange_preferences"),
+        pickup_location=data.get("pickup_location"),
+        availability_notes=data.get("availability_notes"),
+        status=status,
+        expires_at=data.get("expires_at"),
+        is_active=status == "active",
+        views=0,
+    )
     db.add(listing)
+    db.flush()
+    _attach_images(db, school_id, current_user.user_id, listing.listing_id, data.get("image_ids") or [])
     db.commit()
     db.refresh(listing)
-    return listing
+    return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
 
 
-def get_listing(db: Session, school_id: int, listing_id: int) -> BarterListing | None:
-    return db.query(BarterListing).filter(
-        BarterListing.school_id == school_id, BarterListing.listing_id == listing_id, BarterListing.is_active.is_(True)
-    ).first()
+def update_listing(db: Session, school_id: int, current_user, listing_id: int, data: dict) -> dict:
+    listing, parent = _owned_listing(db, school_id, current_user, listing_id)
+    if listing.status == "completed":
+        raise ForbiddenError("Completed listings cannot be modified")
 
+    fields = (
+        "title", "description", "category", "condition", "negotiable",
+        "exchange_item", "exchange_preferences", "pickup_location",
+        "availability_notes", "expires_at",
+    )
+    for key in fields:
+        if key in data:
+            setattr(listing, key, data[key].strip() if isinstance(data[key], str) else data[key])
+    if "listing_type" in data:
+        listing.listing_type = data["listing_type"]
+    if "price_amount" in data:
+        listing.price_amount = data["price_amount"]
+        if listing.listing_type == "sale":
+            listing.price = _price_string("sale", data["price_amount"])
+    if listing.listing_type == "free":
+        listing.price = "Free"
+        listing.price_amount = None
+    elif listing.listing_type == "exchange":
+        listing.price = "Exchange"
+        listing.price_amount = None
+    if listing.status == "active":
+        if not listing.condition:
+            raise AppError("Item condition is required")
+        if listing.listing_type == "sale" and listing.price_amount is None:
+            raise AppError("An asking price is required for a sale listing")
+        if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
+            raise AppError("An exchange listing needs an expected item or preferences")
 
-def update_listing(db: Session, listing: BarterListing, data: dict) -> BarterListing:
-    for k, v in data.items():
-        if v is not None:
-            setattr(listing, k, v)
+    if "image_ids" in data:
+        for image in _images_for(db, school_id, listing_id):
+            db.query(BarterImage).filter(BarterImage.image_id == image["image_id"]).update(
+                {"is_active": False, "listing_id": None}
+            )
+        _attach_images(db, school_id, current_user.user_id, listing_id, data["image_ids"] or [])
     db.commit()
     db.refresh(listing)
-    return listing
+    return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
 
 
-def delete_listing(db: Session, listing: BarterListing) -> None:
+def set_listing_status(db: Session, school_id: int, current_user, listing_id: int, status: str) -> dict:
+    listing, parent = _owned_listing(db, school_id, current_user, listing_id)
+    if status not in LISTING_STATUSES:
+        raise AppError("Unknown listing status")
+    if listing.status == "completed":
+        raise ForbiddenError("Completed listings cannot be modified")
+    if status not in STATUS_TRANSITIONS.get(listing.status or "active", set()):
+        raise ConflictError(f"Cannot change a {listing.status} listing to {status}")
+    if status == "active":
+        if not listing.condition:
+            raise AppError("Item condition is required before publishing")
+        if listing.listing_type == "sale" and listing.price_amount is None:
+            raise AppError("An asking price is required before publishing")
+        if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
+            raise AppError("An exchange listing needs an expected item or preferences")
+    listing.status = status
+    listing.is_active = status in ACTIVE_STATUSES
+    db.commit()
+    db.refresh(listing)
+    return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
+
+
+def delete_listing(db: Session, school_id: int, current_user, listing_id: int) -> None:
+    listing, _parent_row = _owned_listing(db, school_id, current_user, listing_id)
+    if listing.status == "completed":
+        raise ForbiddenError("Completed listings are kept as transaction history")
+    listing.status = "withdrawn"
     listing.is_active = False
     db.commit()
+
+
+def my_listings(
+    db: Session, school_id: int, current_user, *, status: str | None = None,
+    page: int = 1, page_size: int = 10,
+) -> dict:
+    parent = _parent(db, school_id, current_user)
+    query = db.query(BarterListing).filter(
+        BarterListing.school_id == school_id,
+        or_(
+            BarterListing.seller_user_id == current_user.user_id,
+            (BarterListing.seller_user_id.is_(None) & (BarterListing.listed_by == parent.name)),
+        ),
+    )
+    if status == "all_active":
+        query = query.filter(BarterListing.status.in_(("active", "reserved")))
+    elif status:
+        query = query.filter(BarterListing.status == status)
+
+    total = query.count()
+    page = max(1, page)
+    page_size = min(PAGE_SIZE_CAP, max(1, page_size))
+    rows = query.order_by(BarterListing.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    school_name = _school_name(db, school_id)
+    return {
+        "items": [_listing_dict(db, school_id, row, current_user.user_id, parent.name, school_name=school_name) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Requests, offers and exchange proposals
+# ---------------------------------------------------------------------------
+def _request_dict(db: Session, school_id: int, row: BarterRequest, user_names: dict, titles: dict) -> dict:
+    listing = titles.get(row.listing_id)
+    exchanged = titles.get(row.exchange_listing_id) if row.exchange_listing_id else None
+    return {
+        "request_id": row.request_id,
+        "school_id": row.school_id,
+        "listing_id": row.listing_id,
+        "item_title": listing or "Unavailable listing",
+        "seller_name": user_names.get(row.owner_user_id) or "Parent",
+        "requester_name": user_names.get(row.requester_user_id) or "Parent",
+        "request_type": row.request_type,
+        "offered_price": float(row.offered_price) if row.offered_price is not None else None,
+        "counter_price": float(row.counter_price) if row.counter_price is not None else None,
+        "exchange_listing_id": row.exchange_listing_id,
+        "exchange_item_title": exchanged,
+        "message": row.message,
+        "status": row.status,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+        "latest_update": (row.status or "pending").capitalize(),
+    }
+
+
+def _display_names(db: Session, school_id: int, user_ids: set[int]) -> dict[int, str]:
+    """Parent display names, never private contact details."""
+    if not user_ids:
+        return {}
+    from common.models import Parent
+
+    users = (
+        db.query(User)
+        .filter(User.school_id == school_id, User.user_id.in_(user_ids))
+        .all()
+    )
+    people = {
+        row.parent_id: row.name
+        for row in db.query(Parent)
+        .filter(Parent.school_id == school_id, Parent.parent_id.in_({
+            user.linked_person_id for user in users if user.linked_person_id
+        }))
+        .all()
+    }
+    return {
+        user.user_id: people.get(user.linked_person_id) or user.username
+        for user in users
+    }
+
+
+def _request_context(db: Session, school_id: int, rows: list[BarterRequest]) -> tuple[dict, dict]:
+    user_ids = {row.owner_user_id for row in rows} | {row.requester_user_id for row in rows}
+    listing_ids = {row.listing_id for row in rows} | {
+        row.exchange_listing_id for row in rows if row.exchange_listing_id
+    }
+    names = _display_names(db, school_id, user_ids)
+    titles = {
+        row.listing_id: row.title
+        for row in db.query(BarterListing)
+        .filter(BarterListing.school_id == school_id, BarterListing.listing_id.in_(listing_ids))
+        .all()
+    } if listing_ids else {}
+    return names, titles
+
+
+def create_request(db: Session, school_id: int, current_user, data: dict) -> dict:
+    parent = _parent(db, school_id, current_user)
+    listing = _visible_listing(db, school_id, data["listing_id"])
+    if _owns(listing, current_user.user_id, parent.name):
+        raise ForbiddenError("You cannot request your own listing")
+
+    request_type = data.get("request_type") or "purchase"
+    allowed = REQUEST_TYPE_FOR_LISTING.get(listing.listing_type or "sale", set())
+    if request_type not in allowed:
+        raise AppError(f"A {listing.listing_type} listing only accepts {', '.join(sorted(allowed))} requests")
+
+    offered_price = data.get("offered_price")
+    exchange_listing_id = data.get("exchange_listing_id")
+    if request_type in ("purchase", "offer") and (offered_price is None or offered_price < 0):
+        raise AppError("Enter a valid offered price")
+    if request_type in ("exchange", "request"):
+        offered_price = None
+    if request_type == "exchange":
+        if exchange_listing_id is None:
+            raise AppError("Select one of your listings to exchange")
+        own = (
+            db.query(BarterListing)
+            .filter(
+                BarterListing.school_id == school_id,
+                BarterListing.listing_id == exchange_listing_id,
+                BarterListing.seller_user_id == current_user.user_id,
+                BarterListing.status.in_(("active", "reserved")),
+            )
+            .first()
+        )
+        if not own:
+            raise ForbiddenError("Exchange listings must be yours, active and in this school")
+
+    duplicate = (
+        _lock(
+            db.query(BarterRequest).filter(
+                BarterRequest.school_id == school_id,
+                BarterRequest.listing_id == listing.listing_id,
+                BarterRequest.requester_user_id == current_user.user_id,
+                BarterRequest.status.in_(("pending", "countered", "accepted")),
+            ),
+            db,
+        )
+        .first()
+    )
+    if duplicate:
+        raise ConflictError("You already have an active request on this listing")
+
+    row = BarterRequest(
+        school_id=school_id,
+        listing_id=listing.listing_id,
+        requester_user_id=current_user.user_id,
+        owner_user_id=_owner_user_id(db, school_id, listing),
+        request_type=request_type,
+        offered_price=offered_price,
+        exchange_listing_id=exchange_listing_id,
+        message=data.get("message"),
+        status="pending",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    names, titles = _request_context(db, school_id, [row])
+    return _request_dict(db, school_id, row, names, titles)
+
+
+def list_requests(
+    db: Session, school_id: int, current_user, *, direction: str = "sent",
+    page: int = 1, page_size: int = 10,
+) -> dict:
+    _parent(db, school_id, current_user)
+    field = (
+        BarterRequest.requester_user_id if direction == "sent" else BarterRequest.owner_user_id
+    )
+    query = db.query(BarterRequest).filter(
+        BarterRequest.school_id == school_id,
+        field == current_user.user_id,
+    )
+    total = query.count()
+    page = max(1, page)
+    page_size = min(PAGE_SIZE_CAP, max(1, page_size))
+    rows = query.order_by(BarterRequest.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    names, titles = _request_context(db, school_id, rows)
+    return {
+        "items": [_request_dict(db, school_id, row, names, titles) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _request_row(db: Session, school_id: int, request_id: int) -> BarterRequest:
+    row = (
+        db.query(BarterRequest)
+        .filter(BarterRequest.school_id == school_id, BarterRequest.request_id == request_id)
+        .first()
+    )
+    if not row:
+        raise NotFoundError("Request not found")
+    return row
+
+
+def respond_request(db: Session, school_id: int, current_user, request_id: int, action: str) -> dict:
+    _parent(db, school_id, current_user)
+    row = _lock(
+        db.query(BarterRequest).filter(
+            BarterRequest.school_id == school_id,
+            BarterRequest.request_id == request_id,
+        ),
+        db,
+    ).first()
+    if not row:
+        raise NotFoundError("Request not found")
+
+    owner = row.owner_user_id == current_user.user_id
+    requester = row.requester_user_id == current_user.user_id
+    if action in ("accept", "reject", "counter") and not owner:
+        raise ForbiddenError("Only the listing owner can do that")
+    if action == "withdraw" and not requester:
+        raise ForbiddenError("Only the requester can withdraw a request")
+    if row.status not in ("pending", "countered"):
+        raise ConflictError("This request is no longer active")
+
+    if action == "accept":
+        listing = _listing_row(db, school_id, row.listing_id)
+        if listing.status != "active":
+            raise ConflictError("The listing is no longer available")
+        taken = (
+            db.query(BarterRequest)
+            .filter(
+                BarterRequest.school_id == school_id,
+                BarterRequest.listing_id == listing.listing_id,
+                BarterRequest.status == "accepted",
+            )
+            .first()
+        )
+        if taken:
+            raise ConflictError("Another request has already reserved this item")
+        row.status = "accepted"
+        listing.status = "reserved"
+        listing.is_active = False
+        db.add(
+            BarterTransaction(
+                school_id=school_id,
+                listing_id=listing.listing_id,
+                request_id=row.request_id,
+                seller_id=row.owner_user_id,
+                buyer_id=row.requester_user_id,
+                transaction_type=TRANSACTION_TYPE_FOR_LISTING.get(listing.listing_type or "sale", "sale"),
+                final_price=row.offered_price if listing.listing_type == "sale" else None,
+                status="pending",
+            )
+        )
+        # Reject competing offers so only one deal stays active.
+        db.query(BarterRequest).filter(
+            BarterRequest.school_id == school_id,
+            BarterRequest.listing_id == listing.listing_id,
+            BarterRequest.request_id != row.request_id,
+            BarterRequest.status == "pending",
+        ).update({"status": "rejected"})
+    elif action == "reject":
+        row.status = "rejected"
+    elif action == "withdraw":
+        row.status = "withdrawn"
+    elif action == "counter":
+        raise AppError("Use the counter-offer endpoint to propose a price")
+    else:
+        raise AppError("Unknown request action")
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("Another request has already reserved this item") from exc
+    db.refresh(row)
+    names, titles = _request_context(db, school_id, [row])
+    return _request_dict(db, school_id, row, names, titles)
+
+
+def counter_request(db: Session, school_id: int, current_user, request_id: int, data: dict) -> dict:
+    _parent(db, school_id, current_user)
+    row = _request_row(db, school_id, request_id)
+    if row.owner_user_id != current_user.user_id:
+        raise ForbiddenError("Only the listing owner can counter an offer")
+    if row.status not in ("pending", "countered"):
+        raise ConflictError("This request is no longer active")
+    row.counter_price = data["counter_price"]
+    row.status = "countered"
+    row.message = data.get("message") or row.message
+    db.commit()
+    db.refresh(row)
+    names, titles = _request_context(db, school_id, [row])
+    return _request_dict(db, school_id, row, names, titles)
+
+
+# ---------------------------------------------------------------------------
+# Transactions
+# ---------------------------------------------------------------------------
+def _transaction_dict(
+    db: Session, school_id: int, row: BarterTransaction,
+    user_names: dict, titles: dict, current_user_id: int,
+) -> dict:
+    is_seller = row.seller_id == current_user_id
+    return {
+        "transaction_id": row.transaction_id,
+        "school_id": row.school_id,
+        "listing_id": row.listing_id,
+        "item_title": titles.get(row.listing_id) or "Unavailable listing",
+        "transaction_type": row.transaction_type,
+        "my_role": "seller" if is_seller else "buyer",
+        "other_parent_name": user_names.get(row.buyer_id if is_seller else row.seller_id) or "Parent",
+        "final_price": float(row.final_price) if row.final_price is not None else None,
+        "status": row.status,
+        "seller_confirmed_at": _iso(row.seller_confirmed_at),
+        "buyer_confirmed_at": _iso(row.buyer_confirmed_at),
+        "completed_at": _iso(row.completed_at),
+        "created_at": _iso(row.created_at),
+    }
+
+
+def list_transactions(
+    db: Session, school_id: int, current_user, *, transaction_type: str | None = None,
+    date_from=None, date_to=None, page: int = 1, page_size: int = 10,
+) -> dict:
+    _parent(db, school_id, current_user)
+    query = db.query(BarterTransaction).filter(
+        BarterTransaction.school_id == school_id,
+        or_(
+            BarterTransaction.seller_id == current_user.user_id,
+            BarterTransaction.buyer_id == current_user.user_id,
+        ),
+    )
+    if transaction_type:
+        query = query.filter(BarterTransaction.transaction_type == transaction_type)
+    if date_from:
+        query = query.filter(BarterTransaction.created_at >= date_from)
+    if date_to:
+        query = query.filter(BarterTransaction.created_at < date_to)
+    total = query.count()
+    page = max(1, page)
+    page_size = min(PAGE_SIZE_CAP, max(1, page_size))
+    rows = query.order_by(BarterTransaction.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    names, titles = _transaction_context(db, school_id, rows)
+    return {
+        "items": [
+            _transaction_dict(db, school_id, row, names, titles, current_user.user_id)
+            for row in rows
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _transaction_context(db: Session, school_id: int, rows: list[BarterTransaction]) -> tuple[dict, dict]:
+    user_ids = {row.seller_id for row in rows} | {row.buyer_id for row in rows}
+    listing_ids = {row.listing_id for row in rows if row.listing_id}
+    names = _display_names(db, school_id, user_ids)
+    titles = {
+        row.listing_id: row.title
+        for row in db.query(BarterListing)
+        .filter(BarterListing.school_id == school_id, BarterListing.listing_id.in_(listing_ids))
+        .all()
+    } if listing_ids else {}
+    return names, titles
+
+
+def get_transaction(db: Session, school_id: int, current_user, transaction_id: int) -> dict:
+    _parent(db, school_id, current_user)
+    row = (
+        db.query(BarterTransaction)
+        .filter(
+            BarterTransaction.school_id == school_id,
+            BarterTransaction.transaction_id == transaction_id,
+            or_(
+                BarterTransaction.seller_id == current_user.user_id,
+                BarterTransaction.buyer_id == current_user.user_id,
+            ),
+        )
+        .first()
+    )
+    if not row:
+        raise NotFoundError("Transaction not found")
+    names, titles = _transaction_context(db, school_id, [row])
+    return _transaction_dict(db, school_id, row, names, titles, current_user.user_id)
+
+
+def confirm_transaction(db: Session, school_id: int, current_user, transaction_id: int, party: str) -> dict:
+    _parent(db, school_id, current_user)
+    row = (
+        db.query(BarterTransaction)
+        .filter(
+            BarterTransaction.school_id == school_id,
+            BarterTransaction.transaction_id == transaction_id,
+        )
+        .first()
+    )
+    if not row:
+        raise NotFoundError("Transaction not found")
+    if party == "seller" and row.seller_id == current_user.user_id:
+        row.seller_confirmed_at = _now()
+    elif party == "buyer" and row.buyer_id == current_user.user_id:
+        row.buyer_confirmed_at = _now()
+    else:
+        raise ForbiddenError("You are not a party to this transaction")
+    if row.seller_confirmed_at and row.buyer_confirmed_at:
+        row.status = "completed"
+        row.completed_at = _now()
+        if row.listing_id:
+            listing = (
+                db.query(BarterListing)
+                .filter(BarterListing.school_id == school_id, BarterListing.listing_id == row.listing_id)
+                .first()
+            )
+            if listing:
+                listing.status = "completed"
+                listing.is_active = False
+        if row.request_id:
+            request = (
+                db.query(BarterRequest)
+                .filter(BarterRequest.school_id == school_id, BarterRequest.request_id == row.request_id)
+                .first()
+            )
+            if request:
+                request.status = "completed"
+    db.commit()
+    db.refresh(row)
+    return get_transaction(db, school_id, current_user, transaction_id)
+
+
+# ---------------------------------------------------------------------------
+# Favourites
+# ---------------------------------------------------------------------------
+def add_favourite(db: Session, school_id: int, current_user, listing_id: int) -> dict:
+    _parent(db, school_id, current_user)
+    _visible_listing(db, school_id, listing_id)
+    existing = (
+        db.query(BarterFavourite)
+        .filter(
+            BarterFavourite.school_id == school_id,
+            BarterFavourite.user_id == current_user.user_id,
+            BarterFavourite.listing_id == listing_id,
+        )
+        .first()
+    )
+    if existing:
+        return {"favourite_id": existing.favourite_id, "listing_id": listing_id, "added": False}
+    row = BarterFavourite(
+        school_id=school_id, user_id=current_user.user_id, listing_id=listing_id
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {"favourite_id": row.favourite_id, "listing_id": listing_id, "added": True}
+
+
+def remove_favourite(db: Session, school_id: int, current_user, listing_id: int) -> None:
+    _parent(db, school_id, current_user)
+    db.query(BarterFavourite).filter(
+        BarterFavourite.school_id == school_id,
+        BarterFavourite.user_id == current_user.user_id,
+        BarterFavourite.listing_id == listing_id,
+    ).delete(synchronize_session=False)
+    db.commit()
+
+
+def list_favourites(db: Session, school_id: int, current_user) -> list[dict]:
+    parent = _parent(db, school_id, current_user)
+    rows = (
+        db.query(BarterFavourite, BarterListing)
+        .join(BarterListing, BarterListing.listing_id == BarterFavourite.listing_id)
+        .filter(
+            BarterFavourite.school_id == school_id,
+            BarterFavourite.user_id == current_user.user_id,
+            BarterListing.school_id == school_id,
+        )
+        .order_by(BarterFavourite.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "favourite_id": favourite.favourite_id,
+            "listing_id": listing.listing_id,
+            "title": listing.title,
+            "price": listing.price,
+            "listing_type": listing.listing_type or "sale",
+            "status": listing.status or "active",
+            "created_at": _iso(favourite.created_at),
+            "seller_name": listing.listed_by,
+            "is_own": _owns(listing, current_user.user_id, parent.name),
+            "images": _images_for(db, school_id, listing.listing_id),
+        }
+        for favourite, listing in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Images (references in the database, bytes in the shared file storage)
+# ---------------------------------------------------------------------------
+def save_images(db: Session, school_id: int, current_user, files: list[dict]) -> list[dict]:
+    _parent(db, school_id, current_user)
+    if len(files) > 8:
+        raise AppError("At most 8 images can be uploaded at once")
+    school_name = _school_name(db, school_id)
+    created = []
+    for item in files:
+        content_type = item["content_type"]
+        if not content_type.startswith("image/"):
+            raise AppError("Only image files can be uploaded")
+        try:
+            filename = save_media(
+                item["data"], content_type, school_id=school_id, school_name=school_name
+            )
+        except ValueError as exc:
+            raise AppError(str(exc)) from exc
+        row = BarterImage(
+            school_id=school_id,
+            uploader_user_id=current_user.user_id,
+            file_name=filename,
+            file_url=f"/api/v1/barter/images/{filename}",
+            is_active=True,
+        )
+        db.add(row)
+        db.flush()
+        created.append({"image_id": row.image_id, "file_url": f"/api/v1/barter/images/{row.image_id}"})
+    db.commit()
+    return created
+
+
+def image_path(db: Session, school_id: int, image_id: int) -> tuple[Path, str]:
+    image = (
+        db.query(BarterImage)
+        .filter(BarterImage.school_id == school_id, BarterImage.image_id == image_id, BarterImage.is_active.is_(True))
+        .first()
+    )
+    if not image:
+        raise NotFoundError("Image not found")
+    school_name = _school_name(db, school_id)
+    try:
+        path = resolve_upload_path(
+            image.file_name, school_id=school_id, school_name=school_name, category="images"
+        )
+    except FileNotFoundError:
+        raise NotFoundError("Image not found") from None
+    return path, image.file_name
+
+
+# ---------------------------------------------------------------------------
+# Inquiries and reports
+# ---------------------------------------------------------------------------
+def _inquiry_dict(db: Session, school_id: int, row: BarterInquiry, current_user_id: int) -> dict:
+    listing = (
+        db.query(BarterListing)
+        .filter(BarterListing.school_id == school_id, BarterListing.listing_id == row.listing_id)
+        .first()
+    )
+    other_id = row.recipient_user_id if row.sender_user_id == current_user_id else row.sender_user_id
+    other_name = _display_names(db, school_id, {other_id}).get(other_id, "Parent")
+    messages = row.messages or []
+    return {
+        "inquiry_id": row.inquiry_id,
+        "school_id": row.school_id,
+        "listing_id": row.listing_id,
+        "item_title": listing.title if listing else "Unavailable listing",
+        "other_parent_name": other_name,
+        "status": row.status,
+        "messages": messages,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+INQUIRY_RATE_WINDOW_SECONDS = 60
+INQUIRY_RATE_LIMIT = 5
+
+
+def create_inquiry(db: Session, school_id: int, current_user, data: dict) -> dict:
+    _parent(db, school_id, current_user)
+    listing = _visible_listing(db, school_id, data["listing_id"])
+    owner_id = _owner_user_id(db, school_id, listing)
+    if owner_id == current_user.user_id:
+        raise ForbiddenError("You cannot inquire about your own listing")
+    window_start = _now() - timedelta(seconds=INQUIRY_RATE_WINDOW_SECONDS)
+    recent = (
+        db.query(func.count(BarterInquiry.inquiry_id))
+        .filter(
+            BarterInquiry.school_id == school_id,
+            BarterInquiry.sender_user_id == current_user.user_id,
+            BarterInquiry.created_at >= window_start,
+        )
+        .scalar()
+        or 0
+    )
+    if recent >= INQUIRY_RATE_LIMIT:
+        raise AppError("Too many inquiries. Please wait a moment before sending another.")
+    existing = (
+        db.query(BarterInquiry)
+        .filter(
+            BarterInquiry.school_id == school_id,
+            BarterInquiry.listing_id == listing.listing_id,
+            BarterInquiry.sender_user_id == current_user.user_id,
+            BarterInquiry.recipient_user_id == owner_id,
+            BarterInquiry.status == "open",
+        )
+        .first()
+    )
+    message = {
+        "author_user_id": current_user.user_id,
+        "author_name": "You",
+        "body": data["body"].strip(),
+        "created_at": _iso(_now()),
+    }
+    if existing:
+        existing.messages = list(existing.messages or []) + [message]
+        db.commit()
+        db.refresh(existing)
+        return _inquiry_dict(db, school_id, existing, current_user.user_id)
+    row = BarterInquiry(
+        school_id=school_id,
+        listing_id=listing.listing_id,
+        sender_user_id=current_user.user_id,
+        recipient_user_id=owner_id,
+        status="open",
+        messages=[message],
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _inquiry_dict(db, school_id, row, current_user.user_id)
+
+
+def list_inquiries(db: Session, school_id: int, current_user) -> list[dict]:
+    _parent(db, school_id, current_user)
+    rows = (
+        db.query(BarterInquiry)
+        .filter(
+            BarterInquiry.school_id == school_id,
+            or_(
+                BarterInquiry.sender_user_id == current_user.user_id,
+                BarterInquiry.recipient_user_id == current_user.user_id,
+            ),
+        )
+        .order_by(BarterInquiry.updated_at.desc())
+        .all()
+    )
+    return [_inquiry_dict(db, school_id, row, current_user.user_id) for row in rows]
+
+
+def _inquiry_row(db: Session, school_id: int, current_user, inquiry_id: int) -> BarterInquiry:
+    row = (
+        db.query(BarterInquiry)
+        .filter(
+            BarterInquiry.school_id == school_id,
+            BarterInquiry.inquiry_id == inquiry_id,
+            or_(
+                BarterInquiry.sender_user_id == current_user.user_id,
+                BarterInquiry.recipient_user_id == current_user.user_id,
+            ),
+        )
+        .first()
+    )
+    if not row:
+        raise NotFoundError("Inquiry not found")
+    return row
+
+
+def reply_inquiry(db: Session, school_id: int, current_user, inquiry_id: int, body: str) -> dict:
+    _parent(db, school_id, current_user)
+    row = _inquiry_row(db, school_id, current_user, inquiry_id)
+    if row.status != "open":
+        raise ConflictError("This inquiry is closed")
+    row.messages = list(row.messages or []) + [{
+        "author_user_id": current_user.user_id,
+        "author_name": "You",
+        "body": body.strip(),
+        "created_at": _iso(_now()),
+    }]
+    db.commit()
+    db.refresh(row)
+    return _inquiry_dict(db, school_id, row, current_user.user_id)
+
+
+def close_inquiry(db: Session, school_id: int, current_user, inquiry_id: int) -> dict:
+    _parent(db, school_id, current_user)
+    row = _inquiry_row(db, school_id, current_user, inquiry_id)
+    row.status = "closed"
+    db.commit()
+    db.refresh(row)
+    return _inquiry_dict(db, school_id, row, current_user.user_id)
+
+
+def create_report(db: Session, school_id: int, current_user, data: dict) -> dict:
+    _parent(db, school_id, current_user)
+    _visible_listing(db, school_id, data["listing_id"])
+    row = BarterReport(
+        school_id=school_id,
+        listing_id=data["listing_id"],
+        reporter_user_id=current_user.user_id,
+        reason=data["reason"],
+        details=data.get("details"),
+        status="open",
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {
+        "report_id": row.report_id,
+        "school_id": row.school_id,
+        "listing_id": row.listing_id,
+        "reason": row.reason,
+        "status": row.status,
+        "created_at": _iso(row.created_at),
+    }
