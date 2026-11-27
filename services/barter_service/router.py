@@ -155,11 +155,15 @@ def received_requests(
 @router.patch("/requests/{request_id}/accept")
 def accept_request(
     request_id: int,
+    expected_revision: int | None = Query(default=None, ge=0),
     db: Session = Depends(get_db),
     parent_scope=Depends(_parent_scope),
 ):
     school_id, user = parent_scope
-    return repo.respond_request(db, school_id, user, request_id, "accept")
+    return repo.respond_request(
+        db, school_id, user, request_id, "accept",
+        expected_revision=expected_revision,
+    )
 
 
 @router.patch("/requests/{request_id}/reject")

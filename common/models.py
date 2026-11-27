@@ -1459,6 +1459,9 @@ class BarterRequest(AuditColumnsMixin, Base):
     exchange_listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
     message = Column(Text)
     counter_price = Column(Numeric(12, 2))
+    # Incremented on each counter-offer so acceptance can be bound to the
+    # revision the requester reviewed, even under a concurrent re-counter.
+    revision = Column(Integer, nullable=False, default=0, server_default="0")
     status = Column(String(12), nullable=False, default="pending", server_default="pending")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

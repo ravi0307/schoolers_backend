@@ -30,10 +30,14 @@ from common.models import (
 from common.parent_notifications import resolve_parent_user
 from common.storage import ALLOWED_IMAGE_TYPES, resolve_upload_path, save_media
 try:  # the service runs with its own directory on PYTHONPATH
+    from uploads import validate_image_bytes
+
     from schemas import (
         CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES, _price_in_range,
     )
 except ModuleNotFoundError:  # imported from the repository root by tests
+    from services.barter_service.uploads import validate_image_bytes
+
     from services.barter_service.schemas import (
         CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES, _price_in_range,
     )
@@ -129,9 +133,15 @@ def _owns(listing: BarterListing, user_id: int, parent_name: str | None = None) 
     return listing.seller_user_id == user_id
 
 
-def _owned_listing(db: Session, school_id: int, current_user, listing_id: int):
+def _owned_listing(
+    db: Session, school_id: int, current_user, listing_id: int, *, locked: bool = False
+):
     parent = _parent(db, school_id, current_user)
-    listing = _listing_row(db, school_id, listing_id)
+    listing = (
+        _locked_listing_row(db, school_id, listing_id)
+        if locked
+        else _listing_row(db, school_id, listing_id)
+    )
     if not _owns(listing, current_user.user_id, parent.name):
         raise ForbiddenError("Only the listing owner can do that")
     return listing, parent
@@ -213,6 +223,11 @@ def _price_string(listing_type: str, amount) -> str:
 def _valid_price(amount) -> bool:
     """Guard the NUMERIC(12, 2) column from direct repository callers too."""
     return amount is None or _price_in_range(amount)
+
+
+def _valid_published_price(amount) -> bool:
+    """Drafts may omit a price; a public sale listing may not."""
+    return amount is not None and _valid_price(amount)
 
 
 def _listing_dict(
@@ -298,7 +313,12 @@ def list_listings(
                 BarterRequest.requester_user_id == current_user.user_id,
             )
         )
-        query = query.filter(BarterListing.listing_id.in_(requested))
+        query = query.filter(
+            BarterListing.listing_id.in_(requested),
+            # A buyer can still see their request on a withdrawn or reserved
+            # listing, but draft edits are private until published.
+            BarterListing.status != "draft",
+        )
     else:
         query = query.filter(
             BarterListing.is_active.is_(True),
@@ -504,7 +524,11 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
 
 
 def update_listing(db: Session, school_id: int, current_user, listing_id: int, data: dict) -> dict:
-    listing, parent = _owned_listing(db, school_id, current_user, listing_id)
+    # Lock the listing before reading its attachment set so two image-only
+    # edits cannot both attach eight photos and leave sixteen on the item.
+    listing, parent = _owned_listing(
+        db, school_id, current_user, listing_id, locked=True
+    )
     if listing.status == "completed":
         raise ForbiddenError("Completed listings cannot be modified")
 
@@ -533,7 +557,7 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     if listing.status == "active":
         if not listing.condition:
             raise AppError("Item condition is required")
-        if listing.listing_type == "sale" and not _valid_price(listing.price_amount):
+        if listing.listing_type == "sale" and not _valid_published_price(listing.price_amount):
             raise AppError("A price between 0 and 9999999999.99 is required for a sale listing")
         if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
@@ -634,13 +658,14 @@ def set_listing_status(db: Session, school_id: int, current_user, listing_id: in
     if status == "active":
         if not listing.condition:
             raise AppError("Item condition is required before publishing")
-        if listing.listing_type == "sale" and not _valid_price(listing.price_amount):
+        if listing.listing_type == "sale" and not _valid_published_price(listing.price_amount):
             raise AppError("A price between 0 and 9999999999.99 is required before publishing")
         if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
-        # Reopening cancels any deal that had reserved this item or that used it
-        # as the offered side of an exchange. Leaving the old accepted request
-        # in place would block every future acceptance.
+    if status in ("active", "withdrawn"):
+        # Reopening or withdrawing cancels any deal that had reserved this item
+        # or that used it as the offered side of an exchange. Leaving the old
+        # accepted request in place would block every future acceptance.
         _cancel_deals_for_listing(db, school_id, listing.listing_id)
     listing.status = status
     listing.is_active = status in ACTIVE_STATUSES
@@ -706,6 +731,9 @@ def _request_dict(db: Session, school_id: int, row: BarterRequest, user_names: d
         "exchange_item_title": exchanged,
         "message": row.message,
         "status": row.status,
+        # Bumped on every counter-offer so a buyer can bind acceptance to the
+        # terms they actually saw.
+        "revision": row.revision or 0,
         "created_at": _iso(row.created_at),
         "updated_at": _iso(row.updated_at),
         "latest_update": (row.status or "pending").capitalize(),
@@ -906,32 +934,35 @@ def _accepted_deal_conflict(
 
 def _reject_competing_requests(db: Session, school_id: int, accepted: BarterRequest) -> None:
     """Leave exactly one live request on each item involved in a deal."""
-    listing_ids = {accepted.listing_id}
+    reserved_ids = {accepted.listing_id}
     if accepted.exchange_listing_id:
-        listing_ids.add(accepted.exchange_listing_id)
+        reserved_ids.add(accepted.exchange_listing_id)
     active = ("pending", "countered")
     db.query(BarterRequest).filter(
         BarterRequest.school_id == school_id,
         BarterRequest.request_id != accepted.request_id,
-        BarterRequest.listing_id.in_(listing_ids),
         BarterRequest.status.in_(active),
+        or_(
+            BarterRequest.listing_id.in_(reserved_ids),
+            BarterRequest.exchange_listing_id.in_(reserved_ids),
+        ),
     ).update({"status": "rejected"}, synchronize_session=False)
-    if accepted.exchange_listing_id:
-        db.query(BarterRequest).filter(
-            BarterRequest.school_id == school_id,
-            BarterRequest.request_id != accepted.request_id,
-            BarterRequest.exchange_listing_id == accepted.exchange_listing_id,
-            BarterRequest.status.in_(active),
-        ).update({"status": "rejected"}, synchronize_session=False)
 
 
-def respond_request(db: Session, school_id: int, current_user, request_id: int, action: str) -> dict:
+def respond_request(
+    db: Session,
+    school_id: int,
+    current_user,
+    request_id: int,
+    action: str,
+    expected_revision: int | None = None,
+) -> dict:
     _parent(db, school_id, current_user)
     row = _lock(
         db.query(BarterRequest).filter(
             BarterRequest.school_id == school_id,
             BarterRequest.request_id == request_id,
-        ),
+        ).populate_existing(),
         db,
     ).first()
     if not row:
@@ -960,6 +991,10 @@ def respond_request(db: Session, school_id: int, current_user, request_id: int, 
     allowed_statuses = ("pending", "countered", "accepted") if action == "withdraw" else ("pending", "countered")
     if row.status not in allowed_statuses:
         raise ConflictError("This request is no longer active")
+
+    if action == "accept" and expected_revision is not None:
+        if (row.revision or 0) != expected_revision:
+            raise ConflictError("This offer has changed; review the latest terms")
 
     if action == "accept":
         listing = _locked_listing_row(db, school_id, row.listing_id)
@@ -1041,7 +1076,7 @@ def counter_request(db: Session, school_id: int, current_user, request_id: int, 
         db.query(BarterRequest).filter(
             BarterRequest.school_id == school_id,
             BarterRequest.request_id == request_id,
-        ),
+        ).populate_existing(),
         db,
     ).first()
     if not row:
@@ -1051,6 +1086,7 @@ def counter_request(db: Session, school_id: int, current_user, request_id: int, 
     if row.status not in ("pending", "countered"):
         raise ConflictError("This request is no longer active")
     row.counter_price = data["counter_price"]
+    row.revision = (row.revision or 0) + 1
     row.status = "countered"
     row.message = data.get("message") or row.message
     db.commit()
@@ -1153,14 +1189,39 @@ def get_transaction(db: Session, school_id: int, current_user, transaction_id: i
 
 def confirm_transaction(db: Session, school_id: int, current_user, transaction_id: int, party: str) -> dict:
     _parent(db, school_id, current_user)
+    # Use the same lock order as every other deal mutation: request, then
+    # transaction, then listing. The unlocked probe only discovers the request
+    # id; the request is locked before the transaction it belongs to.
+    probe = (
+        db.query(BarterTransaction)
+        .filter(
+            BarterTransaction.school_id == school_id,
+            BarterTransaction.transaction_id == transaction_id,
+        )
+        .first()
+    )
+    if not probe:
+        raise NotFoundError("Transaction not found")
+    request = None
+    if probe.request_id:
+        request = _lock(
+            db.query(BarterRequest).filter(
+                BarterRequest.school_id == school_id,
+                BarterRequest.request_id == probe.request_id,
+            ).populate_existing(),
+            db,
+        ).first()
+
     row = _lock(
         db.query(BarterTransaction).filter(
             BarterTransaction.school_id == school_id,
             BarterTransaction.transaction_id == transaction_id,
-        ),
+        ).populate_existing(),
         db,
     ).first()
-    if not row:
+    # Check participation before status dispatch so a same-school parent who
+    # is not a party cannot distinguish pending, cancelled and completed rows.
+    if row is None or current_user.user_id not in (row.seller_id, row.buyer_id):
         raise NotFoundError("Transaction not found")
     if row.status == "completed":
         return get_transaction(db, school_id, current_user, transaction_id)
@@ -1184,27 +1245,24 @@ def confirm_transaction(db: Session, school_id: int, current_user, transaction_i
     if row.seller_confirmed_at and row.buyer_confirmed_at:
         row.status = "completed"
         row.completed_at = _now()
+        listing_ids = set()
         if row.listing_id:
+            listing_ids.add(row.listing_id)
+        if request and request.exchange_listing_id:
+            listing_ids.add(request.exchange_listing_id)
+        for listing_id in sorted(listing_ids):
             listing = _lock(
                 db.query(BarterListing).filter(
                     BarterListing.school_id == school_id,
-                    BarterListing.listing_id == row.listing_id,
-                ),
+                    BarterListing.listing_id == listing_id,
+                ).populate_existing(),
                 db,
             ).first()
             if listing:
                 listing.status = "completed"
                 listing.is_active = False
-        if row.request_id:
-            request = _lock(
-                db.query(BarterRequest).filter(
-                    BarterRequest.school_id == school_id,
-                    BarterRequest.request_id == row.request_id,
-                ),
-                db,
-            ).first()
-            if request:
-                request.status = "completed"
+        if request:
+            request.status = "completed"
     db.commit()
     db.refresh(row)
     return get_transaction(db, school_id, current_user, transaction_id)
@@ -1328,6 +1386,9 @@ def save_images(db: Session, school_id: int, current_user, files: list[dict]) ->
             raise AppError("Only image files can be uploaded")
         if len(item.get("data") or b"") > settings.UPLOAD_MAX_BYTES:
             raise AppError(f"Image must be {settings.UPLOAD_MAX_BYTES // (1024 * 1024)} MB or smaller")
+        # Trust the bytes, not the client-supplied MIME type. Validation runs
+        # before any file is written so a bad item cannot leave a partial batch.
+        validate_image_bytes(content_type, item.get("data") or b"")
 
     created = []
     written_files = []
@@ -1525,6 +1586,9 @@ def create_inquiry(db: Session, school_id: int, current_user, data: dict) -> dic
         recipient_user_id=owner_id,
         status="open",
         messages=[message],
+        # Use the application clock, not the DB default transaction start, so
+        # the rate window cannot miss a message delayed behind the sender lock.
+        updated_at=_now(),
     )
     db.add(row)
     db.commit()

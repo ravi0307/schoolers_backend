@@ -3,11 +3,32 @@
 FastAPI/Starlette hands us a spooled file object. Checking its declared size
 before reading, then reading in bounded chunks, keeps a single oversized photo
 from being buffered entirely in worker memory before storage validation runs.
+The body cap is applied by the service's ASGI middleware before multipart
+parsing, so this module only needs to bound each individual file.
 """
+import re
+from xml.etree import ElementTree
+
 from common.config import settings
 from common.exceptions import AppError
+from common.storage import ALLOWED_IMAGE_TYPES
 
 MAX_READ_CHUNK_BYTES = 64 * 1024
+MAX_UPLOADS_PER_REQUEST = 8
+# Enough room for multipart boundaries and part headers for a full batch.
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
+UPLOAD_BODY_LIMIT_BYTES = (
+    MAX_UPLOADS_PER_REQUEST * settings.UPLOAD_MAX_BYTES
+    + MULTIPART_OVERHEAD_BYTES
+)
+
+_IMAGE_SIGNATURES = {
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+}
+
+_SVG_DOCTYPE = re.compile(br"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
 
 
 def _size_error() -> AppError:
@@ -49,3 +70,42 @@ async def read_upload_limited(upload) -> bytes:
             raise _size_error()
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _matches_image_signature(content_type: str, data: bytes) -> bool:
+    if content_type == "image/webp":
+        return len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    signatures = _IMAGE_SIGNATURES.get(content_type, ())
+    return any(data.startswith(signature) for signature in signatures)
+
+
+def _is_svg(data: bytes) -> bool:
+    # Entity declarations allow expansion attacks; the upload cap alone is not
+    # enough to bound the expanded document. Reject them before parsing.
+    if _SVG_DOCTYPE.search(data):
+        return False
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        return False
+    if root.tag.startswith("{"):
+        namespace, _, local_name = root.tag[1:].partition("}")
+        return namespace == "http://www.w3.org/2000/svg" and local_name == "svg"
+    return root.tag == "svg"
+
+
+def validate_image_bytes(content_type: str, data: bytes) -> None:
+    """Reject files whose bytes do not match the declared image type.
+
+    Validating here prevents a successful upload response for a file that can
+    never render. SVGs are accepted only as well-formed SVG XML; the serving
+    route still applies its sandboxing headers.
+    """
+    if content_type not in ALLOWED_IMAGE_TYPES:
+        raise AppError("Only JPEG, PNG, GIF, WebP, and SVG images are allowed")
+    if content_type == "image/svg+xml":
+        valid = _is_svg(data)
+    else:
+        valid = _matches_image_signature(content_type, data)
+    if not valid:
+        raise AppError("The uploaded file does not match its image type")

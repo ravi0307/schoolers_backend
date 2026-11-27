@@ -339,6 +339,7 @@ class BarterRequestRead(_DictModel):
     exchange_item_title: str | None = None
     message: str | None = None
     status: str
+    revision: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
     latest_update: str | None = None

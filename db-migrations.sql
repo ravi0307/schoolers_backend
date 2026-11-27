@@ -1529,6 +1529,7 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_requests (
         REFERENCES schoolers.barter_listings(listing_id) ON DELETE SET NULL,
     message             TEXT,
     counter_price       NUMERIC(12, 2),
+    revision            INTEGER NOT NULL DEFAULT 0,
     status              VARCHAR(12) NOT NULL DEFAULT 'pending',
     created_at          TIMESTAMP NOT NULL DEFAULT now(),
     updated_at          TIMESTAMP NOT NULL DEFAULT now(),
@@ -1681,6 +1682,11 @@ ALTER TABLE schoolers.barter_inquiries
     ALTER COLUMN recipient_user_id DROP NOT NULL;
 ALTER TABLE schoolers.barter_reports
     ALTER COLUMN reporter_user_id DROP NOT NULL;
+
+-- A counteroffer revision token lets a buyer bind acceptance to the terms
+-- they reviewed. Existing rows start at 0.
+ALTER TABLE schoolers.barter_requests
+    ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0;
 
 -- A listing can have at most one accepted request. Enforced by the database
 -- so concurrent accepts cannot both win a race.

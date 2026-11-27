@@ -41,6 +41,7 @@ TABLES = [
 SCHOOL_A = 1
 SCHOOL_B = 2
 NOW = datetime(2026, 11, 27, 10, 0, 0)
+PNG_BYTES = b"\x89PNG\r\n\x1a\nvalid test image"
 
 
 class FakeUpload:
@@ -395,7 +396,9 @@ class BarterTests(unittest.TestCase):
         rows = repo.list_transactions(self.db, SCHOOL_A, self.parent_a)["items"]
         self.assertEqual(len(rows), 1)
         transaction_id = rows[0]["transaction_id"]
-        with self.assertRaises(ForbiddenError):
+        # Non-participants get the same 404 as a missing transaction, whatever
+        # its status, so transaction state cannot be probed by school peers.
+        with self.assertRaises(NotFoundError):
             repo.confirm_transaction(self.db, SCHOOL_A, self.parent_d, transaction_id, "buyer")
         pending = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, transaction_id, "buyer")
         self.assertEqual(pending["status"], "pending")
@@ -460,15 +463,21 @@ class BarterTests(unittest.TestCase):
             )
 
     def test_cross_school_image_cannot_be_read(self):
+        listing_b = self._listing(
+            2, school_id=SCHOOL_B, seller=12, seller_name="Parent C"
+        )
         image = BarterImage(
-            school_id=SCHOOL_B, uploader_user_id=12, file_name="image_b.png",
-            file_url="/api/v1/barter/images/1", is_active=True,
+            school_id=SCHOOL_B, uploader_user_id=12, listing_id=listing_b.listing_id,
+            file_name="image_b.png", file_url="/api/v1/barter/images/1", is_active=True,
         )
         self.db.add(image)
         self.db.commit()
-        # Stub the file resolver: without it, a missing file would raise the
-        # same NotFoundError even if the school filter were removed.
-        with patch.object(repo, "resolve_upload_path", return_value=Path("image_b.png")) as resolver:
+        # Attach the image to a published School B listing. Without the image
+        # school filter, the School A lookup would reach _visible_listing and
+        # only then fail; the mock makes that regression observable.
+        with patch.object(repo, "resolve_upload_path", return_value=Path("image_b.png")) as resolver, patch.object(
+            repo, "_visible_listing", wraps=repo._visible_listing
+        ) as visible:
             path, filename = repo.image_path(
                 self.db, SCHOOL_B, self.parent_other_school, image.image_id
             )
@@ -476,9 +485,11 @@ class BarterTests(unittest.TestCase):
             resolver.assert_called_once()
 
             resolver.reset_mock()
+            visible.reset_mock()
             with self.assertRaises(NotFoundError):
                 repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
             resolver.assert_not_called()
+            visible.assert_not_called()
 
     # ------------------------------------------------------------------
     # Inquiries and reports
@@ -531,7 +542,7 @@ class BarterTests(unittest.TestCase):
         with patch.object(repo, "save_media", return_value="image_review.png"):
             created = repo.save_images(
                 self.db, SCHOOL_A, self.parent_a,
-                [{"data": b"png", "content_type": "image/png"}],
+                [{"data": PNG_BYTES, "content_type": "image/png"}],
             )
         expected = f"/api/v1/barter/images/{created[0]['image_id']}"
         self.assertEqual(created[0]["file_url"], expected)
@@ -885,7 +896,7 @@ class BarterTests(unittest.TestCase):
         with patch.object(repo, "save_media", return_value="third.png"):
             added = repo.save_images(
                 self.db, SCHOOL_A, self.parent_a,
-                [{"data": b"png", "content_type": "image/png"}],
+                [{"data": PNG_BYTES, "content_type": "image/png"}],
             )
         combined = repo.update_listing(
             self.db, SCHOOL_A, self.parent_a, listing.listing_id,
@@ -942,13 +953,37 @@ class BarterTests(unittest.TestCase):
         self._listing(1)
         first = repo.add_favourite(self.db, SCHOOL_A, self.parent_b, 1)
         racer = self.Session()
+        real_query = racer.query
+        favourite_lookups = 0
+
+        class EmptyQuery:
+            def filter(self, *args, **kwargs):
+                return self
+
+            @staticmethod
+            def first():
+                return None
+
+        def query(*args, **kwargs):
+            nonlocal favourite_lookups
+            result = real_query(*args, **kwargs)
+            if "barter_favourites" in str(result).lower():
+                favourite_lookups += 1
+                if favourite_lookups == 1:
+                    # Simulate the losing racer missing the row that the
+                    # winning request committed just before our insert.
+                    return EmptyQuery()
+            return result
+
         try:
-            with patch.object(
+            with patch.object(racer, "query", side_effect=query), patch.object(
                 racer, "commit", side_effect=IntegrityError("duplicate key", None, Exception())
-            ):
+            ) as commit:
                 second = repo.add_favourite(racer, SCHOOL_A, self.parent_b, 1)
+            commit.assert_called_once()
         finally:
             racer.close()
+        self.assertEqual(favourite_lookups, 2)
         self.assertEqual(second, {
             "favourite_id": first["favourite_id"], "listing_id": 1, "added": False,
         })
@@ -959,8 +994,8 @@ class BarterTests(unittest.TestCase):
         ), patch.object(repo, "_remove_written_file") as cleanup:
             with self.assertRaises(AppError):
                 repo.save_images(self.db, SCHOOL_A, self.parent_a, [
-                    {"data": b"first", "content_type": "image/png"},
-                    {"data": b"second", "content_type": "image/png"},
+                    {"data": PNG_BYTES, "content_type": "image/png"},
+                    {"data": PNG_BYTES + b"second", "content_type": "image/png"},
                 ])
         cleanup.assert_called_once_with("first.png", SCHOOL_A, "School A")
         self.assertEqual(self.db.query(BarterImage).count(), 0)
@@ -968,7 +1003,7 @@ class BarterTests(unittest.TestCase):
         with patch.object(repo, "save_media") as save_media:
             with self.assertRaises(AppError):
                 repo.save_images(self.db, SCHOOL_A, self.parent_a, [
-                    {"data": b"ok", "content_type": "image/png"},
+                    {"data": PNG_BYTES, "content_type": "image/png"},
                     {"data": b"bad", "content_type": "text/html"},
                 ])
             save_media.assert_not_called()
@@ -979,7 +1014,7 @@ class BarterTests(unittest.TestCase):
         with patch.object(repo, "save_media") as save_media:
             with self.assertRaises(AppError):
                 repo.save_images(self.db, SCHOOL_A, self.parent_a, [
-                    {"data": b"valid-first", "content_type": "image/png"},
+                    {"data": PNG_BYTES, "content_type": "image/png"},
                     {
                         "data": b"x" * (settings.UPLOAD_MAX_BYTES + 1),
                         "content_type": "image/png",
@@ -1115,6 +1150,285 @@ class BarterTests(unittest.TestCase):
             repo.set_listing_status(
                 self.db, SCHOOL_A, self.parent_a, draft["listing_id"], "active"
             )
+
+    # ------------------------------------------------------------------
+    # CodeRabbit review regressions (sixth round)
+    # ------------------------------------------------------------------
+    def test_requests_scope_never_exposes_draft_edits(self):
+        draft = self._listing(4, title="Private draft", status="draft", is_active=True)
+        visible = self._listing(5, title="Reserved item", status="reserved", is_active=False)
+        self.db.add_all([
+            BarterRequest(
+                school_id=SCHOOL_A, listing_id=draft.listing_id,
+                requester_user_id=11, owner_user_id=10, request_type="purchase",
+                offered_price=100, status="withdrawn",
+            ),
+            BarterRequest(
+                school_id=SCHOOL_A, listing_id=visible.listing_id,
+                requester_user_id=11, owner_user_id=10, request_type="purchase",
+                offered_price=100, status="pending",
+            ),
+        ])
+        self.db.commit()
+        items = repo.list_listings(
+            self.db, SCHOOL_A, self.parent_b, scope="requests"
+        )["items"]
+        ids = {item["listing_id"] for item in items}
+        self.assertIn(visible.listing_id, ids)
+        self.assertNotIn(draft.listing_id, ids)
+
+    def test_sale_listings_cannot_be_public_without_a_price(self):
+        draft = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a,
+            self._payload(status="draft", price_amount=None),
+        )
+        with self.assertRaises(AppError):
+            repo.set_listing_status(
+                self.db, SCHOOL_A, self.parent_a, draft["listing_id"], "active"
+            )
+
+        active = self._listing(2, price_amount=200)
+        row = self.db.query(BarterListing).filter_by(listing_id=active.listing_id).one()
+        row.price_amount = None
+        self.db.commit()
+        with self.assertRaises(AppError):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, active.listing_id, {"title": "Still mine"}
+            )
+
+        free = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a,
+            self._payload(status="draft", listing_type="sale", price_amount=0),
+        )
+        self.assertEqual(
+            repo.set_listing_status(
+                self.db, SCHOOL_A, self.parent_a, free["listing_id"], "active"
+            )["status"],
+            "active",
+        )
+
+    def test_image_replacements_lock_the_listing_before_reading_attachments(self):
+        listing = self._listing(1)
+        events = []
+        real_lock = repo._lock
+        real_images = repo._images_for
+
+        def tracking_lock(query, db):
+            events.append("lock")
+            return real_lock(query, db)
+
+        def tracking_images(db, school_id, listing_id):
+            events.append("images")
+            return real_images(db, school_id, listing_id)
+
+        with patch.object(repo, "_lock", side_effect=tracking_lock), patch.object(
+            repo, "_images_for", side_effect=tracking_images
+        ):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, listing.listing_id, {"image_ids": []}
+            )
+        self.assertIn("lock", events)
+        self.assertIn("images", events)
+        self.assertLess(events.index("lock"), events.index("images"))
+
+    def test_confirmation_locks_request_before_transaction_and_listing(self):
+        self._listing(1)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150}
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        transaction_id = (
+            self.db.query(BarterTransaction)
+            .filter_by(request_id=request["request_id"])
+            .one()
+            .transaction_id
+        )
+        repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, transaction_id, "buyer")
+
+        events = []
+        real_lock = repo._lock
+
+        def tracking_lock(query, db):
+            entity = query.column_descriptions[0]["entity"]
+            events.append(getattr(entity, "__name__", str(entity)))
+            return real_lock(query, db)
+
+        with patch.object(repo, "_lock", side_effect=tracking_lock):
+            repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
+        self.assertEqual(
+            events[:3],
+            ["BarterRequest", "BarterTransaction", "BarterListing"],
+        )
+
+    def test_non_participant_gets_not_found_for_any_transaction_status(self):
+        ids = []
+        for index in range(1, 4):
+            self._listing(index)
+            request = repo.create_request(
+                self.db, SCHOOL_A, self.parent_b,
+                {"listing_id": index, "offered_price": 150},
+            )
+            repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+            transaction_id = (
+                self.db.query(BarterTransaction)
+                .filter_by(request_id=request["request_id"])
+                .one()
+                .transaction_id
+            )
+            ids.append(transaction_id)
+
+        repo.respond_request(self.db, SCHOOL_A, self.parent_b, 2, "withdraw")
+        repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, ids[2], "buyer")
+        repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, ids[2], "seller")
+
+        for transaction_id in ids:
+            with self.subTest(transaction_id=transaction_id):
+                with self.assertRaises(NotFoundError):
+                    repo.confirm_transaction(
+                        self.db, SCHOOL_A, self.parent_d, transaction_id, "buyer"
+                    )
+
+    def test_withdrawing_a_reserved_listing_cancels_the_deal(self):
+        target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        offered = self._listing(2, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": offered.listing_id},
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        transaction = self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one()
+
+        result = repo.set_listing_status(
+            self.db, SCHOOL_A, self.parent_a, target.listing_id, "withdrawn"
+        )
+        self.assertEqual(result["status"], "withdrawn")
+        self.assertFalse(
+            self.db.query(BarterListing)
+            .filter_by(listing_id=target.listing_id)
+            .one()
+            .is_active
+        )
+        self.assertEqual(
+            self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one().status,
+            "withdrawn",
+        )
+        self.db.refresh(transaction)
+        self.assertEqual(transaction.status, "cancelled")
+        self.assertEqual(
+            self.db.query(BarterListing).filter_by(listing_id=offered.listing_id).one().status,
+            "active",
+        )
+
+    def test_acceptance_rejects_exchanges_offering_the_accepted_target(self):
+        target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        offered = self._listing(2, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        third = self._listing(3, listing_type="exchange", seller=13, seller_name="Parent D", price_amount=None)
+        accepted_request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": offered.listing_id},
+        )
+        competing_request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_a,
+            {"listing_id": third.listing_id, "request_type": "exchange", "exchange_listing_id": target.listing_id},
+        )
+        repo.respond_request(
+            self.db, SCHOOL_A, self.parent_a, accepted_request["request_id"], "accept"
+        )
+        self.assertEqual(
+            self.db.query(BarterRequest)
+            .filter_by(request_id=competing_request["request_id"])
+            .one()
+            .status,
+            "rejected",
+        )
+
+    def test_acceptance_is_bound_to_the_counteroffer_revision(self):
+        self._listing(1)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150}
+        )
+        first = repo.counter_request(
+            self.db, SCHOOL_A, self.parent_a, request["request_id"], {"counter_price": 175}
+        )
+        self.assertEqual(first["revision"], 1)
+        with self.assertRaises(ConflictError):
+            repo.respond_request(
+                self.db, SCHOOL_A, self.parent_b, request["request_id"],
+                "accept", expected_revision=0,
+            )
+        second = repo.counter_request(
+            self.db, SCHOOL_A, self.parent_a, request["request_id"], {"counter_price": 190}
+        )
+        self.assertEqual(second["revision"], 2)
+        with self.assertRaises(ConflictError):
+            repo.respond_request(
+                self.db, SCHOOL_A, self.parent_b, request["request_id"],
+                "accept", expected_revision=1,
+            )
+        accepted = repo.respond_request(
+            self.db, SCHOOL_A, self.parent_b, request["request_id"],
+            "accept", expected_revision=2,
+        )
+        self.assertEqual(accepted["status"], "accepted")
+        transaction = (
+            self.db.query(BarterTransaction)
+            .filter_by(request_id=request["request_id"])
+            .one()
+        )
+        self.assertEqual(float(transaction.final_price), 190)
+
+    def test_exchange_completion_marks_both_listings_complete(self):
+        target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        offered = self._listing(2, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": offered.listing_id},
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        transaction_id = (
+            self.db.query(BarterTransaction)
+            .filter_by(request_id=request["request_id"])
+            .one()
+            .transaction_id
+        )
+        repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, transaction_id, "buyer")
+        repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
+        for listing_id in (target.listing_id, offered.listing_id):
+            row = self.db.query(BarterListing).filter_by(listing_id=listing_id).one()
+            self.assertEqual(row.status, "completed")
+            self.assertFalse(row.is_active)
+        self.assertEqual(
+            self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one().status,
+            "completed",
+        )
+
+    def test_new_inquiry_thread_uses_application_clock_for_updated_at(self):
+        self._listing(1)
+        with patch.object(repo, "_now", return_value=NOW):
+            repo.create_inquiry(
+                self.db, SCHOOL_A, self.parent_b,
+                {"listing_id": 1, "body": "Is this available?"},
+            )
+        row = self.db.query(BarterInquiry).one()
+        self.assertEqual(row.updated_at, NOW)
+        self.assertEqual(row.messages[0]["created_at"], "2026-11-27T10:00:00")
+
+    def test_upload_bytes_are_validated_before_any_file_is_written(self):
+        with patch.object(repo, "save_media") as save_media:
+            with self.assertRaises(AppError):
+                repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                    {"data": b"plain text", "content_type": "image/png"},
+                ])
+            save_media.assert_not_called()
+        self.assertEqual(self.db.query(BarterImage).count(), 0)
+
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+        with patch.object(repo, "save_media", return_value="valid.svg"):
+            created = repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                {"data": svg, "content_type": "image/svg+xml"},
+            ])
+        self.assertEqual(len(created), 1)
+        self.assertEqual(self.db.query(BarterImage).count(), 1)
 
 
 if __name__ == "__main__":

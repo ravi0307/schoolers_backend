@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+EXPLICIT_DATABASE = "SCHOOLERS_TEST_DATABASE_URL" in os.environ
 DSN = os.environ.get(
     "SCHOOLERS_TEST_DATABASE_URL",
     "postgresql://ravi:ravi@localhost:5432/schoolersdb",
@@ -46,15 +47,34 @@ class BarterPostgresMigrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not shutil.which("psql"):
+            if EXPLICIT_DATABASE:
+                raise AssertionError(
+                    "SCHOOLERS_TEST_DATABASE_URL is set but psql is not installed"
+                )
             raise unittest.SkipTest("psql is not installed")
-        probe = subprocess.run(
-            ["psql", DSN, "-At", "-c", "SELECT 1"],
-            capture_output=True, text=True,
-        )
+        try:
+            probe = subprocess.run(
+                ["psql", DSN, "-At", "-c", "SELECT 1"],
+                capture_output=True, text=True, timeout=10,
+            )
+        except subprocess.TimeoutExpired:
+            if EXPLICIT_DATABASE:
+                raise AssertionError(
+                    "SCHOOLERS_TEST_DATABASE_URL is set but the database did not respond"
+                ) from None
+            raise unittest.SkipTest("local Postgres is not reachable")
         if probe.returncode != 0:
+            if EXPLICIT_DATABASE:
+                # Do not surface psql's stderr: it may describe the selected
+                # database, while the URL itself must never be printed.
+                raise AssertionError(
+                    "SCHOOLERS_TEST_DATABASE_URL is set but the database is not reachable"
+                ) from None
             raise unittest.SkipTest("local Postgres is not reachable")
         cls.schema = "barter_mig_" + uuid.uuid4().hex[:8]
         cls._run(f"CREATE SCHEMA {cls.schema}")
+        # Cleanup must run even if one of the fixture statements below fails.
+        cls.addClassCleanup(cls._drop_schema)
         cls._run(f"""
             CREATE TABLE {cls.schema}.barter_listings (
                 listing_id SERIAL PRIMARY KEY,
@@ -72,9 +92,8 @@ class BarterPostgresMigrationTests(unittest.TestCase):
         """)
 
     @classmethod
-    def tearDownClass(cls):
-        if hasattr(cls, "schema"):
-            cls._run(f"DROP SCHEMA IF EXISTS {cls.schema} CASCADE")
+    def _drop_schema(cls):
+        cls._run(f"DROP SCHEMA IF EXISTS {cls.schema} CASCADE")
 
     @classmethod
     def _run(cls, sql: str) -> subprocess.CompletedProcess:

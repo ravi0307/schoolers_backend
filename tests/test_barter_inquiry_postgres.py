@@ -11,8 +11,11 @@ import shutil
 import threading
 import unittest
 import uuid
-from datetime import datetime, timedelta
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from unittest.mock import patch
+
+from common.exceptions import AppError
 
 from sqlalchemy import create_engine, make_url
 from sqlalchemy.orm import sessionmaker
@@ -28,6 +31,7 @@ TABLES = [
 ]
 SCHOOL_A = 1
 NOW = datetime(2026, 11, 28, 10, 0, 0)
+EXPLICIT_DATABASE = "SCHOOLERS_TEST_DATABASE_URL" in os.environ
 DSN = os.environ.get(
     "SCHOOLERS_TEST_DATABASE_URL",
     "postgresql://ravi:ravi@localhost:5432/schoolersdb",
@@ -38,20 +42,31 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not shutil.which("psql"):
+            if EXPLICIT_DATABASE:
+                raise AssertionError(
+                    "SCHOOLERS_TEST_DATABASE_URL is set but psql is not installed"
+                )
             raise unittest.SkipTest("psql is not installed")
         cls.schema = "barter_locks_" + uuid.uuid4().hex[:8]
         import psycopg2
 
         try:
             conn = psycopg2.connect(DSN, connect_timeout=3)
-        except psycopg2.OperationalError as exc:
-            raise unittest.SkipTest(f"local Postgres is not reachable: {exc}") from exc
+        except psycopg2.OperationalError:
+            if EXPLICIT_DATABASE:
+                raise AssertionError(
+                    "SCHOOLERS_TEST_DATABASE_URL is set but the database is not reachable"
+                ) from None
+            raise unittest.SkipTest("local Postgres is not reachable")
         try:
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(f"CREATE SCHEMA {cls.schema}")
         finally:
             conn.close()
+        # Register cleanup as soon as the schema exists so a later DDL failure
+        # cannot leave the throwaway schema behind.
+        cls.addClassCleanup(cls._drop_schema)
 
         url = make_url(DSN).set(query={"options": f"-csearch_path={cls.schema}"})
         cls.engine = create_engine(url)
@@ -61,16 +76,19 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False, future=True)
 
     @classmethod
-    def tearDownClass(cls):
+    def _drop_schema(cls):
         import psycopg2
 
-        conn = psycopg2.connect(DSN)
+        conn = psycopg2.connect(DSN, connect_timeout=3)
         try:
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(f"DROP SCHEMA IF EXISTS {cls.schema} CASCADE")
         finally:
             conn.close()
+
+    @classmethod
+    def tearDownClass(cls):
         cls.engine.dispose()
 
     def setUp(self):
@@ -116,6 +134,9 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         self.db.close()
 
     def _thread(self, inquiry_id, sender_id, recipient_id):
+        # Use the same application clock as the rate check; a fixed timestamp
+        # can fall outside the window by the time CI runs the test.
+        timestamp = datetime.now(timezone.utc).replace(tzinfo=None)
         row = BarterInquiry(
             school_id=SCHOOL_A,
             listing_id=1,
@@ -123,15 +144,17 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
             recipient_user_id=recipient_id,
             status="open",
             messages=[],
-            created_at=NOW,
-            updated_at=NOW,
+            created_at=timestamp,
+            updated_at=timestamp,
         )
         self.db.add(row)
         self.db.commit()
         self.db.refresh(row)
         return row.inquiry_id
 
-    def _run_concurrently(self, work, *, barrier=None):
+    def _run_concurrently(
+        self, work, *, barrier=None, real_rate_limit=False, allowed_errors=()
+    ):
         """Run two one-shot repository calls on independent sessions."""
         errors = []
         results = []
@@ -156,6 +179,9 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                 return original(db, school_id, user_id)
 
             gate = patch.object(repo, "_check_inquiry_rate", checked)
+        elif real_rate_limit:
+            # Exercise the actual rate check so the sender lock is meaningful.
+            gate = nullcontext()
         else:
             gate = patch.object(repo, "_check_inquiry_rate")
 
@@ -166,9 +192,12 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
             for thread in threads:
                 thread.join(timeout=30)
         self.assertFalse([t for t in threads if t.is_alive()], "worker session hung")
-        if errors:
-            raise errors[0]
-        return results
+        unexpected = [
+            exc for exc in errors if not isinstance(exc, tuple(allowed_errors))
+        ]
+        if unexpected:
+            raise unexpected[0]
+        return results, errors
 
     def _messages(self, inquiry_id):
         session = self.Session()
@@ -220,7 +249,21 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
     def test_same_sender_replies_are_serialized_by_the_sender_lock(self):
         first = self._thread(1, 10, 11)
         second = self._thread(2, 10, 11)
-        self._run_concurrently(
+        timestamp = datetime.now(timezone.utc).replace(tzinfo=None)
+        thread = self.db.query(BarterInquiry).filter_by(inquiry_id=first).one()
+        thread.messages = [
+            {
+                "author_user_id": 10,
+                "author_name": "You",
+                "body": f"Seed {index}",
+                "created_at": timestamp.isoformat(),
+            }
+            for index in range(repo.INQUIRY_RATE_LIMIT - 1)
+        ]
+        thread.updated_at = timestamp
+        self.db.commit()
+
+        results, errors = self._run_concurrently(
             [
                 lambda db: repo.reply_inquiry(
                     db, SCHOOL_A, self.parent_a, first, "First"
@@ -228,12 +271,20 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                 lambda db: repo.reply_inquiry(
                     db, SCHOOL_A, self.parent_a, second, "Second"
                 ),
-            ]
+            ],
+            real_rate_limit=True,
+            allowed_errors=(AppError,),
         )
-        # The sender lock serializes the rate check, and each target thread
-        # keeps its own appended message.
-        self.assertEqual([m["body"] for m in self._messages(first)], ["First"])
-        self.assertEqual([m["body"] for m in self._messages(second)], ["Second"])
+
+        # Only one reply can pass the real rate check. Without the sender lock
+        # both would read four messages and append a fifth.
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("Too many messages", str(errors[0]))
+        bodies = [m["body"] for m in self._messages(first)]
+        bodies += [m["body"] for m in self._messages(second)]
+        self.assertEqual(len(bodies), repo.INQUIRY_RATE_LIMIT)
+        self.assertEqual(sum(body in ("First", "Second") for body in bodies), 1)
 
 
 if __name__ == "__main__":
