@@ -7,6 +7,7 @@ machine, transactions, favourites, images, inquiries and cross-school isolation
 (the marketplace's most important rule).
 """
 import asyncio
+import struct
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,7 +42,14 @@ TABLES = [
 SCHOOL_A = 1
 SCHOOL_B = 2
 NOW = datetime(2026, 11, 27, 10, 0, 0)
-PNG_BYTES = b"\x89PNG\r\n\x1a\nvalid test image"
+PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n"
+    + b"\x00\x00\x00\x0dIHDR"
+    + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    + b"\x00\x00\x00\x00"
+    + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+TRUNCATED_PNG_BYTES = PNG_BYTES[:20]
 
 
 class FakeUpload:
@@ -1449,6 +1457,27 @@ class BarterTests(unittest.TestCase):
             ])
         self.assertEqual(len(created), 1)
         self.assertEqual(self.db.query(BarterImage).count(), 1)
+
+    def test_truncated_raster_image_is_rejected_before_writing(self):
+        # A valid signature alone must not produce a successful upload for a
+        # file the browser cannot render.
+        with patch.object(repo, "save_media") as save_media:
+            with self.assertRaises(AppError):
+                repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                    {"data": TRUNCATED_PNG_BYTES, "content_type": "image/png"},
+                ])
+            save_media.assert_not_called()
+        self.assertEqual(self.db.query(BarterImage).count(), 0)
+
+    def test_valid_then_invalid_batch_leaves_no_partial_commit(self):
+        with patch.object(repo, "save_media") as save_media:
+            with self.assertRaises(AppError):
+                repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                    {"data": PNG_BYTES, "content_type": "image/png"},
+                    {"data": TRUNCATED_PNG_BYTES, "content_type": "image/png"},
+                ])
+            save_media.assert_not_called()
+        self.assertEqual(self.db.query(BarterImage).count(), 0)
 
 
 if __name__ == "__main__":

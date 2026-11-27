@@ -7,26 +7,21 @@ The body cap is applied by the service's ASGI middleware before multipart
 parsing, so this module only needs to bound each individual file.
 """
 import re
+import struct
 from xml.etree import ElementTree
 
+from common.body_limits import (
+    MAX_UPLOADS_PER_REQUEST,
+    MULTIPART_OVERHEAD_BYTES,
+    UPLOAD_BODY_LIMIT_BYTES,
+)
 from common.config import settings
 from common.exceptions import AppError
 from common.storage import ALLOWED_IMAGE_TYPES
 
 MAX_READ_CHUNK_BYTES = 64 * 1024
-MAX_UPLOADS_PER_REQUEST = 8
-# Enough room for multipart boundaries and part headers for a full batch.
-MULTIPART_OVERHEAD_BYTES = 64 * 1024
-UPLOAD_BODY_LIMIT_BYTES = (
-    MAX_UPLOADS_PER_REQUEST * settings.UPLOAD_MAX_BYTES
-    + MULTIPART_OVERHEAD_BYTES
-)
 
-_IMAGE_SIGNATURES = {
-    "image/jpeg": (b"\xff\xd8\xff",),
-    "image/png": (b"\x89PNG\r\n\x1a\n",),
-    "image/gif": (b"GIF87a", b"GIF89a"),
-}
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _SVG_DOCTYPE = re.compile(br"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
 
@@ -72,11 +67,63 @@ async def read_upload_limited(upload) -> bytes:
     return b"".join(chunks)
 
 
-def _matches_image_signature(content_type: str, data: bytes) -> bool:
-    if content_type == "image/webp":
-        return len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
-    signatures = _IMAGE_SIGNATURES.get(content_type, ())
-    return any(data.startswith(signature) for signature in signatures)
+def _is_png(data: bytes) -> bool:
+    if len(data) < 33 or not data.startswith(_PNG_SIGNATURE):
+        return False
+    if data[8:12] != b"\x00\x00\x00\x0d" or data[12:16] != b"IHDR":
+        return False
+    width, height = struct.unpack(">II", data[16:24])
+    if not width or not height:
+        return False
+    # Walk the chunk stream: a signature with a missing or truncated IEND is
+    # not a renderable image even though its magic bytes look valid.
+    offset = 8
+    while offset + 12 <= len(data):
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        chunk_type = data[offset + 4:offset + 8]
+        if offset + 12 + length > len(data):
+            return False
+        if chunk_type == b"IEND":
+            return length == 0
+        offset += 12 + length
+    return False
+
+
+def _is_jpeg(data: bytes) -> bool:
+    if len(data) < 4 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        return False
+    # Require a Start-of-Frame marker, not just the SOI/EOI bookends.
+    for marker in range(0xC0, 0xD0):
+        if marker in (0xC4, 0xC8, 0xCC):
+            continue
+        if b"\xff" + bytes([marker]) in data:
+            return True
+    return False
+
+
+def _is_gif(data: bytes) -> bool:
+    if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a") or not data.endswith(b";"):
+        return False
+    width, height = struct.unpack("<HH", data[6:10])
+    return bool(width and height)
+
+
+def _is_webp(data: bytes) -> bool:
+    if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    declared_size = struct.unpack("<I", data[4:8])[0]
+    return declared_size == len(data) - 8
+
+
+def _matches_image_structure(content_type: str, data: bytes) -> bool:
+    validators = {
+        "image/png": _is_png,
+        "image/jpeg": _is_jpeg,
+        "image/gif": _is_gif,
+        "image/webp": _is_webp,
+    }
+    validator = validators.get(content_type)
+    return bool(validator and validator(data))
 
 
 def _is_svg(data: bytes) -> bool:
@@ -95,17 +142,17 @@ def _is_svg(data: bytes) -> bool:
 
 
 def validate_image_bytes(content_type: str, data: bytes) -> None:
-    """Reject files whose bytes do not match the declared image type.
+    """Reject files whose bytes are not a renderable declared image type.
 
-    Validating here prevents a successful upload response for a file that can
-    never render. SVGs are accepted only as well-formed SVG XML; the serving
-    route still applies its sandboxing headers.
+    Raster files must carry their framing (IHDR/IEND, SOF/EOI, GIF trailer, or
+    a consistent RIFF size), not just a magic prefix. SVGs are accepted only as
+    well-formed SVG XML; the serving route still applies sandboxing headers.
     """
     if content_type not in ALLOWED_IMAGE_TYPES:
         raise AppError("Only JPEG, PNG, GIF, WebP, and SVG images are allowed")
     if content_type == "image/svg+xml":
         valid = _is_svg(data)
     else:
-        valid = _matches_image_signature(content_type, data)
+        valid = _matches_image_structure(content_type, data)
     if not valid:
         raise AppError("The uploaded file does not match its image type")

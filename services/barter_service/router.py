@@ -279,19 +279,19 @@ async def upload_images(
     school_id, user = parent_scope
     if len(files) > 8:
         raise AppError("At most 8 images can be uploaded at once")
-    created = []
+    items = []
     for upload in files:
         content_type = upload.content_type or ""
         if not content_type.startswith("image/"):
             raise AppError("Only image files can be uploaded")
-        # Read, validate and persist one file at a time so eight large uploads
-        # never sit in memory together.
-        data = await read_upload_limited(upload)
-        created.extend(repo.save_images(
-            db, school_id, user,
-            [{"data": data, "content_type": content_type}],
-        ))
-    return created
+        items.append({
+            "data": await read_upload_limited(upload),
+            "content_type": content_type,
+        })
+    # Validate and persist the whole HTTP batch in one transaction: a bad
+    # second file must not leave the first file already committed. The shared
+    # body cap bounds the memory used by these eight reads.
+    return repo.save_images(db, school_id, user, items)
 
 
 @router.get("/images/{image_id}")

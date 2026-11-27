@@ -1,8 +1,10 @@
 """Regression tests for barter upload body limits and byte validation."""
 import asyncio
+import struct
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from common.exceptions import AppError
 from services.barter_service.uploads import (
@@ -12,20 +14,33 @@ from services.barter_service.uploads import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_DIR = ROOT / "services" / "barter_service"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 if str(SERVICE_DIR) not in sys.path:
     sys.path.insert(0, str(SERVICE_DIR))
+import gateway.main as gateway_main  # noqa: E402
 import main as barter_main  # noqa: E402  (needs the service directory on sys.path)
+import router as barter_router  # noqa: E402
+
+PNG_BYTES = (
+    b"\x89PNG\r\n\x1a\n"
+    + b"\x00\x00\x00\x0dIHDR"
+    + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    + b"\x00\x00\x00\x00"
+    + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+WEBP_PAYLOAD = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00" * 4
+VALID_IMAGES = {
+    "image/jpeg": b"\xff\xd8\xff\xe0\xff\xc0\x00\x00\x00\x00\xff\xd9",
+    "image/png": PNG_BYTES,
+    "image/gif": b"GIF89a" + struct.pack("<HH", 1, 1) + b"\x00" * 5 + b";",
+    "image/webp": b"RIFF" + struct.pack("<I", len(WEBP_PAYLOAD)) + WEBP_PAYLOAD,
+}
 
 
 class UploadValidationTests(unittest.TestCase):
-    def test_real_image_signatures_are_accepted(self):
-        samples = {
-            "image/jpeg": b"\xff\xd8\xff\xe0JFIF",
-            "image/png": b"\x89PNG\r\n\x1a\nrest",
-            "image/gif": b"GIF89a-rest",
-            "image/webp": b"RIFF1234WEBP-rest",
-        }
-        for content_type, data in samples.items():
+    def test_real_image_structures_are_accepted(self):
+        for content_type, data in VALID_IMAGES.items():
             with self.subTest(content_type=content_type):
                 validate_image_bytes(content_type, data)
 
@@ -46,6 +61,19 @@ class UploadValidationTests(unittest.TestCase):
         ]
         for content_type, data in cases:
             with self.subTest(content_type=content_type, data=data[:12]):
+                with self.assertRaises(AppError):
+                    validate_image_bytes(content_type, data)
+
+    def test_truncated_raster_images_are_rejected(self):
+        cases = [
+            ("image/png", PNG_BYTES[:20]),
+            ("image/png", PNG_BYTES[:-12]),
+            ("image/jpeg", b"\xff\xd8\xff\xe0JFIF"),
+            ("image/gif", b"GIF89a" + struct.pack("<HH", 1, 1)),
+            ("image/webp", b"RIFF" + struct.pack("<I", 4) + WEBP_PAYLOAD),
+        ]
+        for content_type, data in cases:
+            with self.subTest(content_type=content_type):
                 with self.assertRaises(AppError):
                     validate_image_bytes(content_type, data)
 
@@ -155,6 +183,136 @@ class ComposeIsolationTests(unittest.TestCase):
             "/Users/ravi/Desktop/schoolers/images:/srv/barter-media", barter_block
         )
         self.assertIn("barter-media:/srv/barter-media", barter_block)
+
+
+class FakeUpload:
+    """Minimal UploadFile shape for the route-level batch test."""
+
+    def __init__(self, data, content_type):
+        self._data = data
+        self.content_type = content_type
+        self.size = len(data)
+        self.headers = {}
+
+    async def read(self, size=-1):
+        chunk = self._data[:size] if size and size > 0 else self._data
+        self._data = self._data[len(chunk):]
+        return chunk
+
+
+class UploadRouteBatchTests(unittest.TestCase):
+    def test_route_reads_the_full_batch_before_one_persistence_call(self):
+        captured = {}
+
+        def save_images(db, school_id, user, files):
+            captured["files"] = files
+            return []
+
+        files = [
+            FakeUpload(VALID_IMAGES["image/png"], "image/png"),
+            FakeUpload(PNG_BYTES[:20], "image/png"),
+        ]
+        with patch.object(
+            barter_router.repo, "save_images", side_effect=save_images
+        ) as persist:
+            asyncio.run(barter_router.upload_images(
+                files=files, db=object(), parent_scope=(1, object()),
+            ))
+
+        # One transaction for the whole HTTP batch, never one commit per file.
+        persist.assert_called_once()
+        self.assertEqual(len(captured["files"]), 2)
+        # The real repository validator rejects the second item before writing.
+        with self.assertRaises(AppError):
+            validate_image_bytes(
+                captured["files"][1]["content_type"], captured["files"][1]["data"]
+            )
+
+
+class GatewayUploadBodyLimitTests(unittest.TestCase):
+    """The public gateway must cap uploads before request.body() buffers them."""
+
+    def setUp(self):
+        self.scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/barter/images",
+            "raw_path": b"/api/v1/barter/images",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        }
+
+    @staticmethod
+    async def _chunks(*chunks):
+        for chunk in chunks:
+            yield {"type": "http.request", "body": chunk, "more_body": True}
+        yield {"type": "http.request", "body": b"", "more_body": False}
+
+    def _run_app(self, chunks, headers=(), max_bytes=1024):
+        middleware = next(
+            entry for entry in gateway_main.app.user_middleware
+            if entry.cls is gateway_main.UploadBodyLimitMiddleware
+        )
+        old_middleware_limit = middleware.kwargs.get("max_bytes")
+        old_route_limit = gateway_main.UPLOAD_BODY_LIMIT_BYTES
+        middleware.kwargs["max_bytes"] = max_bytes
+        gateway_main.UPLOAD_BODY_LIMIT_BYTES = max_bytes
+        gateway_main.app.middleware_stack = None
+
+        scope = dict(self.scope)
+        scope["headers"] = list(headers)
+        messages = []
+        source = self._chunks(*chunks).__aiter__()
+
+        async def receive():
+            return await source.__anext__()
+
+        async def send(message):
+            messages.append(message)
+
+        try:
+            with patch.object(
+                gateway_main.client, "request", new_callable=AsyncMock
+            ) as upstream:
+                upstream.return_value.status_code = 200
+                upstream.return_value.content = b""
+                upstream.return_value.headers = {}
+                asyncio.run(gateway_main.app(scope, receive, send))
+        finally:
+            middleware.kwargs["max_bytes"] = old_middleware_limit
+            gateway_main.UPLOAD_BODY_LIMIT_BYTES = old_route_limit
+            gateway_main.app.middleware_stack = None
+        return messages, upstream
+
+    def test_gateway_registers_the_barter_upload_cap(self):
+        self.assertTrue(any(
+            entry.cls is gateway_main.UploadBodyLimitMiddleware
+            and entry.kwargs.get("path_prefix") == "/api/v1/barter/"
+            for entry in gateway_main.app.user_middleware
+        ))
+
+    def test_oversized_streamed_upload_without_content_length_is_rejected(self):
+        messages, upstream = self._run_app([b"x" * 600, b"x" * 600])
+        self.assertEqual(messages[0]["status"], 413)
+        self.assertIn(b"too large", messages[1]["body"])
+        upstream.assert_not_called()
+
+    def test_declared_oversized_upload_is_rejected_before_streaming(self):
+        messages, upstream = self._run_app(
+            [b"x"], headers=[(b"content-length", b"1025")]
+        )
+        self.assertEqual(messages[0]["status"], 413)
+        upstream.assert_not_called()
+
+    def test_at_limit_upload_is_forwarded(self):
+        messages, upstream = self._run_app([b"x" * 1024])
+        self.assertEqual(messages[0]["status"], 200)
+        upstream.assert_called_once()
 
 
 if __name__ == "__main__":
