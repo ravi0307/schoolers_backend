@@ -990,6 +990,10 @@ class SubAdminSchemaContractTests(unittest.TestCase):
                 # _sync_admin_user: locates THE school admin login to
                 # provision/rename it — deliberately must not match subadmin.
                 "services/schools_service/repository.py": 1,
+                # _reviewer_names: labels the school admin login "School Admin"
+                # when no person is linked. This is an identity label, not an
+                # access decision.
+                "services/leave_service/repository.py": 1,
             },
         )
         auth = (self.ROOT / "services/auth_service/service.py").read_text(
