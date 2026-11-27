@@ -992,11 +992,15 @@ def respond_request(
     if row.status not in allowed_statuses:
         raise ConflictError("This request is no longer active")
 
-    if action == "accept" and expected_revision is not None:
-        if (row.revision or 0) != expected_revision:
+    if action == "accept":
+        # A countered request always carries terms the buyer must have seen.
+        # Require the observed revision so a re-counter cannot be accepted
+        # implicitly; pending requests keep the legacy no-revision call shape.
+        if expected_revision is None and row.status == "countered":
+            raise ConflictError("Review the latest counteroffer before accepting")
+        if expected_revision is not None and (row.revision or 0) != expected_revision:
             raise ConflictError("This offer has changed; review the latest terms")
 
-    if action == "accept":
         listing = _locked_listing_row(db, school_id, row.listing_id)
         if (
             listing.status != "active"

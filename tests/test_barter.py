@@ -638,17 +638,29 @@ class BarterTests(unittest.TestCase):
             self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one().status,
             "countered",
         )
-        accepted = repo.respond_request(self.db, SCHOOL_A, self.parent_b, request["request_id"], "accept")
+        # A countered request cannot be accepted without the revision the buyer
+        # reviewed; omitting it is how a replaced counter used to slip through.
+        with self.assertRaises(ConflictError):
+            repo.respond_request(self.db, SCHOOL_A, self.parent_b, request["request_id"], "accept")
+        accepted = repo.respond_request(
+            self.db, SCHOOL_A, self.parent_b, request["request_id"],
+            "accept", expected_revision=1,
+        )
         self.assertEqual(accepted["status"], "accepted")
         transaction = self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one()
         self.assertEqual(float(transaction.final_price), 175)
 
         self._listing(2, seller=11, seller_name="Parent B", title="Second item")
         second = repo.create_request(self.db, SCHOOL_A, self.parent_d, {"listing_id": 2, "offered_price": 120})
-        repo.counter_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], {"counter_price": 190})
+        second_counter = repo.counter_request(
+            self.db, SCHOOL_A, self.parent_b, second["request_id"], {"counter_price": 190}
+        )
         with self.assertRaises(ForbiddenError):
             repo.respond_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], "accept")
-        repo.respond_request(self.db, SCHOOL_A, self.parent_d, second["request_id"], "accept")
+        repo.respond_request(
+            self.db, SCHOOL_A, self.parent_d, second["request_id"],
+            "accept", expected_revision=second_counter["revision"],
+        )
         second_transaction = self.db.query(BarterTransaction).filter_by(request_id=second["request_id"]).one()
         self.assertEqual(float(second_transaction.final_price), 190)
 
@@ -1376,6 +1388,14 @@ class BarterTests(unittest.TestCase):
             .one()
         )
         self.assertEqual(float(transaction.final_price), 190)
+
+    def test_accept_route_declares_and_forwards_the_expected_revision(self):
+        # Importing the service router by its bare module name collides with
+        # other services during full discovery, so assert the HTTP contract
+        # from source; repository tests cover the enforcement itself.
+        source = (Path(__file__).resolve().parents[1] / "services" / "barter_service" / "router.py").read_text(encoding="utf-8")
+        self.assertIn("expected_revision: int | None = Query(default=None, ge=0)", source)
+        self.assertIn("expected_revision=expected_revision", source)
 
     def test_exchange_completion_marks_both_listings_complete(self):
         target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
