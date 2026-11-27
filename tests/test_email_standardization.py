@@ -502,6 +502,69 @@ class RetryDedupeTests(unittest.TestCase):
         self.assertEqual(key_a, key_b, "retries within the window must hit the same row")
         self.assertNotEqual(key_a, key_c, "a later genuine repeat must get its own delivery")
 
+    def test_parent_delivery_identity_is_stable_and_excluded_from_sweep(self):
+        engine, Session = make_session()
+        db = Session()
+        try:
+            with mock.patch("common.email.send_email") as mock_send:
+                email_helpers.send_parent_notification_email(
+                    "School", "Title", "Same body", ["parent@x.org"],
+                    db=db, delivery_id=42,
+                )
+            row = db.query(EmailDelivery).filter_by(
+                idempotency_key="parent-delivery:42"
+            ).one()
+            self.assertEqual(row.state, "Sent")
+
+            stale = EmailDelivery(
+                idempotency_key="k" * 64,
+                recipients="old@x.org",
+                subject="Old subject",
+                body_text="Old body",
+                state="Failed",
+                attempts=1,
+                updated_at=datetime(2026, 10, 21, 8, 0, 0),
+            )
+            db.add(stale)
+            db.commit()
+            with mock.patch("common.email.send_email") as sweep_send:
+                dispatch_email(db, ["new@x.org"], "New subject", "New body")
+            self.assertEqual(row.state, "Sent", "generic sweep must not own parent retries")
+            self.assertEqual(row.attempts, 1)
+            self.assertIn(["old@x.org"], [c[0][0] for c in sweep_send.call_args_list])
+
+            # A later retry of that parent delivery reuses the same outbox row
+            # even though the payload-key window has moved on.
+            with mock.patch("common.email.send_email") as retry_send:
+                email_helpers.send_parent_notification_email(
+                    "School", "Title", "Same body", ["parent@x.org"],
+                    db=db, delivery_id=42,
+                )
+            retry_send.assert_not_called()
+            self.assertEqual(
+                db.query(EmailDelivery)
+                .filter(EmailDelivery.idempotency_key.like("parent-delivery:%"))
+                .count(),
+                1,
+            )
+
+            # Distinct deliveries never collapse, even with identical content.
+            with mock.patch("common.email.send_email") as second_send:
+                email_helpers.send_parent_notification_email(
+                    "School", "Title", "Same body", ["parent@x.org"],
+                    db=db, delivery_id=43,
+                )
+            second_send.assert_called_once()
+            self.assertEqual(
+                db.query(EmailDelivery)
+                .filter(EmailDelivery.idempotency_key.like("parent-delivery:%"))
+                .count(),
+                2,
+            )
+        finally:
+            db.close()
+            engine.dispose()
+
     def test_opportunistic_sweep_retries_stale_failures(self):
         engine, Session = make_session()
         db = Session()

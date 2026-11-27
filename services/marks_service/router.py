@@ -250,7 +250,9 @@ def publish_session_marks(
     session, exam = _session_and_exam(db, current_user.school_id, session_id)
 
     # Capture the students whose marks are about to become visible before the
-    # repository flips their workflow status and commits.
+    # repository flips their workflow status. Publication and notification
+    # creation commit together below, so a notification failure cannot leave
+    # results published with no way to retry those notifications.
     student_ids = [
         row[0]
         for row in db.query(Mark.student_id)
@@ -261,7 +263,7 @@ def publish_session_marks(
         .distinct()
         .all()
     ]
-    result = repo.publish_session_marks(db, session)
+    result = repo.publish_session_marks(db, session, commit=False)
 
     created = []
     for student_id in student_ids:
@@ -285,8 +287,11 @@ def publish_session_marks(
                 deep_link=f"/parent/marks?studentId={student_id}",
             )
         )
+    # Always commit: no recipients is still a successful publication. A raised
+    # notification error leaves this uncommitted, so the session stays submitted
+    # and the retry can rebuild the notifications.
+    db.commit()
     if created:
-        db.commit()
         schedule_deliveries(background_tasks, created)
     return result
 

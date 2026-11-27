@@ -503,28 +503,40 @@ def _announcement_view(
     }
 
 
-def _announcement_is_read(db: Session, broadcast: Broadcast, parent: Parent, user_id: int) -> bool:
-    if broadcast.acknowledgement_required:
-        return (
-            db.query(AnnouncementAcknowledgement)
-            .filter(
-                AnnouncementAcknowledgement.broadcast_id == broadcast.broadcast_id,
-                AnnouncementAcknowledgement.parent_id == parent.parent_id,
-            )
-            .first()
-            is not None
+def _announcement_read_ids(
+    db: Session, rows: list[Broadcast], parent: Parent, user_id: int
+) -> tuple[set[int], set[int]]:
+    """Batch-load read state for candidate rows (acknowledged, notification-read).
+
+    Keeps read filtering correct without one query per announcement before the
+    page is selected.
+    """
+    ids = [row.broadcast_id for row in rows]
+    if not ids:
+        return set(), set()
+    acknowledged = {
+        row[0]
+        for row in db.query(AnnouncementAcknowledgement.broadcast_id)
+        .filter(
+            AnnouncementAcknowledgement.broadcast_id.in_(ids),
+            AnnouncementAcknowledgement.parent_id == parent.parent_id,
         )
-    return (
-        db.query(ParentNotification)
+        .all()
+    }
+    keys = {f"broadcast:{broadcast_id}:published" for broadcast_id in ids}
+    notification_read = {
+        int(row[0].split(":")[1])
+        for row in db.query(ParentNotification.source_event_key)
         .filter(
             ParentNotification.recipient_user_id == user_id,
             ParentNotification.source_type == "broadcast",
-            ParentNotification.source_event_key == f"broadcast:{broadcast.broadcast_id}:published",
+            ParentNotification.source_event_key.in_(keys),
             ParentNotification.read_at.is_not(None),
         )
-        .first()
-        is not None
-    )
+        .all()
+        if row[0].split(":")[1].isdigit()
+    }
+    return acknowledged, notification_read
 
 
 def list_parent_announcements(
@@ -544,6 +556,7 @@ def list_parent_announcements(
     sort: str = "newest",
     page: int = 1,
     page_size: int = 10,
+    fetch_all: bool = False,
 ) -> dict:
     parent, user = _parent_context(db, current_user)
     student = _linked_student(db, school_id, parent, student_id) if student_id else None
@@ -573,23 +586,31 @@ def list_parent_announcements(
             ).lower()
         ]
 
-    pairs = [(row, _announcement_view(db, row, parent, student)) for row in rows]
     if read_status in ("read", "unread"):
+        acknowledged, notification_read = _announcement_read_ids(db, rows, parent, user.user_id)
         want_read = read_status == "read"
-        pairs = [
-            (row, view) for row, view in pairs
-            if _announcement_is_read(db, row, parent, user.user_id) == want_read
+        rows = [
+            row for row in rows
+            if (
+                row.broadcast_id in acknowledged
+                if row.acknowledgement_required
+                else row.broadcast_id in notification_read
+            ) == want_read
         ]
-    views = [view for _, view in pairs]
 
-    views.sort(
-        key=lambda item: item["published_at"] or datetime.min,
+    # Filter, read-check and sort the full candidate set first. Only the
+    # requested page gets the per-row attachment/acknowledgement lookups.
+    rows.sort(
+        key=lambda row: row.published_at or row.created_at or datetime.min,
         reverse=sort != "oldest",
     )
-    pagination = _pagination(page, page_size, len(views))
+    pagination = _pagination(page, page_size, len(rows))
     start = (pagination["page"] - 1) * pagination["page_size"]
-    end = start + pagination["page_size"]
-    return {**pagination, "items": views[start:end]}
+    page_rows = rows if fetch_all else rows[start:start + pagination["page_size"]]
+    return {
+        **pagination,
+        "items": [_announcement_view(db, row, parent, student) for row in page_rows],
+    }
 
 
 def get_parent_announcement(
@@ -607,7 +628,13 @@ def get_parent_announcement(
 
 
 def announcement_recipient_parent_ids(db: Session, broadcast: Broadcast) -> list[int]:
-    """Parents whose children match this broadcast's audience."""
+    """Parents whose children match this broadcast's audience.
+
+    Only audiences a parent can actually open are notified: school/class/route.
+    Pilot-scope posts are deliberately excluded from parent notifications.
+    """
+    if broadcast.scope == "pilot":
+        return []
     query = (
         db.query(ParentStudent.parent_id)
         .join(Student, Student.student_id == ParentStudent.student_id)
@@ -616,19 +643,33 @@ def announcement_recipient_parent_ids(db: Session, broadcast: Broadcast) -> list
     )
     if broadcast.scope == "class":
         query = query.filter(Student.class_id == broadcast.class_id)
-    elif broadcast.scope in ("route", "pilot"):
-        routes = (
+    elif broadcast.scope == "route" and broadcast.route_id:
+        # Both predicates stay inside the correlated EXISTS. Adding RouteStudent
+        # to the outer query lets SQLAlchemy correlate it away and breaks the
+        # statement; it would also match a parent on the wrong route.
+        routed = (
             db.query(RouteStudent.route_id)
-            .filter(RouteStudent.student_id == Student.student_id)
+            .filter(
+                RouteStudent.student_id == Student.student_id,
+                RouteStudent.route_id == broadcast.route_id,
+            )
+            .exists()
         )
-        query = query.filter(routes.exists())
-        if broadcast.route_id:
-            query = query.filter(RouteStudent.route_id == broadcast.route_id)
+        query = query.filter(routed)
     return list(dict.fromkeys(row[0] for row in query.all()))
 
 
+def _notifiable_broadcast(broadcast: Broadcast) -> bool:
+    # Draft/expired/archived content must never be pushed into parent inboxes;
+    # the draft is stored as submitted, so the priority check alone is unsafe.
+    return (
+        broadcast.publication_status == "published"
+        and broadcast.priority in ("important", "urgent")
+    )
+
+
 def notify_announcement_published(db: Session, broadcast: Broadcast) -> list:
-    if broadcast.priority not in ("important", "urgent"):
+    if not _notifiable_broadcast(broadcast):
         return []
     parent_ids = announcement_recipient_parent_ids(db, broadcast)
     return notify_parents_for_parent_ids(
@@ -648,8 +689,9 @@ def notify_announcement_published(db: Session, broadcast: Broadcast) -> list:
 
 def notify_announcement_updated(db: Session, broadcast: Broadcast) -> list:
     # Minor wording edits are deliberately silent; only a priority escalation
-    # or a draft becoming published generates a parent notification.
-    if broadcast.priority not in ("important", "urgent"):
+    # or a draft becoming published generates a parent notification. Unpublished
+    # states never generate notifications, including on edit.
+    if not _notifiable_broadcast(broadcast):
         return []
     parent_ids = announcement_recipient_parent_ids(db, broadcast)
     return notify_parents_for_parent_ids(
@@ -835,6 +877,7 @@ def list_parent_notifications(
     sort: str = "newest",
     page: int = 1,
     page_size: int = 10,
+    fetch_all: bool = False,
 ) -> dict:
     parent, user = _parent_context(db, current_user)
     student = _linked_student(db, school_id, parent, student_id) if student_id else None
@@ -877,7 +920,10 @@ def list_parent_notifications(
     views.sort(key=lambda item: item["created_at"] or datetime.min, reverse=sort != "oldest")
     pagination = _pagination(page, page_size, len(views))
     start = (pagination["page"] - 1) * pagination["page_size"]
-    return {**pagination, "items": views[start:start + pagination["page_size"]]}
+    return {
+        **pagination,
+        "items": views if fetch_all else views[start:start + pagination["page_size"]],
+    }
 
 
 def get_parent_notification(
@@ -990,7 +1036,7 @@ def communication_feed(
         announcements = list_parent_announcements(
             db, school_id, current_user, student_id=student_id, search=search,
             category=category, priority=priority_filter, date_from=date_from, date_to=date_to,
-            read_status=read_status, sort=sort, page=1, page_size=500,
+            read_status=read_status, sort=sort, fetch_all=True,
         )["items"]
         for item in announcements:
             items.append({
@@ -1014,7 +1060,7 @@ def communication_feed(
         notifications = list_parent_notifications(
             db, school_id, current_user, student_id=student_id, search=search,
             category=category, priority=priority_filter, date_from=date_from, date_to=date_to,
-            read_status=read_status, sort=sort, page=1, page_size=500,
+            read_status=read_status, sort=sort, fetch_all=True,
         )["items"]
         for item in notifications:
             items.append({

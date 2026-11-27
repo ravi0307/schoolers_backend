@@ -1088,6 +1088,64 @@ CREATE INDEX IF NOT EXISTS idx_trip_students_trip_student
 -- were provisioned before this block existed). Every statement is idempotent.
 -- ---------------------------------------------------------------------------
 
+-- 0. Prerequisites for the announcement foreign keys. A fresh database restore
+-- contains only the base schema; these idempotent definitions mirror the
+-- academic-calendar and examination-setup migrations so this file is
+-- self-sufficient and safe to re-run.
+CREATE TABLE IF NOT EXISTS schoolers.academic_years (
+    year_id SERIAL PRIMARY KEY,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    name VARCHAR(20) NOT NULL,
+    start_date DATE NOT NULL,
+    end_date DATE NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    is_founding BOOLEAN NOT NULL DEFAULT FALSE,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT academic_years_school_id_name_key UNIQUE (school_id, name),
+    CONSTRAINT academic_years_date_check CHECK (end_date > start_date)
+);
+CREATE INDEX IF NOT EXISTS idx_academic_years_school
+    ON schoolers.academic_years (school_id);
+
+CREATE TABLE IF NOT EXISTS schoolers.grade_scales (
+    scale_id SERIAL PRIMARY KEY,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    name VARCHAR(60) NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    supersedes_id INTEGER REFERENCES schoolers.grade_scales(scale_id) ON DELETE SET NULL,
+    effective_from DATE,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT grade_scales_school_id_name_version_key UNIQUE (school_id, name, version)
+);
+CREATE INDEX IF NOT EXISTS idx_grade_scales_school
+    ON schoolers.grade_scales (school_id);
+
+CREATE TABLE IF NOT EXISTS schoolers.grade_levels (
+    level_id SERIAL PRIMARY KEY,
+    scale_id INTEGER NOT NULL REFERENCES schoolers.grade_scales(scale_id) ON DELETE CASCADE,
+    label VARCHAR(10) NOT NULL,
+    rank INTEGER NOT NULL DEFAULT 0,
+    min_score INTEGER,
+    max_score INTEGER,
+    description VARCHAR(255),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT grade_levels_scale_id_label_key UNIQUE (scale_id, label)
+);
+CREATE INDEX IF NOT EXISTS idx_grade_levels_scale
+    ON schoolers.grade_levels (scale_id);
+
+-- Verified child identity for student leave requests. Notifications must
+-- resolve from this id, never from a non-unique display name.
+ALTER TABLE schoolers.leave_requests
+    ADD COLUMN IF NOT EXISTS student_id INTEGER
+        REFERENCES schoolers.students(student_id) ON DELETE SET NULL;
+
+-- ---------------------------------------------------------------------------
+
 -- 1. Announcement metadata on the existing Broadcast table
 ALTER TABLE schoolers.broadcasts
     ADD COLUMN IF NOT EXISTS title VARCHAR(200),

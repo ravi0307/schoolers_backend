@@ -246,7 +246,9 @@ def parent_announcement_attachment(
     path, filename = repo.parent_attachment_path(
         db, school_id, broadcast_id, attachment_id, current_user, student_id=student_id
     )
-    return FileResponse(path, filename=filename)
+    # Parent attachments stay behind the authorization check above; never let
+    # a browser cache and replay them for another account on the same device.
+    return FileResponse(path, filename=filename, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/parent/announcements/{broadcast_id}", response_model=ParentAnnouncement)
