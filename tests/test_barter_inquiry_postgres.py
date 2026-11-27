@@ -11,7 +11,7 @@ import shutil
 import threading
 import unittest
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -153,9 +153,16 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         return row.inquiry_id
 
     def _run_concurrently(
-        self, work, *, barrier=None, real_rate_limit=False, allowed_errors=()
+        self, work, *, barrier=None, real_rate_limit=False,
+        allowed_errors=(), lock_gate=None,
     ):
-        """Run two one-shot repository calls on independent sessions."""
+        """Run two one-shot repository calls on independent sessions.
+
+        With ``lock_gate`` naming a repository lock helper, the first caller is
+        paused after acquiring that lock until the second caller is confirmed
+        blocked on it. That makes serialization assertions deterministic
+        instead of depending on thread scheduling.
+        """
         errors = []
         results = []
 
@@ -168,6 +175,34 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
             finally:
                 session.close()
 
+        gates = []
+        first_acquired = second_started = second_acquired = release_first = None
+        if lock_gate:
+            original_lock = getattr(repo, lock_gate)
+            first_acquired = threading.Event()
+            second_started = threading.Event()
+            second_acquired = threading.Event()
+            release_first = threading.Event()
+            counter = {"value": 0}
+            counter_lock = threading.Lock()
+
+            def gated(*args, **kwargs):
+                with counter_lock:
+                    counter["value"] += 1
+                    role = counter["value"]
+                if role == 2:
+                    second_started.set()
+                value = original_lock(*args, **kwargs)
+                if role == 1:
+                    first_acquired.set()
+                    if not release_first.wait(10):
+                        raise AssertionError("first lock holder was never released")
+                elif role == 2:
+                    second_acquired.set()
+                return value
+
+            gates.append(patch.object(repo, lock_gate, gated))
+
         if barrier is not None:
             original = repo._check_inquiry_rate
 
@@ -178,17 +213,24 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                 barrier.wait(timeout=10)
                 return original(db, school_id, user_id)
 
-            gate = patch.object(repo, "_check_inquiry_rate", checked)
-        elif real_rate_limit:
-            # Exercise the actual rate check so the sender lock is meaningful.
-            gate = nullcontext()
-        else:
-            gate = patch.object(repo, "_check_inquiry_rate")
+            gates.append(patch.object(repo, "_check_inquiry_rate", checked))
+        elif not real_rate_limit:
+            gates.append(patch.object(repo, "_check_inquiry_rate"))
 
-        with gate:
+        with ExitStack() as stack:
+            for gate in gates:
+                stack.enter_context(gate)
             threads = [threading.Thread(target=target, args=(call,)) for call in work]
             for thread in threads:
                 thread.start()
+            if lock_gate:
+                self.assertTrue(first_acquired.wait(10), "first worker did not lock")
+                self.assertTrue(second_started.wait(10), "second worker did not start")
+                self.assertFalse(
+                    second_acquired.wait(0.5),
+                    "second worker bypassed the lock held by the first",
+                )
+                release_first.set()
             for thread in threads:
                 thread.join(timeout=30)
         self.assertFalse([t for t in threads if t.is_alive()], "worker session hung")
@@ -241,7 +283,8 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                 lambda db: repo.reply_inquiry(
                     db, SCHOOL_A, self.parent_b, inquiry_id, "From B"
                 ),
-            ]
+            ],
+            lock_gate="_inquiry_row",
         )
         bodies = sorted(m["body"] for m in self._messages(inquiry_id))
         self.assertEqual(bodies, ["From A", "From B"])
@@ -274,6 +317,7 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
             ],
             real_rate_limit=True,
             allowed_errors=(AppError,),
+            lock_gate="_lock_inquiry_sender",
         )
 
         # Only one reply can pass the real rate check. Without the sender lock
