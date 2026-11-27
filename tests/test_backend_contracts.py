@@ -666,6 +666,17 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("Only the requester can accept a counteroffer", accept)
         self.assertIn("Only the listing owner can accept a pending request", accept)
 
+        rate = repository.split("def _check_inquiry_rate(", 1)[1].split("\ndef ", 1)[0]
+        self.assertNotIn("_lock(", rate)
+        self.assertIn("Callers lock the sender", rate)
+        reply = repository.split("def reply_inquiry(", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(
+            reply.index("_lock_inquiry_sender"), reply.index("_inquiry_row(")
+        )
+        images = repository.split("def save_images(", 1)[1].split("\ndef ", 1)[0]
+        self.assertEqual(images.count("db.commit()"), 1)
+        self.assertEqual(images.count("db.flush()"), 1)
+
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""
         router = (ROOT / "services" / "academics_service" / "router.py").read_text(encoding="utf-8")

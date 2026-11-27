@@ -973,6 +973,21 @@ class BarterTests(unittest.TestCase):
                 ])
             save_media.assert_not_called()
 
+    def test_oversized_second_file_leaves_no_partial_batch(self):
+        # A valid first file followed by an oversized second file must not
+        # write either file or commit either database row.
+        with patch.object(repo, "save_media") as save_media:
+            with self.assertRaises(AppError):
+                repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                    {"data": b"valid-first", "content_type": "image/png"},
+                    {
+                        "data": b"x" * (settings.UPLOAD_MAX_BYTES + 1),
+                        "content_type": "image/png",
+                    },
+                ])
+            save_media.assert_not_called()
+        self.assertEqual(self.db.query(BarterImage).count(), 0)
+
     def test_negative_sale_price_is_rejected_everywhere(self):
         with self.assertRaises(ValidationError):
             BarterCreate(

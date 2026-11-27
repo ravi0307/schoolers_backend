@@ -1331,7 +1331,11 @@ def save_images(db: Session, school_id: int, current_user, files: list[dict]) ->
 
     created = []
     written_files = []
+    pending_rows = []
     try:
+        # Write all bytes and stage all rows first, then flush and commit once.
+        # No file is left pointing at a partly committed batch: a failure rolls
+        # back every row and removes every file written by this batch.
         for item in files:
             filename = save_media(
                 item["data"], item["content_type"], school_id=school_id, school_name=school_name
@@ -1346,7 +1350,9 @@ def save_images(db: Session, school_id: int, current_user, files: list[dict]) ->
                 is_active=True,
             )
             db.add(row)
-            db.flush()
+            pending_rows.append(row)
+        db.flush()
+        for row in pending_rows:
             row.file_url = f"/api/v1/barter/images/{row.image_id}"
             created.append({"image_id": row.image_id, "file_url": row.file_url})
         db.commit()
@@ -1445,8 +1451,18 @@ def _lock_inquiry_sender(db: Session, school_id: int, user_id: int) -> None:
 
 
 def _check_inquiry_rate(db: Session, school_id: int, user_id: int) -> None:
+    """Count a sender's recent messages without locking every shared thread.
+
+    Callers lock the sender's user row first, which serializes that parent's
+    writes. A different parent's messages do not change this count, so no
+    inquiry-row lock is needed here. Locking all recent threads would risk a
+    deadlock when two parents reply concurrently to two shared threads: each
+    could hold its target thread and then wait for the other's rate-check
+    locks. The target thread is still locked by ``_inquiry_row`` for the
+    actual append.
+    """
     window_start = _now() - timedelta(seconds=INQUIRY_RATE_WINDOW_SECONDS)
-    threads = _lock(
+    threads = (
         db.query(BarterInquiry).filter(
             BarterInquiry.school_id == school_id,
             or_(
@@ -1454,9 +1470,9 @@ def _check_inquiry_rate(db: Session, school_id: int, user_id: int) -> None:
                 BarterInquiry.recipient_user_id == user_id,
             ),
             BarterInquiry.updated_at >= window_start,
-        ),
-        db,
-    ).all()
+        )
+        .all()
+    )
     sent = sum(
         1
         for thread in threads
