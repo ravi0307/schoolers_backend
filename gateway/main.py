@@ -27,11 +27,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# The proxy buffers with request.body(), so cap barter upload streams at the
-# ASGI layer first — including chunked requests without a Content-Length.
+# The proxy used to buffer with request.body(), so cap every proxied body at
+# the ASGI layer first — including chunked requests without Content-Length and
+# trailing-slash variants of upload paths.
 app.add_middleware(
     UploadBodyLimitMiddleware,
-    path_prefix="/api/v1/barter/",
     max_bytes=UPLOAD_BODY_LIMIT_BYTES,
 )
 
@@ -137,22 +137,14 @@ async def proxy(full_path: str, request: Request):
     upstream_path = f"routes/{full_path}" if first_segment in {"vehicles", "pilots"} else full_path
     target_url = f"{target_base}/api/v1/{upstream_path}"
 
-    is_barter_upload = (
-        request.method in ("POST", "PUT", "PATCH")
-        and full_path.startswith("barter/")
-        and full_path.endswith("/images")
-    )
-    if is_barter_upload:
-        # Never call request.body() on uploads: bound the stream while reading
-        # so a chunked request without Content-Length cannot be buffered whole.
-        body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > UPLOAD_BODY_LIMIT_BYTES:
-                return _body_too_large_response()
-        body = bytes(body)
-    else:
-        body = await request.body()
+    # Never call request.body(): bound the stream while reading so a chunked
+    # request without Content-Length cannot be buffered whole, on any route.
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > UPLOAD_BODY_LIMIT_BYTES:
+            return _body_too_large_response()
+    body = bytes(body)
     forward_headers = forward_headers_from(request.headers)
 
     try:

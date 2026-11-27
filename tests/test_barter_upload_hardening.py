@@ -1,10 +1,12 @@
 """Regression tests for barter upload body limits and byte validation."""
 import asyncio
-import struct
 import sys
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
+from PIL import Image
 
 from common.config import settings
 from common.exceptions import AppError
@@ -23,20 +25,19 @@ import gateway.main as gateway_main  # noqa: E402
 import main as barter_main  # noqa: E402  (needs the service directory on sys.path)
 import router as barter_router  # noqa: E402
 
-PNG_BYTES = (
-    b"\x89PNG\r\n\x1a\n"
-    + b"\x00\x00\x00\x0dIHDR"
-    + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    + b"\x00\x00\x00\x00"
-    + b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
-WEBP_PAYLOAD = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00" * 4
+def _rendered_image(image_format: str) -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), "green").save(buffer, format=image_format)
+    return buffer.getvalue()
+
+
 VALID_IMAGES = {
-    "image/jpeg": b"\xff\xd8\xff\xe0\xff\xc0\x00\x00\x00\x00\xff\xd9",
-    "image/png": PNG_BYTES,
-    "image/gif": b"GIF89a" + struct.pack("<HH", 1, 1) + b"\x00" * 5 + b";",
-    "image/webp": b"RIFF" + struct.pack("<I", len(WEBP_PAYLOAD)) + WEBP_PAYLOAD,
+    "image/jpeg": _rendered_image("JPEG"),
+    "image/png": _rendered_image("PNG"),
+    "image/gif": _rendered_image("GIF"),
+    "image/webp": _rendered_image("WEBP"),
 }
+PNG_BYTES = VALID_IMAGES["image/png"]
 
 
 class UploadValidationTests(unittest.TestCase):
@@ -70,13 +71,18 @@ class UploadValidationTests(unittest.TestCase):
             ("image/png", PNG_BYTES[:20]),
             ("image/png", PNG_BYTES[:-12]),
             ("image/jpeg", b"\xff\xd8\xff\xe0JFIF"),
-            ("image/gif", b"GIF89a" + struct.pack("<HH", 1, 1)),
-            ("image/webp", b"RIFF" + struct.pack("<I", 4) + WEBP_PAYLOAD),
+            ("image/gif", b"GIF89a\x01\x00\x01\x00"),
+            ("image/webp", b"RIFF\x04\x00\x00\x00WEBP"),
         ]
         for content_type, data in cases:
             with self.subTest(content_type=content_type):
                 with self.assertRaises(AppError):
                     validate_image_bytes(content_type, data)
+
+    def test_markers_without_a_decodable_jpeg_frame_are_rejected(self):
+        # SOI + SOF + EOI alone are not a JPEG; a decoder must reject them.
+        with self.assertRaises(AppError):
+            validate_image_bytes("image/jpeg", b"\xff\xd8\xff\xc0\xff\xd9")
 
 
 class UploadBodyLimitTests(unittest.TestCase):
@@ -269,7 +275,8 @@ class GatewayUploadBodyLimitTests(unittest.TestCase):
             yield {"type": "http.request", "body": chunk, "more_body": True}
         yield {"type": "http.request", "body": b"", "more_body": False}
 
-    def _run_app(self, chunks, headers=(), max_bytes=1024):
+    def _run_app(self, chunks, headers=(), max_bytes=1024,
+                 path="/api/v1/barter/images"):
         middleware = next(
             entry for entry in gateway_main.app.user_middleware
             if entry.cls is gateway_main.UploadBodyLimitMiddleware
@@ -281,6 +288,8 @@ class GatewayUploadBodyLimitTests(unittest.TestCase):
         gateway_main.app.middleware_stack = None
 
         scope = dict(self.scope)
+        scope["path"] = path
+        scope["raw_path"] = path.encode()
         scope["headers"] = list(headers)
         messages = []
         source = self._chunks(*chunks).__aiter__()
@@ -305,17 +314,34 @@ class GatewayUploadBodyLimitTests(unittest.TestCase):
             gateway_main.app.middleware_stack = None
         return messages, upstream
 
-    def test_gateway_registers_the_barter_upload_cap(self):
-        self.assertTrue(any(
-            entry.cls is gateway_main.UploadBodyLimitMiddleware
-            and entry.kwargs.get("path_prefix") == "/api/v1/barter/"
-            for entry in gateway_main.app.user_middleware
-        ))
+    def test_gateway_caps_every_proxied_path(self):
+        entry = next(
+            entry for entry in gateway_main.app.user_middleware
+            if entry.cls is gateway_main.UploadBodyLimitMiddleware
+        )
+        self.assertFalse(entry.kwargs.get("path_prefix"))
+        self.assertFalse(entry.kwargs.get("path_suffix"))
 
     def test_oversized_streamed_upload_without_content_length_is_rejected(self):
         messages, upstream = self._run_app([b"x" * 600, b"x" * 600])
         self.assertEqual(messages[0]["status"], 413)
         self.assertIn(b"too large", messages[1]["body"])
+        upstream.assert_not_called()
+
+    def test_oversized_trailing_slash_upload_is_rejected_before_upstream(self):
+        messages, upstream = self._run_app(
+            [b"x" * 600, b"x" * 600],
+            path="/api/v1/barter/images/",
+        )
+        self.assertEqual(messages[0]["status"], 413)
+        upstream.assert_not_called()
+
+    def test_oversized_streamed_non_upload_path_is_rejected_before_upstream(self):
+        messages, upstream = self._run_app(
+            [b"x" * 600, b"x" * 600],
+            path="/api/v1/parent/conversations",
+        )
+        self.assertEqual(messages[0]["status"], 413)
         upstream.assert_not_called()
 
     def test_declared_oversized_upload_is_rejected_before_streaming(self):

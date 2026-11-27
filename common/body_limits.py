@@ -21,8 +21,9 @@ UPLOAD_BODY_LIMIT_BYTES = (
 class UploadBodyLimitMiddleware:
     """Reject oversized upload bodies before multipart parsing or proxying.
 
-    ``path_prefix`` scopes the cap to one service's upload routes; the default
-    matches any ``/images`` endpoint for upload methods.
+    ``path_prefix``/``path_suffix`` can scope the cap to specific routes; an
+    empty suffix matches every path (the gateway uses this for all proxied
+    bodies).
     """
 
     def __init__(
@@ -42,7 +43,7 @@ class UploadBodyLimitMiddleware:
             scope["type"] == "http"
             and scope["method"] in ("POST", "PUT", "PATCH")
             and scope["path"].startswith(self.path_prefix)
-            and scope["path"].endswith(self.path_suffix)
+            and (not self.path_suffix or scope["path"].endswith(self.path_suffix))
         )
 
     async def _too_large(self, send):

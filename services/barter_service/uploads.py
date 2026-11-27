@@ -7,8 +7,14 @@ The body cap is applied by the service's ASGI middleware before multipart
 parsing, so this module only needs to bound each individual file.
 """
 import re
-import struct
+from io import BytesIO
 from xml.etree import ElementTree
+
+try:
+    from PIL import Image, UnidentifiedImageError
+except ImportError:  # pragma: no cover - Pillow is declared in requirements
+    Image = None
+    UnidentifiedImageError = OSError
 
 from common.body_limits import (
     MAX_UPLOADS_PER_REQUEST,
@@ -21,7 +27,18 @@ from common.storage import ALLOWED_IMAGE_TYPES
 
 MAX_READ_CHUNK_BYTES = 64 * 1024
 
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_RASTER_FORMATS = {
+    "image/jpeg": "JPEG",
+    "image/png": "PNG",
+    "image/gif": "GIF",
+    "image/webp": "WEBP",
+}
+_DECODER_ERRORS = (
+    (OSError, ValueError, SyntaxError)
+    if Image is None
+    else (UnidentifiedImageError, OSError, ValueError, SyntaxError,
+          Image.DecompressionBombError)
+)
 
 _SVG_DOCTYPE = re.compile(br"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
 
@@ -67,63 +84,26 @@ async def read_upload_limited(upload) -> bytes:
     return b"".join(chunks)
 
 
-def _is_png(data: bytes) -> bool:
-    if len(data) < 33 or not data.startswith(_PNG_SIGNATURE):
+def _decodes_as_raster(content_type: str, data: bytes) -> bool:
+    """Use a real decoder so marker-only byte sequences cannot pass."""
+    expected_format = _RASTER_FORMATS.get(content_type)
+    if not expected_format:
         return False
-    if data[8:12] != b"\x00\x00\x00\x0d" or data[12:16] != b"IHDR":
+    if Image is None:
+        raise AppError("Image validation is unavailable")
+    try:
+        with Image.open(BytesIO(data)) as image:
+            if image.format != expected_format:
+                return False
+            image.verify()
+        # verify() checks file structure but may not decode pixel data; load()
+        # completes the decode and rejects truncated image streams.
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+            width, height = image.size
+    except _DECODER_ERRORS:
         return False
-    width, height = struct.unpack(">II", data[16:24])
-    if not width or not height:
-        return False
-    # Walk the chunk stream: a signature with a missing or truncated IEND is
-    # not a renderable image even though its magic bytes look valid.
-    offset = 8
-    while offset + 12 <= len(data):
-        length = struct.unpack(">I", data[offset:offset + 4])[0]
-        chunk_type = data[offset + 4:offset + 8]
-        if offset + 12 + length > len(data):
-            return False
-        if chunk_type == b"IEND":
-            return length == 0
-        offset += 12 + length
-    return False
-
-
-def _is_jpeg(data: bytes) -> bool:
-    if len(data) < 4 or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
-        return False
-    # Require a Start-of-Frame marker, not just the SOI/EOI bookends.
-    for marker in range(0xC0, 0xD0):
-        if marker in (0xC4, 0xC8, 0xCC):
-            continue
-        if b"\xff" + bytes([marker]) in data:
-            return True
-    return False
-
-
-def _is_gif(data: bytes) -> bool:
-    if len(data) < 14 or data[:6] not in (b"GIF87a", b"GIF89a") or not data.endswith(b";"):
-        return False
-    width, height = struct.unpack("<HH", data[6:10])
-    return bool(width and height)
-
-
-def _is_webp(data: bytes) -> bool:
-    if len(data) < 16 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
-        return False
-    declared_size = struct.unpack("<I", data[4:8])[0]
-    return declared_size == len(data) - 8
-
-
-def _matches_image_structure(content_type: str, data: bytes) -> bool:
-    validators = {
-        "image/png": _is_png,
-        "image/jpeg": _is_jpeg,
-        "image/gif": _is_gif,
-        "image/webp": _is_webp,
-    }
-    validator = validators.get(content_type)
-    return bool(validator and validator(data))
+    return width > 0 and height > 0
 
 
 def _is_svg(data: bytes) -> bool:
@@ -142,17 +122,18 @@ def _is_svg(data: bytes) -> bool:
 
 
 def validate_image_bytes(content_type: str, data: bytes) -> None:
-    """Reject files whose bytes are not a renderable declared image type.
+    """Reject files that a decoder cannot render as the declared image type.
 
-    Raster files must carry their framing (IHDR/IEND, SOF/EOI, GIF trailer, or
-    a consistent RIFF size), not just a magic prefix. SVGs are accepted only as
-    well-formed SVG XML; the serving route still applies sandboxing headers.
+    Raster files are fully decoded with Pillow, so a magic prefix or stray
+    markers cannot produce a successful upload for an unrenderable file.
+    SVGs are accepted only as well-formed SVG XML; the serving route still
+    applies sandboxing headers.
     """
     if content_type not in ALLOWED_IMAGE_TYPES:
         raise AppError("Only JPEG, PNG, GIF, WebP, and SVG images are allowed")
     if content_type == "image/svg+xml":
         valid = _is_svg(data)
     else:
-        valid = _matches_image_structure(content_type, data)
+        valid = _decodes_as_raster(content_type, data)
     if not valid:
         raise AppError("The uploaded file does not match its image type")

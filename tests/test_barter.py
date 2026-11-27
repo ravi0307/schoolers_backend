@@ -7,12 +7,13 @@ machine, transactions, favourites, images, inquiries and cross-school isolation
 (the marketplace's most important rule).
 """
 import asyncio
-import struct
 import unittest
 from datetime import datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+from PIL import Image
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
@@ -42,13 +43,13 @@ TABLES = [
 SCHOOL_A = 1
 SCHOOL_B = 2
 NOW = datetime(2026, 11, 27, 10, 0, 0)
-PNG_BYTES = (
-    b"\x89PNG\r\n\x1a\n"
-    + b"\x00\x00\x00\x0dIHDR"
-    + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    + b"\x00\x00\x00\x00"
-    + b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+def _rendered_png() -> bytes:
+    buffer = BytesIO()
+    Image.new("RGB", (2, 2), "green").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+PNG_BYTES = _rendered_png()
 TRUNCATED_PNG_BYTES = PNG_BYTES[:20]
 
 
