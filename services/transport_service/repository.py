@@ -2406,18 +2406,10 @@ def _stop_names(db: Session, stop_ids) -> dict[int, str]:
     return {stop.stop_id: stop.name for stop in rows}
 
 
-def list_child_completed_trips(
-    db: Session,
-    school_id: int,
-    parent_id: int | None,
-    student_id: int,
-    from_date=None,
-    to_date=None,
-) -> list[dict]:
-    """Parent history. Two hard invariants: only completed trips, and only the
-    requested child's own TripStudent snapshot - parents never see siblings'
-    boarding/drop rows. A student the caller does not own (including one in
-    another school) is refused up front."""
+def _require_parent_child(db: Session, school_id: int, parent_id: int | None, student_id: int) -> Student:
+    """Every parent transport read starts here: the caller must be linked to the
+    child AND the child must belong to the caller's school. Both checks are
+    server-side; the frontend's child selector is never trusted."""
     if parent_id is None:
         raise AppError("User is not linked to a parent account")
     owned = (
@@ -2431,12 +2423,62 @@ def list_child_completed_trips(
     if owned is None:
         raise ForbiddenError("You do not have access to this student's trips")
     student = (
-        db.query(Student.student_id)
+        db.query(Student)
         .filter(Student.student_id == student_id, Student.school_id == school_id)
         .first()
     )
     if student is None:
         raise ForbiddenError("You do not have access to this student's trips")
+    return student
+
+
+def _route_direction_times(db: Session, route_id: int, direction: str) -> tuple[str | None, str | None]:
+    """First and last scheduled stop time for one leg of a route. The values are
+    the route's stored `stop_time` strings; a route without stops for this leg
+    returns (None, None) so callers can render "Not recorded"."""
+    rows = (
+        db.query(RouteStop.stop_time)
+        .filter(RouteStop.route_id == route_id, RouteStop.stop_type == direction)
+        .order_by(RouteStop.stop_order, RouteStop.stop_id)
+        .all()
+    )
+    times = [row[0] for row in rows if row[0]]
+    if not times:
+        return None, None
+    return times[0], times[-1]
+
+
+def _scheduled_time_for_child(
+    trip: Trip, trip_student: TripStudent, stop_times: dict[int, str]
+) -> str | None:
+    """The child's own stop time on the leg this trip covers. Only a recorded
+    stop assignment is used; otherwise None (never a guess from another stop)."""
+    stop_id = (
+        trip_student.boarding_stop_id
+        if trip.direction == "pickup"
+        else trip_student.drop_stop_id
+    )
+    return stop_times.get(stop_id) if stop_id is not None else None
+
+
+def list_child_completed_trips(
+    db: Session,
+    school_id: int,
+    parent_id: int | None,
+    student_id: int,
+    from_date=None,
+    to_date=None,
+    include_active: bool = False,
+) -> list[dict]:
+    """Parent history. Two hard invariants: only the requested child's own
+    TripStudent snapshot (parents never see siblings' boarding/drop rows), and
+    only completed trips unless `include_active` is explicitly requested.
+
+    `include_active` is opt-in so existing callers keep the completed-only
+    contract; the Transport History screen opts in to show In Progress and
+    Cancelled journeys that are genuinely recorded.
+    """
+    _require_parent_child(db, school_id, parent_id, student_id)
     query = (
         db.query(Trip, Route, TripStudent)
         .join(Route, Route.route_id == Trip.route_id)
@@ -2444,18 +2486,32 @@ def list_child_completed_trips(
         .filter(
             Trip.school_id == school_id,
             TripStudent.student_id == student_id,
-            Trip.status == "completed",
         )
     )
+    if not include_active:
+        query = query.filter(Trip.status == "completed")
     query = _apply_date_filters(query, from_date, to_date)
     rows = query.order_by(Trip.trip_date.desc(), Trip.trip_id.desc()).all()
+
     stop_ids = set()
     for trip, route, trip_student in rows:
         stop_ids.add(trip_student.boarding_stop_id)
         stop_ids.add(trip_student.drop_stop_id)
-    names = _stop_names(db, stop_ids)
+    stop_rows = (
+        db.query(RouteStop).filter(RouteStop.stop_id.in_(stop_ids)).all()
+        if stop_ids
+        else []
+    )
+    names = {stop.stop_id: stop.name for stop in stop_rows}
+    stop_times = {stop.stop_id: stop.stop_time for stop in stop_rows}
+    direction_times: dict[tuple[int, str], tuple[str | None, str | None]] = {}
+
     result = []
     for trip, route, trip_student in rows:
+        key = (trip.route_id, trip.direction)
+        if key not in direction_times:
+            direction_times[key] = _route_direction_times(db, trip.route_id, trip.direction)
+        scheduled_start, scheduled_end = direction_times[key]
         row = _trip_summary_row(trip, route)
         row.update(
             {
@@ -2467,10 +2523,100 @@ def list_child_completed_trips(
                 "drop_at": trip_student.drop_at,
                 "drop_stop_id": trip_student.drop_stop_id,
                 "drop_stop_name": names.get(trip_student.drop_stop_id),
+                "scheduled_start": scheduled_start,
+                "scheduled_end": scheduled_end,
+                "scheduled_time": _scheduled_time_for_child(trip, trip_student, stop_times),
             }
         )
         result.append(row)
     return result
+
+
+def get_parent_trip_detail(
+    db: Session,
+    school_id: int,
+    parent_id: int | None,
+    student_id: int,
+    trip_id: int,
+) -> dict | None:
+    """Detail of one trip for one of the caller's own children.
+
+    The trip must be on the child's own TripStudent roster; a trip outside the
+    parent's school/child relationship returns None (the router turns that into
+    a 404 without revealing another family's record). Student and school
+    identity come from the database, never from the request.
+    """
+    student = _require_parent_child(db, school_id, parent_id, student_id)
+    row = (
+        db.query(Trip, Route, TripStudent)
+        .join(Route, Route.route_id == Trip.route_id)
+        .join(TripStudent, TripStudent.trip_id == Trip.trip_id)
+        .filter(
+            Trip.school_id == school_id,
+            Trip.trip_id == trip_id,
+            TripStudent.student_id == student_id,
+        )
+        .first()
+    )
+    if row is None:
+        return None
+    trip, route, trip_student = row
+
+    stop_rows = (
+        db.query(RouteStop)
+        .filter(
+            RouteStop.stop_id.in_(
+                [
+                    stop_id
+                    for stop_id in (
+                        trip_student.boarding_stop_id,
+                        trip_student.drop_stop_id,
+                    )
+                    if stop_id is not None
+                ]
+            )
+        )
+        .all()
+    )
+    stop_names = {stop.stop_id: stop.name for stop in stop_rows}
+    stop_times = {stop.stop_id: stop.stop_time for stop in stop_rows}
+    scheduled_start, scheduled_end = _route_direction_times(db, route.route_id, trip.direction)
+
+    school = db.query(School).filter(School.school_id == school_id).first()
+    school_class = (
+        db.query(SchoolClass)
+        .filter(SchoolClass.class_id == student.class_id)
+        .first()
+    )
+
+    detail = _trip_summary_row(trip, route)
+    detail.update(
+        {
+            "boarding_status": trip_student.boarding_status,
+            "boarding_at": trip_student.boarding_at,
+            "boarding_stop_id": trip_student.boarding_stop_id,
+            "boarding_stop_name": stop_names.get(trip_student.boarding_stop_id),
+            "drop_status": trip_student.drop_status,
+            "drop_at": trip_student.drop_at,
+            "drop_stop_id": trip_student.drop_stop_id,
+            "drop_stop_name": stop_names.get(trip_student.drop_stop_id),
+            "scheduled_start": scheduled_start,
+            "scheduled_end": scheduled_end,
+            "scheduled_time": _scheduled_time_for_child(trip, trip_student, stop_times),
+            "student": {
+                "student_id": student.student_id,
+                "name": student.name,
+                "class_name": school_class.name if school_class else None,
+                "photo_url": student.photo_url,
+                "admission_no": student.admission_no,
+                "school_name": school.name if school else None,
+            },
+            "cancellation_reason": trip.cancellation_reason,
+            "reopened_at": trip.reopened_at,
+            "stop_progress": _trip_stop_progress(db, trip.trip_id, trip.route_id),
+        }
+    )
+    return detail
 
 
 # ============================================================================
