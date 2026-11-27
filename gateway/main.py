@@ -33,6 +33,7 @@ app.add_middleware(
 app.add_middleware(
     UploadBodyLimitMiddleware,
     max_bytes=UPLOAD_BODY_LIMIT_BYTES,
+    path_suffix="",
 )
 
 # First path segment (after /api/v1/) -> service registry key.

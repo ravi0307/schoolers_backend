@@ -319,8 +319,21 @@ class GatewayUploadBodyLimitTests(unittest.TestCase):
             entry for entry in gateway_main.app.user_middleware
             if entry.cls is gateway_main.UploadBodyLimitMiddleware
         )
-        self.assertFalse(entry.kwargs.get("path_prefix"))
-        self.assertFalse(entry.kwargs.get("path_suffix"))
+        # Build the middleware the way Starlette will, so the effective
+        # configuration includes any constructor defaults. The shared default
+        # suffix is "/images"; the gateway must explicitly opt out of it.
+        self.assertEqual(entry.kwargs.get("path_suffix"), "")
+        middleware = entry.cls(app=object(), **entry.kwargs)
+        for path in (
+            "/api/v1/barter/images",
+            "/api/v1/barter/images/",
+            "/api/v1/parent/conversations",
+            "/api/v1/auth/login",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(middleware._applies({
+                    "type": "http", "method": "POST", "path": path,
+                }))
 
     def test_oversized_streamed_upload_without_content_length_is_rejected(self):
         messages, upstream = self._run_app([b"x" * 600, b"x" * 600])
