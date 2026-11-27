@@ -491,6 +491,30 @@ class BackendContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, migrations)
 
+    def test_parent_communication_tables_are_in_both_migration_files(self):
+        """Fresh DB setup must not skip the parent communication tables.
+
+        Databases provisioned before these statements were added returned 500s
+        (undefined broadcasts.title, missing parent_notifications). Keep the
+        consolidated migration and the standalone repair file in sync.
+        """
+        consolidated = (ROOT / "db-migrations.sql").read_text(encoding="utf-8")
+        standalone = (ROOT / "db-migration-parent-communication.sql").read_text(
+            encoding="utf-8"
+        )
+        required_fragments = (
+            "ADD COLUMN IF NOT EXISTS title VARCHAR(200)",
+            "CREATE TABLE IF NOT EXISTS schoolers.parent_notifications",
+            "CREATE TABLE IF NOT EXISTS schoolers.parent_notification_deliveries",
+            "CREATE TABLE IF NOT EXISTS schoolers.parent_notification_preferences",
+            "CREATE TABLE IF NOT EXISTS schoolers.announcement_acknowledgements",
+            "CREATE TABLE IF NOT EXISTS schoolers.broadcast_attachments",
+        )
+        for fragment in required_fragments:
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, consolidated)
+                self.assertIn(fragment, standalone)
+
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""
         router = (ROOT / "services" / "academics_service" / "router.py").read_text(encoding="utf-8")
