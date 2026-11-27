@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import Sequence
 
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
@@ -534,7 +535,7 @@ def list_parent_announcements(
     student_id: int | None = None,
     search: str | None = None,
     category: str | None = None,
-    priority: str | None = None,
+    priority: str | Sequence[str] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     academic_year_id: int | None = None,
@@ -551,7 +552,8 @@ def list_parent_announcements(
     if category:
         query = query.filter(Broadcast.category == category)
     if priority:
-        query = query.filter(Broadcast.priority == priority)
+        values = [priority] if isinstance(priority, str) else list(priority)
+        query = query.filter(Broadcast.priority.in_(values))
     if academic_year_id:
         query = query.filter(Broadcast.academic_year_id == academic_year_id)
     if grade_level_id:
@@ -809,6 +811,7 @@ def _notification_view(db: Session, notification: ParentNotification, student: S
         "message": notification.message,
         "priority": notification.priority,
         "source_module": notification.source_module,
+        "source_type": notification.source_type,
         "student_id": notification.student_id,
         "child_name": student.name if student else None,
         "created_at": notification.created_at,
@@ -824,7 +827,7 @@ def list_parent_notifications(
     *,
     student_id: int | None = None,
     category: str | None = None,
-    priority: str | None = None,
+    priority: str | Sequence[str] | None = None,
     read_status: str | None = None,
     search: str | None = None,
     date_from: date | None = None,
@@ -845,7 +848,8 @@ def list_parent_notifications(
     if category:
         query = query.filter(ParentNotification.category == category)
     if priority:
-        query = query.filter(ParentNotification.priority == priority)
+        values = [priority] if isinstance(priority, str) else list(priority)
+        query = query.filter(ParentNotification.priority.in_(values))
     if read_status == "read":
         query = query.filter(ParentNotification.read_at.is_not(None))
     elif read_status == "unread":
@@ -968,6 +972,7 @@ def communication_feed(
     category: str | None = None,
     item_type: str | None = None,
     priority: str | None = None,
+    important_only: bool = False,
     date_from: date | None = None,
     date_to: date | None = None,
     read_status: str | None = None,
@@ -975,11 +980,16 @@ def communication_feed(
     page: int = 1,
     page_size: int = 10,
 ) -> dict:
+    # "Important" covers both important and urgent records. Filtering is done
+    # in the query so pagination totals stay correct for every tab.
+    priority_filter: str | tuple[str, ...] | None = (
+        ("important", "urgent") if important_only else priority
+    )
     items: list[dict] = []
     if item_type in (None, "announcement"):
         announcements = list_parent_announcements(
             db, school_id, current_user, student_id=student_id, search=search,
-            category=category, priority=priority, date_from=date_from, date_to=date_to,
+            category=category, priority=priority_filter, date_from=date_from, date_to=date_to,
             read_status=read_status, sort=sort, page=1, page_size=500,
         )["items"]
         for item in announcements:
@@ -1003,7 +1013,7 @@ def communication_feed(
     if item_type in (None, "notification"):
         notifications = list_parent_notifications(
             db, school_id, current_user, student_id=student_id, search=search,
-            category=category, priority=priority, date_from=date_from, date_to=date_to,
+            category=category, priority=priority_filter, date_from=date_from, date_to=date_to,
             read_status=read_status, sort=sort, page=1, page_size=500,
         )["items"]
         for item in notifications:

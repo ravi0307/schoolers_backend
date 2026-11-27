@@ -575,6 +575,24 @@ class ParentCommunicationTests(unittest.TestCase):
         )
         self.assertEqual(only_notifications["total"], 1)
 
+    def test_combined_feed_important_tab_filters_at_query_level(self):
+        self._make_notification(1, priority="urgent")
+        self._make_notification(2, priority="normal")
+        important = repo.communication_feed(
+            self.db, SCHOOL_A, self.parent_user, important_only=True,
+            page=1, page_size=50,
+        )
+        self.assertEqual(important["total"], 3)
+        self.assertTrue(
+            all(item["priority"] in ("important", "urgent") for item in important["items"])
+        )
+        announcements_only = repo.communication_feed(
+            self.db, SCHOOL_A, self.parent_user, item_type="announcement",
+            important_only=True, page=1, page_size=50,
+        )
+        self.assertEqual(announcements_only["total"], 2)
+        self.assertTrue(all(item["type"] == "announcement" for item in announcements_only["items"]))
+
     def test_upcoming_events_respect_child_class(self):
         events = repo.upcoming_events(
             self.db, SCHOOL_A, self.parent_user, student_id=8

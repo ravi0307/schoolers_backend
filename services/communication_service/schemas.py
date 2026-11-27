@@ -175,6 +175,7 @@ class ParentNotificationRecord(BaseModel):
     message: str
     priority: str
     source_module: str
+    source_type: str | None = None
     student_id: int | None = None
     child_name: str | None = None
     created_at: datetime

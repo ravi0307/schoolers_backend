@@ -158,6 +158,7 @@ def parent_communication_feed(
     category: str | None = Query(default=None),
     type: str | None = Query(default=None, alias="type"),
     priority: str | None = Query(default=None),
+    important_only: bool = Query(default=False),
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     read_status: str | None = Query(default=None),
@@ -171,7 +172,8 @@ def parent_communication_feed(
     return repo.communication_feed(
         db, school_id, current_user,
         student_id=student_id, search=search, category=category, item_type=type,
-        priority=priority, date_from=date_from, date_to=date_to,
+        priority=priority, important_only=important_only,
+        date_from=date_from, date_to=date_to,
         read_status=read_status, sort=sort, page=page, page_size=page_size,
     )
 
