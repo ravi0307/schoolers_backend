@@ -57,6 +57,7 @@ TRIP_TABLES = [
     "students",
     "trips",
     "trip_students",
+    "trip_stop_progress",
 ]
 
 

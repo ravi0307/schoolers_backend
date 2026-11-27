@@ -737,6 +737,34 @@ class RouteStopProgress(AuditColumnsMixin, Base):
     )
 
 
+class TripStopProgress(AuditColumnsMixin, Base):
+    """Stop-wise completion for one trip run.
+
+    `route_stop_progress` is the live, one-row-per-(route, stop) view used by
+    the driver screens. It cannot represent two runs of the same route on the
+    same day. Trip history needs its own trip-scoped rows so a completed run
+    keeps the pilot's arrival/pickup/drop timestamps after the route restarts.
+    """
+
+    __tablename__ = "trip_stop_progress"
+
+    progress_id = Column(Integer, primary_key=True)
+    trip_id = Column(Integer, ForeignKey("trips.trip_id", ondelete="CASCADE"), nullable=False)
+    stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="CASCADE"), nullable=False)
+    # Snapshot of RouteStop.stop_time when the event was recorded. Later
+    # timetable edits must not rewrite a completed trip's reported schedule.
+    scheduled_time = Column(String(15), nullable=True)
+    arrived_at = Column(DateTime, nullable=True)
+    pickup_completed_at = Column(DateTime, nullable=True)
+    drop_completed_at = Column(DateTime, nullable=True)
+    is_completed = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("trip_id", "stop_id"),
+    )
+
+
 # ============================================================================
 # 4b. TRANSPORT / ROUTES - HISTORICAL TRIP DATA
 # ============================================================================
@@ -792,6 +820,10 @@ class Trip(AuditColumnsMixin, Base):
     pilot_id = Column(Integer, ForeignKey("pilots.pilot_id", ondelete="SET NULL"))
     driver_name = Column(String(100))  # snapshot of the driver's staff name at creation
     vehicle = Column(String(60), nullable=False)  # snapshot of Route.vehicle at creation
+    # Snapshot of the leg's first/last stored stop_time. Parent history reads
+    # these instead of the live timetable so later edits cannot rewrite a past run.
+    scheduled_start = Column(String(15), nullable=True)
+    scheduled_end = Column(String(15), nullable=True)
     status = Column(String(15), nullable=False, default="scheduled")
     started_at = Column(DateTime)
     ended_at = Column(DateTime)
@@ -857,6 +889,13 @@ class TripStudent(AuditColumnsMixin, Base):
     drop_status = Column(String(20), nullable=False, default="pending")  # pending | dropped | drop_not_recorded
     drop_at = Column(DateTime)
     drop_stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="SET NULL"))
+    # Snapshots taken when the trip is created. is_rider records whether this
+    # child actually rides this leg (a child assigned only to the other leg is
+    # silently excluded from lifecycle alerts). scheduled_time is the stop time
+    # in force for this child at creation, so timetable edits cannot rewrite it.
+    is_rider = Column(Boolean, nullable=False, default=True, server_default="true")
+    scheduled_stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="SET NULL"))
+    scheduled_time = Column(String(15), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
     trip = relationship("Trip", back_populates="students")
