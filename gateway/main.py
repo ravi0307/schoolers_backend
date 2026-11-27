@@ -7,10 +7,13 @@ pointed at (see common/config.py GATEWAY_PORT). Every request under
 segment, using the SERVICE_HOSTS registry in the shared common config.
 The frontend needs ZERO changes to work against the microservices split.
 """
+import json
+
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from common.body_limits import UPLOAD_BODY_LIMIT_BYTES, UploadBodyLimitMiddleware
 from common.config import settings
 from gateway.proxy_headers import forward_headers_from, response_headers_from
 
@@ -22,6 +25,15 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+# The proxy used to buffer with request.body(), so cap every proxied body at
+# the ASGI layer first — including chunked requests without Content-Length and
+# trailing-slash variants of upload paths.
+app.add_middleware(
+    UploadBodyLimitMiddleware,
+    max_bytes=UPLOAD_BODY_LIMIT_BYTES,
+    path_suffix="",
 )
 
 # First path segment (after /api/v1/) -> service registry key.
@@ -78,6 +90,19 @@ ROUTE_MAP = {
 # proxy settings inherited by the container.
 client = httpx.AsyncClient(timeout=30.0, trust_env=False)
 
+
+def _body_too_large_response() -> Response:
+    return Response(
+        content=json.dumps({
+            "detail": (
+                f"Request body too large. Maximum {UPLOAD_BODY_LIMIT_BYTES} bytes allowed."
+            )
+        }),
+        status_code=413,
+        media_type="application/json",
+    )
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "Schoolers API Gateway", "env": settings.ENV}
@@ -113,7 +138,14 @@ async def proxy(full_path: str, request: Request):
     upstream_path = f"routes/{full_path}" if first_segment in {"vehicles", "pilots"} else full_path
     target_url = f"{target_base}/api/v1/{upstream_path}"
 
-    body = await request.body()
+    # Never call request.body(): bound the stream while reading so a chunked
+    # request without Content-Length cannot be buffered whole, on any route.
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > UPLOAD_BODY_LIMIT_BYTES:
+            return _body_too_large_response()
+    body = bytes(body)
     forward_headers = forward_headers_from(request.headers)
 
     try:

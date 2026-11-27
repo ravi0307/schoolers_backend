@@ -44,6 +44,7 @@ from common.parent_notifications import (
 )
 import common.parent_notifications as parent_notifications
 import services.communication_service.repository as repo
+from services.communication_service.schemas import PreferenceUpdate
 
 TABLES = [
     "schools", "users", "parents", "students", "parent_student",
@@ -197,7 +198,8 @@ class ParentCommunicationTests(unittest.TestCase):
         )
 
     def _make_notification(self, notification_id, *, student_id=7, priority="normal",
-                           read_at=None, source_type="attendance", key=None):
+                           read_at=None, source_type="attendance", key=None,
+                           expires_at=None):
         notification = ParentNotification(
             notification_id=notification_id,
             school_id=SCHOOL_A,
@@ -214,6 +216,7 @@ class ParentCommunicationTests(unittest.TestCase):
             deep_link="/parent/attendance",
             created_at=NOW + timedelta(minutes=notification_id),
             read_at=read_at,
+            expires_at=expires_at,
         )
         self.db.add(notification)
         self.db.commit()
@@ -817,6 +820,115 @@ class ParentCommunicationTests(unittest.TestCase):
                                         self.parent_user)
         with self.assertRaises(NotFoundError):
             repo.parent_attachment_path(self.db, SCHOOL_A, 1, 999, self.parent_user)
+
+    def test_child_scope_keeps_schoolwide_notifications(self):
+        self._make_notification(1, student_id=7)
+        self._make_notification(2, student_id=None, source_type="announcement")
+        self._make_notification(3, student_id=8)
+
+        for student_id, expected in ((7, 2), (8, 2)):
+            self.assertEqual(
+                repo.unread_notification_count(
+                    self.db, SCHOOL_A, self.parent_user, student_id=student_id
+                ),
+                expected,
+            )
+            listed = repo.list_parent_notifications(
+                self.db, SCHOOL_A, self.parent_user, student_id=student_id
+            )
+            self.assertEqual(listed["total"], expected)
+            self.assertTrue(any(row["student_id"] is None for row in listed["items"]))
+            summary = repo.communication_summary(
+                self.db, SCHOOL_A, self.parent_user, student_id=student_id
+            )
+            self.assertEqual(summary["unread_notifications"], expected)
+
+        updated = repo.mark_all_notifications_read(
+            self.db, SCHOOL_A, self.parent_user, student_id=7
+        )
+        self.assertEqual(updated["updated"], 2)
+        self.assertEqual(
+            repo.unread_notification_count(
+                self.db, SCHOOL_A, self.parent_user, student_id=8
+            ),
+            1,
+        )
+
+    def test_expired_notification_is_hidden_from_inbox(self):
+        expired = self._make_notification(
+            4, expires_at=NOW - timedelta(minutes=1)
+        )
+        self.assertEqual(
+            repo.unread_notification_count(self.db, SCHOOL_A, self.parent_user), 0
+        )
+        self.assertEqual(
+            repo.list_parent_notifications(self.db, SCHOOL_A, self.parent_user)["total"], 0
+        )
+        with self.assertRaises(NotFoundError):
+            repo.get_parent_notification(
+                self.db, SCHOOL_A, expired.notification_id, self.parent_user
+            )
+
+    def test_read_mutation_returns_child_name(self):
+        self._make_notification(1, student_id=7)
+        result = repo.set_notification_read(
+            self.db, SCHOOL_A, 1, self.parent_user, read=True
+        )
+        self.assertEqual(result["child_name"], "Aarav Sharma")
+
+    def test_feed_read_state_matches_notification_read_state(self):
+        self._make_notification(
+            1, source_type="broadcast", key="broadcast:1:published"
+        )
+        repo.set_notification_read(self.db, SCHOOL_A, 1, self.parent_user, read=True)
+        feed = repo.communication_feed(
+            self.db, SCHOOL_A, self.parent_user,
+            item_type="announcement", page=1, page_size=50,
+        )
+        by_id = {row["id"]: row for row in feed["items"]}
+        self.assertTrue(by_id[1]["read"])
+        self.assertFalse(by_id[2]["read"])
+
+    def test_events_preference_category_round_trips(self):
+        update = PreferenceUpdate(category="events", channel="email", enabled=False)
+        result = repo.update_notification_preferences(
+            self.db, SCHOOL_A, self.parent_user, [update.model_dump()]
+        )
+        by_key = {
+            (item["category"], item["channel"]): item for item in result["preferences"]
+        }
+        self.assertFalse(by_key[("events", "email")]["enabled"])
+        self.assertTrue(by_key[("events", "email")]["available"])
+
+    def test_zero_student_id_is_rejected_instead_of_widening_scope(self):
+        self._make_notification(1, student_id=7)
+        self._make_notification(2, student_id=8)
+        for call in (
+            lambda: repo.list_parent_notifications(
+                self.db, SCHOOL_A, self.parent_user, student_id=0
+            ),
+            lambda: repo.unread_notification_count(
+                self.db, SCHOOL_A, self.parent_user, student_id=0
+            ),
+            lambda: repo.get_parent_notification(
+                self.db, SCHOOL_A, 1, self.parent_user, student_id=0
+            ),
+            lambda: repo.mark_all_notifications_read(
+                self.db, SCHOOL_A, self.parent_user, student_id=0
+            ),
+        ):
+            with self.assertRaises(NotFoundError):
+                call()
+        self.assertEqual(
+            repo.unread_notification_count(self.db, SCHOOL_A, self.parent_user), 2
+        )
+
+    def test_events_category_satisfies_model_check_constraint(self):
+        notification = self._make_notification(3, source_type="academic_event")
+        notification.category = "events"
+        self.db.commit()
+        stored = self.db.query(ParentNotification).filter_by(notification_id=3).one()
+        self.assertEqual(stored.category, "events")
 
 
 if __name__ == "__main__":

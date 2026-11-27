@@ -178,6 +178,17 @@ original router had no single path prefix:
 | `notifications` | notifications_service |
 | `reports` | reports_service |
 
+## Parent Barter deployment
+
+Run `db-migration-parent-barter.sql` (mirrored at the end of
+`db-migrations.sql`) before enabling the parent Barter UI. Listing photos are
+stored by `barter_service` under `UPLOAD_LOCAL_PATH`; Compose mounts the named
+`barter_media` volume at `/srv/barter-media` so a container rebuild does not
+orphan the database's image records. `docker-compose.override.yml` binds the
+same target to the local host image directory for development. Any non-Compose
+deployment must provide equivalent persistent storage or move uploads to
+object storage.
+
 ## Regenerating a service from the monolith
 
 `generate_services.py` is what produced `services/` from the monolith's

@@ -42,12 +42,12 @@ from common.models import (
 
 VALID_CATEGORIES = {
     "attendance", "transport", "academics", "leave", "gallery", "fees",
-    "general", "announcement",
+    "general", "announcement", "events",
 }
 VALID_PRIORITIES = {"normal", "important", "urgent"}
 OPTIONAL_CATEGORIES = (
     "attendance", "transport", "academics", "leave", "gallery", "fees",
-    "general", "announcement",
+    "general", "announcement", "events",
 )
 
 
