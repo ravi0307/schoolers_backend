@@ -571,6 +571,78 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("volumes:", compose)
         self.assertIn("barter_media:", compose)
 
+    def test_barter_review_hardening_contract(self):
+        """Second review round: schema, migration, router and scope guards.
+
+        These are cheap source-level checks for defects that unit tests against
+        SQLite cannot see (Postgres constraints, HTTP response headers, and
+        FastAPI response-model fields).
+        """
+        models = (ROOT / "common" / "models.py").read_text(encoding="utf-8")
+        tree = ast.parse(models)
+        set_null_columns = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+                continue
+            if getattr(node.value.func, "id", None) != "Column":
+                continue
+            segment = ast.get_source_segment(models, node.value) or ""
+            if "SET NULL" in segment:
+                set_null_columns.append(segment)
+        self.assertTrue(set_null_columns)
+        for segment in set_null_columns:
+            self.assertNotIn("nullable=False", segment)
+        self.assertIn("idx_barter_requests_one_active", models)
+
+        for path in ("db-migration-parent-barter.sql", "db-migrations.sql"):
+            migration = (ROOT / path).read_text(encoding="utf-8")
+            for fragment in (
+                "WITH normalized_prices AS (",
+                "amount_text ~ '^[0-9]+(\\.[0-9]{1,2})?$'",
+                "ALTER COLUMN requester_user_id DROP NOT NULL",
+                "ALTER COLUMN buyer_id DROP NOT NULL",
+                "ALTER COLUMN reporter_user_id DROP NOT NULL",
+                "idx_barter_requests_one_active",
+                "status IN ('pending', 'countered', 'accepted')",
+            ):
+                with self.subTest(migration=path, fragment=fragment):
+                    self.assertIn(fragment, migration)
+
+        schemas = (ROOT / "services" / "barter_service" / "schemas.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("def _parse_price_amount", schemas)
+        self.assertIn("_PRICE_PREFIX_RE", schemas)
+        self.assertIn("_reject_explicit_nulls", schemas)
+        favourite = schemas.split("class FavouriteRead", 1)[1]
+        for field in ("seller_name:", "is_own:", "images:"):
+            self.assertIn(field, favourite)
+
+        router = (ROOT / "services" / "barter_service" / "router.py").read_text(
+            encoding="utf-8"
+        )
+        for route in ("/categories", "/conditions", "/listing-types", "/request-types"):
+            handler = router.split(f'@router.get("{route}")', 1)[1].split("@router", 1)[0]
+            self.assertIn("= PARENT", handler, f"{route} must require a parent token")
+        for header in ('"Cache-Control": "no-store"', '"X-Content-Type-Options": "nosniff"'):
+            self.assertIn(header, router)
+        self.assertIn("sandbox", router)
+
+        communication = (ROOT / "db-migration-parent-communication.sql").read_text(
+            encoding="utf-8"
+        )
+        migrations = (ROOT / "db-migrations.sql").read_text(encoding="utf-8")
+        for sql in (communication, migrations):
+            self.assertIn("'announcement', 'events')", sql)
+            self.assertIn("DROP CONSTRAINT parent_notifications_category_check", sql)
+        self.assertIn("'announcement', 'events')", models)
+
+        repository = (ROOT / "services" / "communication_service" / "repository.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("if student_id is not None", repository)
+        self.assertNotIn(") if student_id else None", repository)
+
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""
         router = (ROOT / "services" / "academics_service" / "router.py").read_text(encoding="utf-8")

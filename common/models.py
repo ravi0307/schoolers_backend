@@ -1269,7 +1269,7 @@ class ParentNotification(AuditColumnsMixin, Base):
         Index("idx_parent_notifications_unread", "recipient_user_id", "read_at"),
         CheckConstraint(
             "category IN ('attendance', 'transport', 'academics', 'leave', "
-            "'gallery', 'fees', 'general', 'announcement')",
+            "'gallery', 'fees', 'general', 'announcement', 'events')",
             name="parent_notifications_category_check",
         ),
         CheckConstraint(
@@ -1449,8 +1449,11 @@ class BarterRequest(AuditColumnsMixin, Base):
     request_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
-    requester_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
-    owner_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    # Participant FKs are nullable to match ON DELETE SET NULL: history is
+    # retained after a user is removed, and application checks still require a
+    # verified participant on every write.
+    requester_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    owner_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     request_type = Column(String(12), nullable=False, default="purchase", server_default="purchase")
     offered_price = Column(Numeric(12, 2))
     exchange_listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
@@ -1471,6 +1474,15 @@ class BarterRequest(AuditColumnsMixin, Base):
         ),
         Index("ix_barter_requests_school_listing", "school_id", "listing_id"),
         Index("ix_barter_requests_school_requester", "school_id", "requester_user_id"),
+        # One live request per buyer/listing, including pending and countered
+        # offers. The partial index lets terminal requests remain as history.
+        Index(
+            "idx_barter_requests_one_active",
+            "school_id", "listing_id", "requester_user_id",
+            unique=True,
+            sqlite_where=text("status IN ('pending', 'countered', 'accepted')"),
+            postgresql_where=text("status IN ('pending', 'countered', 'accepted')"),
+        ),
     )
 
 
@@ -1483,8 +1495,8 @@ class BarterTransaction(AuditColumnsMixin, Base):
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
     request_id = Column(Integer, ForeignKey("barter_requests.request_id", ondelete="SET NULL"))
-    seller_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
-    buyer_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    seller_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    buyer_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     transaction_type = Column(String(12), nullable=False)
     final_price = Column(Numeric(12, 2))
     status = Column(String(12), nullable=False, default="pending", server_default="pending")
@@ -1551,8 +1563,8 @@ class BarterInquiry(AuditColumnsMixin, Base):
     inquiry_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
-    sender_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
-    recipient_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    sender_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    recipient_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     status = Column(String(10), nullable=False, default="open", server_default="open")
     messages = Column(JSON, nullable=False, default=list)
     created_at = Column(DateTime, server_default=func.now())
@@ -1570,7 +1582,7 @@ class BarterReport(AuditColumnsMixin, Base):
     report_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
-    reporter_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=False)
+    reporter_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     reason = Column(String(40), nullable=False)
     details = Column(Text)
     status = Column(String(12), nullable=False, default="open", server_default="open")

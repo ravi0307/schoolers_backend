@@ -1296,7 +1296,7 @@ CREATE TABLE IF NOT EXISTS schoolers.parent_notifications (
         UNIQUE (school_id, recipient_user_id, source_type, source_event_key),
     CONSTRAINT parent_notifications_category_check
         CHECK (category IN ('attendance', 'transport', 'academics', 'leave',
-                            'gallery', 'fees', 'general', 'announcement')),
+                            'gallery', 'fees', 'general', 'announcement', 'events')),
     CONSTRAINT parent_notifications_priority_check
         CHECK (priority IN ('normal', 'important', 'urgent'))
 );
@@ -1307,6 +1307,25 @@ CREATE INDEX IF NOT EXISTS idx_parent_notifications_unread
     ON schoolers.parent_notifications (recipient_user_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_parent_notifications_source
     ON schoolers.parent_notifications (school_id, source_type, source_event_key);
+
+-- Editing CREATE TABLE does not change databases that already have the old
+-- check constraint. Rebuild it idempotently so "events" notifications can be
+-- stored after this migration on both fresh and existing databases.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'schoolers.parent_notifications'::regclass
+          AND conname = 'parent_notifications_category_check'
+    ) THEN
+        ALTER TABLE schoolers.parent_notifications
+            DROP CONSTRAINT parent_notifications_category_check;
+    END IF;
+    ALTER TABLE schoolers.parent_notifications
+        ADD CONSTRAINT parent_notifications_category_check
+        CHECK (category IN ('attendance', 'transport', 'academics', 'leave',
+                            'gallery', 'fees', 'general', 'announcement', 'events'));
+END $$;
 
 -- 3. Delivery tracking (independent of read/unread)
 CREATE TABLE IF NOT EXISTS schoolers.parent_notification_deliveries (
@@ -1428,11 +1447,27 @@ UPDATE schoolers.barter_listings
    SET status = 'active'
  WHERE status IS NULL;
 
--- Derive a sortable price from the legacy display string where possible.
-UPDATE schoolers.barter_listings
-   SET price_amount = NULLIF(regexp_replace(price, '[^0-9.]', '', 'g'), '')::numeric
- WHERE price_amount IS NULL
-   AND NULLIF(regexp_replace(price, '[^0-9.]', '', 'g'), '') IS NOT NULL;
+-- Derive a sortable price from the legacy display string. Currency prefixes
+-- are removed separately so "Rs. 1,200.00" becomes 1200.00 (not .1200.00),
+-- and only validated numeric amounts are cast.
+WITH normalized_prices AS (
+    SELECT listing_id,
+           regexp_replace(
+               regexp_replace(
+                   regexp_replace(btrim(price), '^(₹|Rs\.?|INR|\$)[[:space:]]*', '', 'i'),
+                   ',', '', 'g'
+               ),
+               '[[:space:]]', '', 'g'
+           ) AS amount_text
+      FROM schoolers.barter_listings
+     WHERE price_amount IS NULL
+       AND price IS NOT NULL
+)
+UPDATE schoolers.barter_listings AS listing
+   SET price_amount = normalized_prices.amount_text::numeric
+  FROM normalized_prices
+ WHERE listing.listing_id = normalized_prices.listing_id
+   AND normalized_prices.amount_text ~ '^[0-9]+(\.[0-9]{1,2})?$';
 
 DO $$
 BEGIN
@@ -1472,9 +1507,9 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_requests (
         REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     listing_id          INTEGER NOT NULL
         REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
-    requester_user_id   INTEGER NOT NULL
+    requester_user_id   INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    owner_user_id       INTEGER NOT NULL
+    owner_user_id       INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     request_type        VARCHAR(12) NOT NULL DEFAULT 'purchase',
     offered_price       NUMERIC(12, 2),
@@ -1509,9 +1544,9 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_transactions (
         REFERENCES schoolers.barter_listings(listing_id) ON DELETE SET NULL,
     request_id           INTEGER
         REFERENCES schoolers.barter_requests(request_id) ON DELETE SET NULL,
-    seller_id            INTEGER NOT NULL
+    seller_id            INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    buyer_id             INTEGER NOT NULL
+    buyer_id             INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     transaction_type     VARCHAR(12) NOT NULL,
     final_price          NUMERIC(12, 2),
@@ -1588,9 +1623,9 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_inquiries (
         REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     listing_id        INTEGER NOT NULL
         REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
-    sender_user_id    INTEGER NOT NULL
+    sender_user_id    INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    recipient_user_id INTEGER NOT NULL
+    recipient_user_id INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     status            VARCHAR(10) NOT NULL DEFAULT 'open',
     messages          JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -1610,7 +1645,7 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_reports (
         REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     listing_id       INTEGER NOT NULL
         REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
-    reporter_user_id INTEGER NOT NULL
+    reporter_user_id INTEGER
         REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     reason           VARCHAR(40) NOT NULL,
     details          TEXT,
@@ -1619,6 +1654,21 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_reports (
     modified_by      INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at      TIMESTAMP DEFAULT now()
 );
+
+-- Databases provisioned before these participant columns were made nullable
+-- would reject ON DELETE SET NULL. Keep the history rows and let the
+-- application, not NOT NULL, enforce live participant checks.
+ALTER TABLE schoolers.barter_requests
+    ALTER COLUMN requester_user_id DROP NOT NULL,
+    ALTER COLUMN owner_user_id DROP NOT NULL;
+ALTER TABLE schoolers.barter_transactions
+    ALTER COLUMN seller_id DROP NOT NULL,
+    ALTER COLUMN buyer_id DROP NOT NULL;
+ALTER TABLE schoolers.barter_inquiries
+    ALTER COLUMN sender_user_id DROP NOT NULL,
+    ALTER COLUMN recipient_user_id DROP NOT NULL;
+ALTER TABLE schoolers.barter_reports
+    ALTER COLUMN reporter_user_id DROP NOT NULL;
 
 -- A listing can have at most one accepted request. Enforced by the database
 -- so concurrent accepts cannot both win a race.
@@ -1629,3 +1679,23 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted
 CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted_offer
     ON schoolers.barter_requests (exchange_listing_id)
     WHERE status = 'accepted' AND exchange_listing_id IS NOT NULL;
+
+-- One active request per buyer and listing, including pending and countered
+-- rows. Keep the newest duplicate and retain older rows as rejected history so
+-- an existing database can install the unique index without losing records.
+UPDATE schoolers.barter_requests AS duplicate
+   SET status = 'rejected', updated_at = now()
+ WHERE duplicate.status IN ('pending', 'countered')
+   AND EXISTS (
+       SELECT 1
+         FROM schoolers.barter_requests AS keeper
+        WHERE keeper.school_id = duplicate.school_id
+          AND keeper.listing_id = duplicate.listing_id
+          AND keeper.requester_user_id IS NOT DISTINCT FROM duplicate.requester_user_id
+          AND keeper.status IN ('pending', 'countered', 'accepted')
+          AND keeper.request_id > duplicate.request_id
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_active
+    ON schoolers.barter_requests (school_id, listing_id, requester_user_id)
+    WHERE status IN ('pending', 'countered', 'accepted');

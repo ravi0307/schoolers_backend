@@ -12,7 +12,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from pydantic import ValidationError
 from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -24,7 +26,10 @@ from common.models import (
     BarterReport, BarterRequest, BarterTransaction, Parent, School, User,
 )
 import services.barter_service.repository as repo
-from services.barter_service.schemas import normalize_legacy_create_payload
+from services.barter_service.schemas import (
+    BarterCreate, BarterUpdate, _parse_price_amount, normalize_legacy_create_payload,
+    normalize_legacy_update_payload,
+)
 from services.barter_service.uploads import declared_upload_size, read_upload_limited
 
 TABLES = [
@@ -154,7 +159,10 @@ class BarterTests(unittest.TestCase):
         self._listing(4, title="Draft book", status="draft", is_active=True)
         self._listing(5, title="Expired book", expires_at=NOW - timedelta(days=1))
 
-        result = repo.list_listings(self.db, SCHOOL_A, self.parent_a)
+        # Expiry is relative to the repository clock, not the test runner's
+        # wall clock; freezing it keeps this assertion deterministic.
+        with patch.object(repo, "_now", return_value=NOW):
+            result = repo.list_listings(self.db, SCHOOL_A, self.parent_a)
         titles = {item["title"] for item in result["items"]}
         self.assertEqual(titles, {"School A book"})
         self.assertEqual(result["total"], 1)
@@ -458,8 +466,19 @@ class BarterTests(unittest.TestCase):
         )
         self.db.add(image)
         self.db.commit()
-        with self.assertRaises(NotFoundError):
-            repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
+        # Stub the file resolver: without it, a missing file would raise the
+        # same NotFoundError even if the school filter were removed.
+        with patch.object(repo, "resolve_upload_path", return_value=Path("image_b.png")) as resolver:
+            path, filename = repo.image_path(
+                self.db, SCHOOL_B, self.parent_other_school, image.image_id
+            )
+            self.assertEqual((path, filename), (Path("image_b.png"), "image_b.png"))
+            resolver.assert_called_once()
+
+            resolver.reset_mock()
+            with self.assertRaises(NotFoundError):
+                repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
+            resolver.assert_not_called()
 
     # ------------------------------------------------------------------
     # Inquiries and reports
@@ -779,6 +798,238 @@ class BarterTests(unittest.TestCase):
 
         small = FakeUpload([b"abc", b"def"])
         self.assertEqual(asyncio.run(read_upload_limited(small)), b"abcdef")
+
+    # ------------------------------------------------------------------
+    # CodeRabbit review regressions (second round)
+    # ------------------------------------------------------------------
+    def test_manual_completion_of_reserved_listing_is_rejected(self):
+        listing = self._listing(1, status="reserved", is_active=False)
+        with self.assertRaises(ConflictError):
+            repo.set_listing_status(self.db, SCHOOL_A, self.parent_a, listing.listing_id, "completed")
+        self.assertEqual(
+            self.db.query(BarterListing).filter_by(listing_id=listing.listing_id).one().status,
+            "reserved",
+        )
+
+    def test_legacy_display_name_cannot_authorize_edits(self):
+        listing = self._listing(1, seller=None, seller_name="Parent B")
+        self.db.add_all([
+            Parent(parent_id=105, school_id=SCHOOL_A, name="Parent B", phone="905", email="dup2@example.com"),
+            User(
+                user_id=15, school_id=SCHOOL_A, role="parent", username="parentb2",
+                password_hash="x", linked_person_id=105,
+            ),
+        ])
+        self.db.commit()
+        namesake = CurrentUser(user_id=15, role="parent", school_id=SCHOOL_A, linked_person_id=105)
+        for user in (self.parent_b, namesake):
+            with self.assertRaises(ForbiddenError):
+                repo.update_listing(self.db, SCHOOL_A, user, listing.listing_id, {"title": "Hijacked"})
+            with self.assertRaises(ForbiddenError):
+                repo.set_listing_status(self.db, SCHOOL_A, user, listing.listing_id, "withdrawn")
+        self.assertEqual(repo.my_listings(self.db, SCHOOL_A, self.parent_b)["total"], 0)
+        self.assertEqual(repo.summary(self.db, SCHOOL_A, self.parent_b)["my_active_listings"], 0)
+
+    def test_price_sorts_have_a_stable_tie_breaker(self):
+        self._listing(3, title="Third", price_amount=500, created_at=NOW)
+        self._listing(1, title="First", price_amount=500, created_at=NOW)
+        self._listing(2, title="Second", price_amount=500, created_at=NOW)
+        for sort in ("price_asc", "price_desc"):
+            items = repo.list_listings(
+                self.db, SCHOOL_A, self.parent_a, sort=sort, page_size=100
+            )["items"]
+            self.assertEqual([item["listing_id"] for item in items], [3, 2, 1])
+
+    def test_update_keeps_retained_images_and_removes_only_dropped(self):
+        listing = self._listing(1)
+        images = [
+            BarterImage(
+                school_id=SCHOOL_A, uploader_user_id=10, listing_id=listing.listing_id,
+                file_name=f"image_{index}.png", file_url=f"/api/v1/barter/images/{index}",
+                is_active=True,
+            )
+            for index in (1, 2)
+        ]
+        self.db.add_all(images)
+        self.db.commit()
+        first_id, second_id = images[0].image_id, images[1].image_id
+
+        with self.assertRaises(ForbiddenError):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, listing.listing_id,
+                {"image_ids": [first_id, 999999]},
+            )
+        self.assertEqual(
+            [image["image_id"] for image in repo.get_listing(
+                self.db, SCHOOL_A, self.parent_a, listing.listing_id
+            )["images"]],
+            [first_id, second_id],
+        )
+
+        kept = repo.update_listing(
+            self.db, SCHOOL_A, self.parent_a, listing.listing_id, {"image_ids": [first_id]}
+        )
+        self.assertEqual([image["image_id"] for image in kept["images"]], [first_id])
+        self.assertTrue(self.db.query(BarterImage).filter_by(image_id=first_id).one().is_active)
+        self.assertFalse(self.db.query(BarterImage).filter_by(image_id=second_id).one().is_active)
+
+        with patch.object(repo, "save_media", return_value="third.png"):
+            added = repo.save_images(
+                self.db, SCHOOL_A, self.parent_a,
+                [{"data": b"png", "content_type": "image/png"}],
+            )
+        combined = repo.update_listing(
+            self.db, SCHOOL_A, self.parent_a, listing.listing_id,
+            {"image_ids": [first_id, added[0]["image_id"]]},
+        )
+        self.assertEqual(
+            {image["image_id"] for image in combined["images"]},
+            {first_id, added[0]["image_id"]},
+        )
+
+    def test_one_active_request_per_buyer_and_listing(self):
+        self._listing(1)
+        payload = {"listing_id": 1, "offered_price": 100}
+        first = repo.create_request(self.db, SCHOOL_A, self.parent_b, payload)
+        with self.assertRaises(ConflictError):
+            repo.create_request(self.db, SCHOOL_A, self.parent_b, payload)
+        repo.counter_request(
+            self.db, SCHOOL_A, self.parent_a, first["request_id"], {"counter_price": 125}
+        )
+        with self.assertRaises(ConflictError):
+            repo.create_request(self.db, SCHOOL_A, self.parent_b, payload)
+        repo.respond_request(self.db, SCHOOL_A, self.parent_b, first["request_id"], "withdraw")
+        retry = repo.create_request(self.db, SCHOOL_A, self.parent_b, payload)
+        self.assertEqual(retry["listing_id"], 1)
+
+    def test_unique_index_conflict_maps_to_409(self):
+        self._listing(1)
+        racer = self.Session()
+        try:
+            with patch.object(
+                racer, "commit", side_effect=IntegrityError("duplicate key", None, Exception())
+            ):
+                with self.assertRaises(ConflictError):
+                    repo.create_request(
+                        racer, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 100}
+                    )
+        finally:
+            racer.close()
+
+    def test_accept_revalidates_request_type_against_current_listing(self):
+        listing = self._listing(1, listing_type="sale", price_amount=200)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": listing.listing_id, "request_type": "purchase", "offered_price": 150},
+        )
+        listing.listing_type = "free"
+        listing.price = "Free"
+        listing.price_amount = None
+        self.db.commit()
+        with self.assertRaises(ConflictError):
+            repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+
+    def test_favourite_conflict_returns_the_existing_row(self):
+        self._listing(1)
+        first = repo.add_favourite(self.db, SCHOOL_A, self.parent_b, 1)
+        racer = self.Session()
+        try:
+            with patch.object(
+                racer, "commit", side_effect=IntegrityError("duplicate key", None, Exception())
+            ):
+                second = repo.add_favourite(racer, SCHOOL_A, self.parent_b, 1)
+        finally:
+            racer.close()
+        self.assertEqual(second, {
+            "favourite_id": first["favourite_id"], "listing_id": 1, "added": False,
+        })
+
+    def test_failed_upload_batch_cleans_up_written_files(self):
+        with patch.object(
+            repo, "save_media", side_effect=["first.png", ValueError("bad image")]
+        ), patch.object(repo, "_remove_written_file") as cleanup:
+            with self.assertRaises(AppError):
+                repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                    {"data": b"first", "content_type": "image/png"},
+                    {"data": b"second", "content_type": "image/png"},
+                ])
+        cleanup.assert_called_once_with("first.png", SCHOOL_A, "School A")
+        self.assertEqual(self.db.query(BarterImage).count(), 0)
+
+        with patch.object(repo, "save_media") as save_media:
+            with self.assertRaises(AppError):
+                repo.save_images(self.db, SCHOOL_A, self.parent_a, [
+                    {"data": b"ok", "content_type": "image/png"},
+                    {"data": b"bad", "content_type": "text/html"},
+                ])
+            save_media.assert_not_called()
+
+    def test_negative_sale_price_is_rejected_everywhere(self):
+        with self.assertRaises(ValidationError):
+            BarterCreate(
+                title="Bad draft", listing_type="sale", status="draft",
+                condition="good", price_amount=-5,
+            )
+        with self.assertRaises(AppError):
+            repo.create_listing(
+                self.db, SCHOOL_A, self.parent_a, self._payload(status="draft", price_amount=-1)
+            )
+        draft = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a, self._payload(status="draft")
+        )
+        with self.assertRaises(AppError):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, draft["listing_id"], {"price_amount": -1}
+            )
+        row = self.db.query(BarterListing).filter_by(listing_id=draft["listing_id"]).one()
+        row.price_amount = -1
+        self.db.commit()
+        with self.assertRaises(AppError):
+            repo.set_listing_status(self.db, SCHOOL_A, self.parent_a, draft["listing_id"], "active")
+
+    def test_legacy_price_parser_validates_before_casting(self):
+        self.assertEqual(_parse_price_amount("Rs. 1,200.00"), 1200.0)
+        self.assertEqual(_parse_price_amount("₹200"), 200.0)
+        self.assertEqual(_parse_price_amount("INR 45.50"), 45.5)
+        self.assertIsNone(_parse_price_amount(".1200.00"))
+        self.assertIsNone(_parse_price_amount("Rs. 200.123"))
+        self.assertIsNone(_parse_price_amount("Free"))
+        payload = normalize_legacy_create_payload({
+            "title": "Grade III Maths textbook",
+            "price": "Rs. 1,200.00",
+            "listed_by": "Parent A",
+        })
+        self.assertEqual(payload["price_amount"], 1200.0)
+
+    def test_update_rejects_explicit_nulls_for_required_fields(self):
+        for field in ("title", "listing_type", "negotiable"):
+            with self.assertRaises(ValidationError):
+                BarterUpdate.model_validate({field: None})
+            with self.assertRaises(AppError):
+                normalize_legacy_update_payload({field: None})
+        self.assertNotIn("title", normalize_legacy_update_payload({"description": "New"}))
+
+    def test_repeat_confirmation_keeps_original_timestamps(self):
+        self._listing(1)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150}
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        transaction_id = (
+            self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one().transaction_id
+        )
+        buyer = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, transaction_id, "buyer")
+        buyer_at = buyer["buyer_confirmed_at"]
+        self.assertIsNotNone(buyer_at)
+        buyer_retry = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, transaction_id, "buyer")
+        self.assertEqual(buyer_retry["buyer_confirmed_at"], buyer_at)
+
+        done = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
+        completed_at = done["completed_at"]
+        self.assertIsNotNone(completed_at)
+        retry = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
+        self.assertEqual(retry["completed_at"], completed_at)
+        self.assertEqual(retry["buyer_confirmed_at"], buyer_at)
 
 
 if __name__ == "__main__":

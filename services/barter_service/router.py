@@ -43,22 +43,22 @@ def _parent_scope(user: CurrentUser = PARENT, school_id: int = SCHOOL):
 # Static catalogue routes (declared before id routes)
 # ---------------------------------------------------------------------------
 @router.get("/categories")
-def list_categories():
+def list_categories(user: CurrentUser = PARENT):
     return [{"id": key, "label": key.replace("_", " ").title()} for key in CATEGORIES]
 
 
 @router.get("/conditions")
-def list_conditions():
+def list_conditions(user: CurrentUser = PARENT):
     return [{"id": key, "label": key.replace("_", " ").title()} for key in CONDITIONS]
 
 
 @router.get("/listing-types")
-def list_listing_types():
+def list_listing_types(user: CurrentUser = PARENT):
     return [{"id": key, "label": key.title()} for key in LISTING_TYPES]
 
 
 @router.get("/request-types")
-def list_request_types():
+def list_request_types(user: CurrentUser = PARENT):
     return [{"id": key, "label": key.title()} for key in REQUEST_TYPES]
 
 
@@ -298,7 +298,17 @@ def serve_image(
 ):
     school_id, user = parent_scope
     path, filename = repo.image_path(db, school_id, user, image_id)
-    return FileResponse(path, media_type=media_type_for_filename(filename))
+    media_type = media_type_for_filename(filename)
+    # Authorization is checked on the origin request only. Prevent a browser
+    # from reusing a cached image after the account's school changes, and make
+    # uploaded SVGs inert so they cannot run script on the API origin.
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if media_type == "image/svg+xml":
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 # ---------------------------------------------------------------------------

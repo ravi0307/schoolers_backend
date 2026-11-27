@@ -1,4 +1,6 @@
 """Request/response schemas for the school-scoped parent barter marketplace."""
+import re
+
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -27,6 +29,30 @@ REPORT_REASONS = (
 
 class _DictModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+
+_PRICE_PREFIX_RE = re.compile(r"^\s*(?:₹|rs\.?|inr|\$)\s*", re.IGNORECASE)
+_VALID_AMOUNT_RE = re.compile(r"^\d+(?:\.\d{1,2})?$")
+
+
+def _parse_price_amount(value) -> float | None:
+    """Parse a legacy display price without coercing malformed text.
+
+    Currency prefixes and thousands separators are stripped before the value
+    is validated, so ``Rs. 1,200.00`` yields 1200.0 while ``.1200.00`` and
+    other unusable legacy strings remain unset instead of becoming a weird
+    sortable number.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    cleaned = _PRICE_PREFIX_RE.sub("", value.strip()).replace(",", "").replace(" ", "")
+    if _VALID_AMOUNT_RE.fullmatch(cleaned):
+        return float(cleaned)
+    return None
 
 
 class BarterCreate(BaseModel):
@@ -84,22 +110,21 @@ class BarterCreate(BaseModel):
         if self.status not in ("draft", "active"):
             raise ValueError("a new listing can only be draft or active")
 
-        # Keep the legacy display price in sync with the numeric price.
+        # Keep the legacy display price in sync with the numeric price. Only
+        # validated amounts are parsed; stray punctuation cannot produce a
+        # nonsense value like `.1200.00` from a currency-prefixed price.
         amount = self.price_amount
-        if amount is None and isinstance(self.price, (int, float)):
-            amount = float(self.price)
-        if amount is None and isinstance(self.price, str):
-            cleaned = "".join(ch for ch in self.price if ch.isdigit() or ch == ".")
-            if cleaned:
-                try:
-                    amount = float(cleaned)
-                except ValueError:
-                    amount = None
+        if amount is None:
+            amount = _parse_price_amount(self.price)
         self.price_amount = amount
+        if amount is not None and amount < 0:
+            raise ValueError("price cannot be negative")
 
         if self.listing_type == "sale":
-            if self.status == "active" and (amount is None or amount < 0):
-                raise ValueError("a published sale listing needs a non-negative asking price")
+            # Non-negative is a rule for every sale listing; a missing price
+            # is only fatal when the listing is published.
+            if self.status == "active" and amount is None:
+                raise ValueError("a published sale listing needs an asking price")
             self.price = self.price or (f"₹{amount:g}" if amount is not None else "₹0")
         elif self.listing_type == "free":
             self.price = "Free"
@@ -160,6 +185,16 @@ class BarterUpdate(BaseModel):
     availability_notes: str | None = None
     expires_at: datetime | None = None
     image_ids: list[int] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_explicit_nulls(cls, value):
+        """Omission means 'leave unchanged'; null is not a valid new value."""
+        if isinstance(value, dict):
+            for field in ("title", "listing_type", "negotiable"):
+                if field in value and value[field] is None:
+                    raise ValueError(f"{field} cannot be null")
+        return value
 
     @model_validator(mode="after")
     def _rules(self):
@@ -308,6 +343,9 @@ class FavouriteRead(_DictModel):
     price: str
     listing_type: str
     status: str
+    seller_name: str | None = None
+    is_own: bool = False
+    images: list[dict] = Field(default_factory=list)
     created_at: datetime | None = None
 
 

@@ -13,6 +13,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from common.config import settings
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 from common.models import (
     BarterFavourite,
@@ -27,7 +28,7 @@ from common.models import (
     User,
 )
 from common.parent_notifications import resolve_parent_user
-from common.storage import resolve_upload_path, save_media
+from common.storage import ALLOWED_IMAGE_TYPES, resolve_upload_path, save_media
 try:  # the service runs with its own directory on PYTHONPATH
     from schemas import CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES
 except ModuleNotFoundError:  # imported from the repository root by tests
@@ -40,7 +41,9 @@ ACTIVE_STATUSES = {"active", "reserved", "draft"}
 STATUS_TRANSITIONS = {
     "draft": {"active"},
     "active": {"draft", "reserved", "withdrawn", "expired"},
-    "reserved": {"active", "completed", "withdrawn"},
+    # Completion is owned by the transaction workflow, not by a manual status
+    # change; both parties must confirm before the listing can be completed.
+    "reserved": {"active", "withdrawn"},
     "completed": set(),
     "withdrawn": {"active"},
     "expired": {"active"},
@@ -113,11 +116,13 @@ def _visible_listing(db: Session, school_id: int, listing_id: int) -> BarterList
     return listing
 
 
-def _owns(listing: BarterListing, user_id: int, parent_name: str) -> bool:
-    if listing.seller_user_id == user_id:
-        return True
-    # Legacy rows were created before seller_user_id existed.
-    return listing.seller_user_id is None and listing.listed_by == parent_name
+def _owns(listing: BarterListing, user_id: int, parent_name: str | None = None) -> bool:
+    """Strict owner check: a verified user id, never a display name.
+
+    Legacy rows with no seller_user_id are read-only. Names are not unique, so
+    authorizing edits by name would let one parent modify another's listing.
+    """
+    return listing.seller_user_id == user_id
 
 
 def _owned_listing(db: Session, school_id: int, current_user, listing_id: int):
@@ -166,29 +171,38 @@ def _images_for(db: Session, school_id: int, listing_id: int) -> list[dict]:
     return [{"image_id": row.image_id, "file_url": row.file_url} for row in rows]
 
 
+def _image_for_attachment(db: Session, school_id: int, user_id: int, listing_id: int, image_id: int):
+    """Resolve one image the uploader may attach to this listing."""
+    return (
+        db.query(BarterImage)
+        .filter(
+            BarterImage.image_id == image_id,
+            BarterImage.school_id == school_id,
+            BarterImage.uploader_user_id == user_id,
+            BarterImage.is_active.is_(True),
+            or_(
+                BarterImage.listing_id.is_(None),
+                BarterImage.listing_id == listing_id,
+            ),
+        )
+        .first()
+    )
+
+
 def _attach_images(
     db: Session, school_id: int, user_id: int, listing_id: int, image_ids: list[int]
 ) -> None:
-    if not image_ids:
+    """Attach the desired image set, leaving images already attached intact."""
+    desired = list(dict.fromkeys(image_ids or []))
+    if not desired:
         return
-    existing = _images_for(db, school_id, listing_id)
-    if len(existing) + len(image_ids) > 8:
+    attached_ids = {image["image_id"] for image in _images_for(db, school_id, listing_id)}
+    if len(attached_ids | set(desired)) > 8:
         raise AppError("A listing can have at most 8 images")
-    for image_id in image_ids:
-        image = (
-            db.query(BarterImage)
-            .filter(
-                BarterImage.image_id == image_id,
-                BarterImage.school_id == school_id,
-                BarterImage.uploader_user_id == user_id,
-                BarterImage.is_active.is_(True),
-                or_(
-                    BarterImage.listing_id.is_(None),
-                    BarterImage.listing_id == listing_id,
-                ),
-            )
-            .first()
-        )
+    for image_id in desired:
+        if image_id in attached_ids:
+            continue
+        image = _image_for_attachment(db, school_id, user_id, listing_id, image_id)
         if not image:
             raise ForbiddenError("Image is not available for this listing")
         image.listing_id = listing_id
@@ -320,9 +334,17 @@ def list_listings(
         query = query.filter(BarterListing.status == availability)
 
     if sort == "price_asc":
-        query = query.order_by(BarterListing.price_amount.asc().nulls_last(), BarterListing.created_at.desc())
+        query = query.order_by(
+            BarterListing.price_amount.asc().nulls_last(),
+            BarterListing.created_at.desc(),
+            BarterListing.listing_id.desc(),
+        )
     elif sort == "price_desc":
-        query = query.order_by(BarterListing.price_amount.desc().nulls_last(), BarterListing.created_at.desc())
+        query = query.order_by(
+            BarterListing.price_amount.desc().nulls_last(),
+            BarterListing.created_at.desc(),
+            BarterListing.listing_id.desc(),
+        )
     else:
         query = query.order_by(BarterListing.created_at.desc(), BarterListing.listing_id.desc())
 
@@ -362,7 +384,7 @@ def get_listing(db: Session, school_id: int, current_user, listing_id: int) -> d
 
 
 def summary(db: Session, school_id: int, current_user) -> dict:
-    parent = _parent(db, school_id, current_user)
+    _parent(db, school_id, current_user)
     available = (
         db.query(func.count(BarterListing.listing_id))
         .filter(
@@ -379,10 +401,7 @@ def summary(db: Session, school_id: int, current_user) -> dict:
         .filter(
             BarterListing.school_id == school_id,
             BarterListing.status.in_(("active", "reserved")),
-            or_(
-                BarterListing.seller_user_id == current_user.user_id,
-                (BarterListing.seller_user_id.is_(None) & (BarterListing.listed_by == parent.name)),
-            ),
+            BarterListing.seller_user_id == current_user.user_id,
         )
         .scalar()
         or 0
@@ -443,11 +462,13 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
         raise AppError("Unknown category")
     if condition is not None and condition not in CONDITIONS:
         raise AppError("Unknown condition")
+    if listing_type == "sale" and amount is not None and amount < 0:
+        raise AppError("A sale listing needs a non-negative asking price")
     if status == "active":
         if not condition:
             raise AppError("Item condition is required for a published listing")
-        if listing_type == "sale" and (amount is None or amount < 0):
-            raise AppError("A published sale listing needs a non-negative asking price")
+        if listing_type == "sale" and amount is None:
+            raise AppError("A published sale listing needs an asking price")
         if listing_type == "exchange" and not (data.get("exchange_item") or data.get("exchange_preferences")):
             raise AppError("An exchange listing needs an expected item or preferences")
     if listing_type in ("free", "exchange"):
@@ -499,6 +520,8 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     if "listing_type" in data:
         listing.listing_type = data["listing_type"]
     if "price_amount" in data:
+        if data["price_amount"] is not None and data["price_amount"] < 0:
+            raise AppError("A sale listing needs a non-negative asking price")
         listing.price_amount = data["price_amount"]
         if listing.listing_type == "sale":
             listing.price = _price_string("sale", data["price_amount"])
@@ -511,17 +534,31 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     if listing.status == "active":
         if not listing.condition:
             raise AppError("Item condition is required")
-        if listing.listing_type == "sale" and listing.price_amount is None:
-            raise AppError("An asking price is required for a sale listing")
+        if listing.listing_type == "sale" and (
+            listing.price_amount is None or listing.price_amount < 0
+        ):
+            raise AppError("A non-negative asking price is required for a sale listing")
         if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
 
     if "image_ids" in data:
-        for image in _images_for(db, school_id, listing_id):
-            db.query(BarterImage).filter(BarterImage.image_id == image["image_id"]).update(
-                {"is_active": False, "listing_id": None}
+        desired_ids = list(dict.fromkeys(data["image_ids"] or []))
+        if len(desired_ids) > 8:
+            raise AppError("A listing can have at most 8 images")
+        current_ids = {image["image_id"] for image in _images_for(db, school_id, listing_id)}
+        # Validate the new references before releasing anything already shown
+        # on the listing, so a bad id cannot leave the item with no photos.
+        for image_id in desired_ids:
+            if image_id not in current_ids and not _image_for_attachment(
+                db, school_id, current_user.user_id, listing_id, image_id
+            ):
+                raise ForbiddenError("Image is not available for this listing")
+        for image_id in current_ids - set(desired_ids):
+            db.query(BarterImage).filter(BarterImage.image_id == image_id).update(
+                {"is_active": False, "listing_id": None},
+                synchronize_session=False,
             )
-        _attach_images(db, school_id, current_user.user_id, listing_id, data["image_ids"] or [])
+        _attach_images(db, school_id, current_user.user_id, listing_id, desired_ids)
     db.commit()
     db.refresh(listing)
     return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
@@ -600,8 +637,10 @@ def set_listing_status(db: Session, school_id: int, current_user, listing_id: in
     if status == "active":
         if not listing.condition:
             raise AppError("Item condition is required before publishing")
-        if listing.listing_type == "sale" and listing.price_amount is None:
-            raise AppError("An asking price is required before publishing")
+        if listing.listing_type == "sale" and (
+            listing.price_amount is None or listing.price_amount < 0
+        ):
+            raise AppError("A non-negative asking price is required before publishing")
         if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
         # Reopening cancels any deal that had reserved this item or that used it
@@ -632,10 +671,7 @@ def my_listings(
     parent = _parent(db, school_id, current_user)
     query = db.query(BarterListing).filter(
         BarterListing.school_id == school_id,
-        or_(
-            BarterListing.seller_user_id == current_user.user_id,
-            (BarterListing.seller_user_id.is_(None) & (BarterListing.listed_by == parent.name)),
-        ),
+        BarterListing.seller_user_id == current_user.user_id,
     )
     if status == "all_active":
         query = query.filter(BarterListing.status.in_(("active", "reserved")))
@@ -805,7 +841,12 @@ def create_request(db: Session, school_id: int, current_user, data: dict) -> dic
         status="pending",
     )
     db.add(row)
-    db.commit()
+    try:
+        # The partial unique index is authoritative when two submissions race.
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("You already have an active request on this listing") from exc
     db.refresh(row)
     names, titles = _request_context(db, school_id, [row])
     return _request_dict(db, school_id, row, names, titles)
@@ -929,6 +970,11 @@ def respond_request(db: Session, school_id: int, current_user, request_id: int, 
             or (listing.expires_at is not None and listing.expires_at <= _now())
         ):
             raise ConflictError("The listing is no longer available")
+        allowed_types = REQUEST_TYPE_FOR_LISTING.get(listing.listing_type or "sale", set())
+        if row.request_type not in allowed_types:
+            raise ConflictError(
+                f"A {listing.listing_type} listing no longer accepts {row.request_type} requests"
+            )
 
         offered = None
         if row.request_type == "exchange":
@@ -1123,9 +1169,11 @@ def confirm_transaction(db: Session, school_id: int, current_user, transaction_i
         raise ConflictError("This transaction is no longer active")
 
     if party == "seller" and row.seller_id == current_user.user_id:
-        row.seller_confirmed_at = _now()
+        if row.seller_confirmed_at is None:
+            row.seller_confirmed_at = _now()
     elif party == "buyer" and row.buyer_id == current_user.user_id:
-        row.buyer_confirmed_at = _now()
+        if row.buyer_confirmed_at is None:
+            row.buyer_confirmed_at = _now()
     else:
         raise ForbiddenError("You are not a party to this transaction")
 
@@ -1184,7 +1232,28 @@ def add_favourite(db: Session, school_id: int, current_user, listing_id: int) ->
         school_id=school_id, user_id=current_user.user_id, listing_id=listing_id
     )
     db.add(row)
-    db.commit()
+    try:
+        # Two concurrent adds can both miss in the check above; the unique key
+        # decides the winner and the loser returns the surviving favourite.
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        existing = (
+            db.query(BarterFavourite)
+            .filter(
+                BarterFavourite.school_id == school_id,
+                BarterFavourite.user_id == current_user.user_id,
+                BarterFavourite.listing_id == listing_id,
+            )
+            .first()
+        )
+        if existing:
+            return {
+                "favourite_id": existing.favourite_id,
+                "listing_id": listing_id,
+                "added": False,
+            }
+        raise ConflictError("Could not add this favourite") from exc
     db.refresh(row)
     return {"favourite_id": row.favourite_id, "listing_id": listing_id, "added": True}
 
@@ -1232,35 +1301,66 @@ def list_favourites(db: Session, school_id: int, current_user) -> list[dict]:
 # ---------------------------------------------------------------------------
 # Images (references in the database, bytes in the shared file storage)
 # ---------------------------------------------------------------------------
+def _remove_written_file(filename: str, school_id: int, school_name: str) -> None:
+    """Remove a file written by a batch that did not commit."""
+    try:
+        path = resolve_upload_path(
+            filename, school_id=school_id, school_name=school_name, category="images"
+        )
+    except FileNotFoundError:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def save_images(db: Session, school_id: int, current_user, files: list[dict]) -> list[dict]:
     _parent(db, school_id, current_user)
     if len(files) > 8:
         raise AppError("At most 8 images can be uploaded at once")
     school_name = _school_name(db, school_id)
-    created = []
+
+    # Validate the whole batch before writing any bytes. A rejected second file
+    # must not leave the first one on disk without a committed database row.
     for item in files:
-        content_type = item["content_type"]
-        if not content_type.startswith("image/"):
+        content_type = item.get("content_type")
+        if content_type not in ALLOWED_IMAGE_TYPES:
             raise AppError("Only image files can be uploaded")
-        try:
+        if len(item.get("data") or b"") > settings.UPLOAD_MAX_BYTES:
+            raise AppError(f"Image must be {settings.UPLOAD_MAX_BYTES // (1024 * 1024)} MB or smaller")
+
+    created = []
+    written_files = []
+    try:
+        for item in files:
             filename = save_media(
-                item["data"], content_type, school_id=school_id, school_name=school_name
+                item["data"], item["content_type"], school_id=school_id, school_name=school_name
             )
-        except ValueError as exc:
-            raise AppError(str(exc)) from exc
-        row = BarterImage(
-            school_id=school_id,
-            uploader_user_id=current_user.user_id,
-            file_name=filename,
-            # Replaced with the numeric serving id immediately after flush.
-            file_url="",
-            is_active=True,
-        )
-        db.add(row)
-        db.flush()
-        row.file_url = f"/api/v1/barter/images/{row.image_id}"
-        created.append({"image_id": row.image_id, "file_url": row.file_url})
-    db.commit()
+            written_files.append(filename)
+            row = BarterImage(
+                school_id=school_id,
+                uploader_user_id=current_user.user_id,
+                file_name=filename,
+                # Replaced with the numeric serving id immediately after flush.
+                file_url="",
+                is_active=True,
+            )
+            db.add(row)
+            db.flush()
+            row.file_url = f"/api/v1/barter/images/{row.image_id}"
+            created.append({"image_id": row.image_id, "file_url": row.file_url})
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        for filename in written_files:
+            _remove_written_file(filename, school_id, school_name)
+        raise AppError(str(exc)) from exc
+    except Exception:
+        db.rollback()
+        for filename in written_files:
+            _remove_written_file(filename, school_id, school_name)
+        raise
     return created
 
 

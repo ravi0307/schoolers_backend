@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS schoolers.parent_notifications (
         UNIQUE (school_id, recipient_user_id, source_type, source_event_key),
     CONSTRAINT parent_notifications_category_check
         CHECK (category IN ('attendance', 'transport', 'academics', 'leave',
-                            'gallery', 'fees', 'general', 'announcement')),
+                            'gallery', 'fees', 'general', 'announcement', 'events')),
     CONSTRAINT parent_notifications_priority_check
         CHECK (priority IN ('normal', 'important', 'urgent'))
 );
@@ -138,6 +138,25 @@ CREATE INDEX IF NOT EXISTS idx_parent_notifications_unread
     ON schoolers.parent_notifications (recipient_user_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_parent_notifications_source
     ON schoolers.parent_notifications (school_id, source_type, source_event_key);
+
+-- Editing CREATE TABLE does not change databases that already have the old
+-- check constraint. Rebuild it idempotently so "events" notifications can be
+-- stored after this migration on both fresh and existing databases.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'schoolers.parent_notifications'::regclass
+          AND conname = 'parent_notifications_category_check'
+    ) THEN
+        ALTER TABLE schoolers.parent_notifications
+            DROP CONSTRAINT parent_notifications_category_check;
+    END IF;
+    ALTER TABLE schoolers.parent_notifications
+        ADD CONSTRAINT parent_notifications_category_check
+        CHECK (category IN ('attendance', 'transport', 'academics', 'leave',
+                            'gallery', 'fees', 'general', 'announcement', 'events'));
+END $$;
 
 -- ---------------------------------------------------------------------------
 -- 3. Delivery tracking (independent of read/unread)

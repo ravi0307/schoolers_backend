@@ -900,6 +900,36 @@ class ParentCommunicationTests(unittest.TestCase):
         self.assertFalse(by_key[("events", "email")]["enabled"])
         self.assertTrue(by_key[("events", "email")]["available"])
 
+    def test_zero_student_id_is_rejected_instead_of_widening_scope(self):
+        self._make_notification(1, student_id=7)
+        self._make_notification(2, student_id=8)
+        for call in (
+            lambda: repo.list_parent_notifications(
+                self.db, SCHOOL_A, self.parent_user, student_id=0
+            ),
+            lambda: repo.unread_notification_count(
+                self.db, SCHOOL_A, self.parent_user, student_id=0
+            ),
+            lambda: repo.get_parent_notification(
+                self.db, SCHOOL_A, 1, self.parent_user, student_id=0
+            ),
+            lambda: repo.mark_all_notifications_read(
+                self.db, SCHOOL_A, self.parent_user, student_id=0
+            ),
+        ):
+            with self.assertRaises(NotFoundError):
+                call()
+        self.assertEqual(
+            repo.unread_notification_count(self.db, SCHOOL_A, self.parent_user), 2
+        )
+
+    def test_events_category_satisfies_model_check_constraint(self):
+        notification = self._make_notification(3, source_type="academic_event")
+        notification.category = "events"
+        self.db.commit()
+        stored = self.db.query(ParentNotification).filter_by(notification_id=3).one()
+        self.assertEqual(stored.category, "events")
+
 
 if __name__ == "__main__":
     unittest.main()
