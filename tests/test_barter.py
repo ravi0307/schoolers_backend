@@ -1059,29 +1059,20 @@ class BarterTests(unittest.TestCase):
     # CodeRabbit review regressions (third round)
     # ------------------------------------------------------------------
     def test_single_unrelated_namesake_cannot_claim_legacy_listing(self):
+        # Only one Parent A account exists (user 10 from setUp). The removed
+        # display-name fallback would route parent B's request and private
+        # inquiry to that account, so this test must use a different sender.
         listing = self._listing(1, seller=None, seller_name="Parent A")
-        self.db.add_all([
-            Parent(
-                parent_id=106, school_id=SCHOOL_A, name="Parent A",
-                phone="906", email="namesake@example.com",
-            ),
-            User(
-                user_id=16, school_id=SCHOOL_A, role="parent", username="parenta3",
-                password_hash="x", linked_person_id=106,
-            ),
-        ])
-        self.db.commit()
-        namesake = CurrentUser(
-            user_id=16, role="parent", school_id=SCHOOL_A, linked_person_id=106
-        )
+        senders = self.db.query(User).filter(User.user_id == 10).all()
+        self.assertEqual(len(senders), 1)
         with self.assertRaises(ConflictError):
             repo.create_request(
-                self.db, SCHOOL_A, namesake,
+                self.db, SCHOOL_A, self.parent_b,
                 {"listing_id": listing.listing_id, "offered_price": 100},
             )
         with self.assertRaises(ConflictError):
             repo.create_inquiry(
-                self.db, SCHOOL_A, namesake,
+                self.db, SCHOOL_A, self.parent_b,
                 {"listing_id": listing.listing_id, "body": "Private"},
             )
         self.assertEqual(self.db.query(BarterRequest).count(), 0)

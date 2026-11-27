@@ -108,11 +108,11 @@ class BarterPostgresMigrationTests(unittest.TestCase):
                 self._reset()
                 self._run(f"""
                     INSERT INTO {self.schema}.barter_listings (listing_id, price) VALUES
-                        (1, 'Rs. 1,200.00'),
-                        (2, '10000000000'),
-                        (3, '9999999999.99'),
-                        (4, '.1200.00'),
-                        (5, 'Free');
+                        (1, 'Free'),
+                        (2, 'Rs. 1,200.00'),
+                        (3, '10000000000'),
+                        (4, '9999999999.99'),
+                        (5, '.1200.00');
                 """)
                 self._run(self._local(_price_backfill(migration)))
                 rows = self._run(f"""
@@ -121,7 +121,7 @@ class BarterPostgresMigrationTests(unittest.TestCase):
                      ORDER BY listing_id;
                 """).stdout.strip().splitlines()
                 self.assertEqual(rows, [
-                    "1|1200.00", "2|NULL", "3|9999999999.99", "4|NULL", "5|NULL",
+                    "1|NULL", "2|1200.00", "3|NULL", "4|9999999999.99", "5|NULL",
                 ])
 
     def test_accepted_request_wins_over_higher_id_duplicate(self):

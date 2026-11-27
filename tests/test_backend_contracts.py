@@ -599,6 +599,7 @@ class BackendContractTests(unittest.TestCase):
             for fragment in (
                 "WITH cleaned_prices AS (",
                 "amount_text ~ '^[0-9]+(\\.[0-9]{1,2})?$'",
+                "THEN amount_text::numeric",
                 "valid_prices.amount <= 9999999999.99",
                 "ALTER COLUMN requester_user_id DROP NOT NULL",
                 "ALTER COLUMN buyer_id DROP NOT NULL",

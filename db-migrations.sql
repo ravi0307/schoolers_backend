@@ -1463,9 +1463,15 @@ WITH cleaned_prices AS (
      WHERE price_amount IS NULL
        AND price IS NOT NULL
 ), valid_prices AS (
-    SELECT listing_id, amount_text::numeric AS amount
+    SELECT listing_id,
+           -- Guard the cast inside CASE. PostgreSQL may fold this CTE into the
+           -- outer query and move the cast before the regex filter, so without
+           -- the CASE a legacy value such as 'Free' could abort the backfill.
+           CASE
+               WHEN amount_text ~ '^[0-9]+(\.[0-9]{1,2})?$'
+               THEN amount_text::numeric
+           END AS amount
       FROM cleaned_prices
-     WHERE amount_text ~ '^[0-9]+(\.[0-9]{1,2})?$'
 )
 UPDATE schoolers.barter_listings AS listing
    SET price_amount = valid_prices.amount
