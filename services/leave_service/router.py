@@ -39,7 +39,7 @@ def _notify_leave(
     together and schedules delivery only after that commit succeeds.
     """
     if leave.requester_type != "Student" or not leave.student_id:
-        return
+        return []
     student = (
         db.query(Student)
         .filter(
@@ -50,7 +50,7 @@ def _notify_leave(
         .first()
     )
     if not student:
-        return
+        return []
     # The caller owns the transaction: the business write and these
     # notification rows commit together, then deliveries are scheduled.
     return notify_parents_for_student(

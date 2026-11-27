@@ -10,6 +10,7 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import BackgroundTasks
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -406,6 +407,86 @@ class LeaveMineTests(unittest.TestCase):
             )
         notify.assert_called_once()
         self.assertEqual(notify.call_args.args[1], 101)
+
+    def test_notify_leave_no_op_exits_return_empty_lists(self):
+        leave = self.session.get(LeaveRequest, 1)  # legacy name-only student row
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            result = self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request approved", source_type="approved",
+            )
+        self.assertEqual(result, [])
+        notify.assert_not_called()
+
+        leave.requester_type = "Pilot"  # non-student requester
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            result = self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request submitted", source_type="submitted",
+            )
+        self.assertEqual(result, [])
+        notify.assert_not_called()
+
+        leave.requester_type = "Student"
+        leave.student_id = 101
+        notifications = [object()]
+        with patch.object(
+            self.router, "notify_parents_for_student", return_value=notifications
+        ) as notify:
+            result = self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request rejected", source_type="rejected",
+            )
+        self.assertIs(result, notifications)
+        notify.assert_called_once()
+
+    def test_create_non_student_leave_with_background_tasks_is_notification_no_op(self):
+        tasks = BackgroundTasks()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            out = self.router.create_leave_request(
+                payload=self._payload(requester_type="Pilot", reason="no-op-create"),
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=30, role="pilot", school_id=1, linked_person_id=25
+                ),
+                background_tasks=tasks,
+            )
+        self.assertEqual(out.reason, "no-op-create")
+        self.assertEqual(tasks.tasks, [])
+        notify.assert_not_called()
+
+    def test_approve_legacy_leave_with_background_tasks_is_notification_no_op(self):
+        tasks = BackgroundTasks()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            out = self.router.approve(
+                1,
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=99, role="admin", school_id=1, linked_person_id=None
+                ),
+                background_tasks=tasks,
+            )
+        self.assertEqual(out.status, "Approved")
+        self.assertEqual(tasks.tasks, [])
+        notify.assert_not_called()
+
+    def test_reject_legacy_leave_with_background_tasks_is_notification_no_op(self):
+        tasks = BackgroundTasks()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            out = self.router.reject(
+                1,
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=99, role="admin", school_id=1, linked_person_id=None
+                ),
+                background_tasks=tasks,
+            )
+        self.assertEqual(out.status, "Rejected")
+        self.assertEqual(tasks.tasks, [])
+        notify.assert_not_called()
 
     def _payload(self, **overrides):
         data = {
