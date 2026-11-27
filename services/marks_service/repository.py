@@ -380,8 +380,13 @@ def submit_session_marks(db: Session, session):
     return {"submitted": len(drafts), "missing_student_ids": missing}
 
 
-def publish_session_marks(db: Session, session):
-    """Submitted -> published. Drafts stay drafts; callers re-submit first."""
+def publish_session_marks(db: Session, session, *, commit: bool = True):
+    """Submitted -> published. Drafts stay drafts; callers re-submit first.
+
+    API callers that also create parent notifications pass ``commit=False`` so
+    the status change and every notification commit together. Existing callers
+    keep the old commit-on-return behaviour.
+    """
     rows = (
         db.query(Mark)
         .filter(
@@ -392,7 +397,8 @@ def publish_session_marks(db: Session, session):
     )
     for mark in rows:
         mark.workflow_status = "published"
-    db.commit()
+    if commit:
+        db.commit()
     return {"published": len(rows)}
 
 

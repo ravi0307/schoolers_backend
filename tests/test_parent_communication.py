@@ -6,12 +6,14 @@ works anywhere without a live Postgres. Covers announcement audience/tenant
 authorization, per-parent notification state, idempotent event generation,
 acknowledgements, preferences, summary counts and the combined feed.
 """
+import asyncio
 import unittest
 from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from common.dependencies import CurrentUser
 from common.exceptions import ForbiddenError, NotFoundError
@@ -59,7 +61,12 @@ SCHOOL_B = 2
 class ParentCommunicationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.engine = create_engine("sqlite://")
+        # The async drain runs DB work in worker threads; share one in-memory DB.
+        cls.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
         Base.metadata.create_all(
             cls.engine,
             tables=[Base.metadata.tables[name] for name in TABLES],
@@ -67,6 +74,13 @@ class ParentCommunicationTests(unittest.TestCase):
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False, future=True)
 
     def setUp(self):
+        # SMTP is unset by default in CI; make email availability explicit for
+        # every assertion in this file. Individual tests override it.
+        email_patch = patch.object(
+            parent_notifications, "is_email_configured", return_value=True
+        )
+        email_patch.start()
+        self.addCleanup(email_patch.stop)
         self.db: Session = self.Session()
         for name in TABLES:
             self.db.execute(Base.metadata.tables[name].delete())
@@ -301,6 +315,57 @@ class ParentCommunicationTests(unittest.TestCase):
         self.assertEqual(channels["in_app"], "delivered")
         self.assertEqual(channels["email"], "queued")
 
+    def test_email_channel_disabled_when_smtp_is_not_configured(self):
+        with patch.object(parent_notifications, "is_email_configured", return_value=False):
+            created = notify_parents_for_student(
+                self.db, 7,
+                category="attendance", title="Absent", message="No SMTP",
+                source_module="attendance", source_type="attendance",
+                source_event_key="attendance:7:2026-11-23:Absent",
+            )
+        self.assertEqual(len(created), 1)
+        channels = {
+            row.channel
+            for row in self.db.query(ParentNotificationDelivery)
+            .filter(ParentNotificationDelivery.notification_id == created[0].notification_id)
+            .all()
+        }
+        self.assertEqual(channels, {"in_app"})
+
+    def test_draft_broadcast_never_notifies_parents(self):
+        draft = self._broadcast(
+            20, SCHOOL_A, "school", "Draft urgent notice", "urgent", status="draft"
+        )
+        self.db.add(draft)
+        self.db.commit()
+        self.assertEqual([], repo.notify_announcement_published(self.db, draft))
+        self.assertEqual([], repo.notify_announcement_updated(self.db, draft))
+        self.assertEqual(
+            0,
+            self.db.query(ParentNotification)
+            .filter(
+                ParentNotification.source_event_key == "broadcast:20:published"
+            )
+            .count(),
+        )
+
+    def test_route_broadcast_notifies_only_parents_on_that_route(self):
+        broadcast = self._broadcast(
+            21, SCHOOL_A, "route", "Route one urgent", "important", route_id=1
+        )
+        self.db.add(broadcast)
+        self.db.commit()
+        created = repo.notify_announcement_published(self.db, broadcast)
+        self.assertEqual({item.parent_id for item in created}, {100})
+
+    def test_pilot_broadcast_never_notifies_parents(self):
+        broadcast = self._broadcast(
+            22, SCHOOL_A, "pilot", "Pilot urgent", "urgent", route_id=1
+        )
+        self.db.add(broadcast)
+        self.db.commit()
+        self.assertEqual([], repo.notify_announcement_published(self.db, broadcast))
+
     def test_notification_reaches_all_linked_parents_once(self):
         created = notify_parents_for_student(
             self.db, 8,
@@ -445,6 +510,78 @@ class ParentCommunicationTests(unittest.TestCase):
         self.assertEqual(retried.attempts, 2)
         self.assertIsNone(retried.failure_reason)
         self.assertIsNotNone(retried.delivered_at)
+
+    def _seed_email_deliveries(self, count, *, status="queued", attempts=0):
+        created = []
+        for index in range(count):
+            notification = ParentNotification(
+                school_id=SCHOOL_A,
+                recipient_user_id=10,
+                parent_id=100,
+                student_id=7,
+                category="attendance",
+                title=f"Drain {index}",
+                message="Drain test",
+                priority="normal",
+                source_module="attendance",
+                source_type="attendance",
+                source_event_key=f"drain:{index}",
+                created_at=NOW,
+            )
+            self.db.add(notification)
+            self.db.flush()
+            self.db.add(
+                ParentNotificationDelivery(
+                    notification_id=notification.notification_id,
+                    school_id=SCHOOL_A,
+                    channel="email",
+                    status=status,
+                    attempts=attempts,
+                    last_attempt_at=NOW if status == "failed" else None,
+                )
+            )
+            created.append(notification)
+        self.db.commit()
+        return created
+
+    def test_async_drain_processes_every_batch(self):
+        self._seed_email_deliveries(60)
+        with patch.object(parent_notifications, "_now", return_value=NOW), \
+             patch.object(parent_notifications, "SessionLocal", side_effect=self.Session), \
+             patch.object(
+                 parent_notifications, "send_parent_notification_email", return_value=True
+             ) as send:
+            processed = asyncio.run(
+                parent_notifications.drain_parent_email_deliveries(batch_size=50)
+            )
+        self.assertEqual(processed, 60)
+        self.assertEqual(send.call_count, 60)
+        self.assertEqual(
+            self.db.query(ParentNotificationDelivery)
+            .filter(ParentNotificationDelivery.status == "sent")
+            .count(),
+            60,
+        )
+
+    def test_async_drain_retries_failure_with_delivery_identity(self):
+        self._seed_email_deliveries(1, status="failed", attempts=1)
+        delivery = self.db.query(ParentNotificationDelivery).one()
+        with patch.object(parent_notifications, "_now", return_value=NOW), \
+             patch.object(parent_notifications, "RETRY_MIN_AGE", timedelta(0)), \
+             patch.object(parent_notifications, "SessionLocal", side_effect=self.Session), \
+             patch.object(
+                 parent_notifications,
+                 "send_parent_notification_email",
+                 side_effect=[False, True],
+             ) as send:
+            processed = asyncio.run(parent_notifications.drain_parent_email_deliveries())
+        self.assertEqual(processed, 2)
+        self.assertEqual(send.call_count, 2)
+        for call in send.call_args_list:
+            self.assertEqual(call.kwargs["delivery_id"], delivery.delivery_id)
+        self.db.refresh(delivery)
+        self.assertEqual(delivery.status, "sent")
+        self.assertEqual(delivery.attempts, 3)
 
     # ------------------------------------------------------------------
     # Acknowledgements
@@ -592,6 +729,24 @@ class ParentCommunicationTests(unittest.TestCase):
         )
         self.assertEqual(announcements_only["total"], 2)
         self.assertTrue(all(item["type"] == "announcement" for item in announcements_only["items"]))
+
+    def test_combined_feed_counts_all_matches_and_pages_past_source_cap(self):
+        for index in range(101):
+            self.db.add(self._broadcast(
+                1000 + index, SCHOOL_A, "school", f"Urgent {index}", "urgent"
+            ))
+        self.db.commit()
+        feed = repo.communication_feed(
+            self.db, SCHOOL_A, self.parent_user,
+            item_type="announcement", important_only=True,
+            page=11, page_size=10,
+        )
+        # 101 new + broadcast 3 + broadcast 8; the 100-row source cap must not
+        # truncate the total or leave the last page empty.
+        self.assertEqual(feed["total"], 103)
+        self.assertEqual(feed["total_pages"], 11)
+        # The old 100-row source cap left this page empty; 3 records remain.
+        self.assertEqual(len(feed["items"]), 3)
 
     def test_upcoming_events_respect_child_class(self):
         events = repo.upcoming_events(

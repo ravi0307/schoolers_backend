@@ -22,44 +22,39 @@ def _notify_leave(
     source_type: str,
     priority: str = "normal",
 ):
-    """Notify the parents of the child named on a leave request.
+    """Notify only the parents of the verified child on a leave request.
 
-    Leave rows have no student_id; the existing parent portal already matches
-    them by the child's name, so recipient resolution uses the same rule.
-    Student names can repeat, so every matching student is attempted and the
-    notification's unique source key collapses any duplicate parent inbox row.
+    Legacy rows without a student_id are deliberately silent: resolving those
+    by display name would notify unrelated families with a namesake child.
     """
-    if leave.requester_type != "Student":
+    if leave.requester_type != "Student" or not leave.student_id:
         return
-    student_ids = [
-        row[0]
-        for row in db.query(Student.student_id)
+    student = (
+        db.query(Student)
         .filter(
+            Student.student_id == leave.student_id,
             Student.school_id == school_id,
-            Student.name == leave.requester_name,
             Student.is_active.is_(True),
         )
-        .all()
-    ]
-    created = []
-    for student_id in student_ids:
-        created.extend(
-            notify_parents_for_student(
-                db,
-                student_id,
-                category="leave",
-                title=title,
-                message=(
-                    f"Leave for {leave.requester_name} from {leave.from_date.isoformat()} "
-                    f"to {leave.to_date.isoformat()}: {title.lower()}."
-                ),
-                source_module="leave",
-                source_type=source_type,
-                source_event_key=f"leave:{leave.leave_id}:{source_type}",
-                priority=priority,
-                deep_link="/parent/leave",
-            )
-        )
+        .first()
+    )
+    if not student:
+        return
+    created = notify_parents_for_student(
+        db,
+        student.student_id,
+        category="leave",
+        title=title,
+        message=(
+            f"Leave for {leave.requester_name} from {leave.from_date.isoformat()} "
+            f"to {leave.to_date.isoformat()}: {title.lower()}."
+        ),
+        source_module="leave",
+        source_type=source_type,
+        source_event_key=f"leave:{leave.leave_id}:{source_type}",
+        priority=priority,
+        deep_link="/parent/leave",
+    )
     if created:
         db.commit()
         schedule_deliveries(background_tasks, created)
@@ -78,10 +73,29 @@ def create_leave_request(
     # Everyone else files for themselves: resolve the display name from the
     # linked staff row rather than trusting the client's free-text value, so
     # GET /leave/mine can reliably find the caller's own requests.
-    if current_user.role != "parent":
+    if current_user.role != "parent" and data.get("requester_type") != "Student":
         own_name = repo.staff_name(db, school_id, current_user.linked_person_id)
         if own_name:
             data["requester_name"] = own_name
+
+    if data.get("requester_type") == "Student":
+        # Store the verified child id at creation time. Notifications and the
+        # parent's own history must never depend on a non-unique name.
+        student_id = repo.resolve_student_id(
+            db,
+            school_id,
+            requester_name=data["requester_name"],
+            student_id=data.get("student_id"),
+            parent_id=(
+                current_user.linked_person_id if current_user.role == "parent" else None
+            ),
+        )
+        if student_id is None:
+            raise NotFoundError("Child not found for this leave request")
+        data["student_id"] = student_id
+    else:
+        data.pop("student_id", None)
+
     leave = repo.create(db, school_id, data)
     _notify_leave(
         db, background_tasks, school_id, leave,
@@ -114,12 +128,18 @@ def list_my_leave_requests(
     """
     if current_user.role == "parent":
         names = repo.child_names_of_parent(db, school_id, current_user.linked_person_id)
+        student_ids = repo.child_student_ids_of_parent(
+            db, school_id, current_user.linked_person_id
+        )
         requester_types = ["Student"]
     else:
         name = repo.staff_name(db, school_id, current_user.linked_person_id)
         names = [name] if name else []
+        student_ids = None
         requester_types = [current_user.role.capitalize()]
-    return repo.list_for_requester_names(db, school_id, names, requester_types)
+    return repo.list_for_requester_names(
+        db, school_id, names, requester_types, student_ids=student_ids
+    )
 
 
 @router.patch("/{leave_id}/approve", response_model=LeaveRequestRead)

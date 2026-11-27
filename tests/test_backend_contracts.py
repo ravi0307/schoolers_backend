@@ -503,6 +503,10 @@ class BackendContractTests(unittest.TestCase):
             encoding="utf-8"
         )
         required_fragments = (
+            "CREATE TABLE IF NOT EXISTS schoolers.academic_years",
+            "CREATE TABLE IF NOT EXISTS schoolers.grade_scales",
+            "CREATE TABLE IF NOT EXISTS schoolers.grade_levels",
+            "ADD COLUMN IF NOT EXISTS student_id INTEGER",
             "ADD COLUMN IF NOT EXISTS title VARCHAR(200)",
             "CREATE TABLE IF NOT EXISTS schoolers.parent_notifications",
             "CREATE TABLE IF NOT EXISTS schoolers.parent_notification_deliveries",

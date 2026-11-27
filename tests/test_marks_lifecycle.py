@@ -210,6 +210,42 @@ class SessionMarksLifecycleTests(unittest.TestCase):
         rows = repo.get_for_student(self.db, 1, published_only=True, include_withheld=False)
         self.assertEqual(len(rows), 1)
 
+    def test_router_publication_rolls_back_when_notification_raises(self):
+        """A notification failure must leave marks submitted for a safe retry."""
+        from unittest.mock import patch
+
+        marks_router, _ = _load_marks_router()
+        mark = self._mark()
+        repo.submit_session_marks(self.db, self.session1)
+        with patch.object(
+            marks_router, "notify_parents_for_student",
+            side_effect=RuntimeError("notification boom"),
+        ):
+            with self.assertRaises(RuntimeError):
+                marks_router.publish_session_marks(
+                    self.session1.session_id, self.db, self.admin1
+                )
+        self.db.rollback()
+        self.db.refresh(mark)
+        self.assertEqual(mark.workflow_status, "submitted")
+
+    def test_router_publication_commits_without_parent_recipients(self):
+        """No recipients is still a successful publication (single commit)."""
+        from unittest.mock import patch
+
+        marks_router, _ = _load_marks_router()
+        mark = self._mark()
+        repo.submit_session_marks(self.db, self.session1)
+        with patch.object(
+            marks_router, "notify_parents_for_student", return_value=[]
+        ):
+            result = marks_router.publish_session_marks(
+                self.session1.session_id, self.db, self.admin1
+            )
+        self.assertEqual(result, {"published": 1})
+        self.db.refresh(mark)
+        self.assertEqual(mark.workflow_status, "published")
+
     def test_submit_reports_missing_students(self):
         self._mark()
         out = repo.submit_session_marks(self.db, self.session1)

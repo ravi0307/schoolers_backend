@@ -11,10 +11,11 @@ preference payloads as unavailable and are never queued.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from sqlalchemy import and_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -529,43 +530,72 @@ def notify_parents_for_parent_ids(
 
 
 def schedule_deliveries(background_tasks, notifications: Iterable[ParentNotification]) -> None:
-    """Attach an SMTP background task when the caller exposes BackgroundTasks.
+    """Attach a draining SMTP background task when the caller exposes one.
 
     Repository-only callers (including unit tests) still get queued delivery
-    rows; they simply do not attempt SMTP in the request.
+    rows; they simply do not attempt SMTP in the request. The drain continues
+    past the first batch and schedules later retry passes itself.
     """
     if background_tasks is None:
         return
     ids = [item.notification_id for item in notifications if item.notification_id]
     if ids:
-        background_tasks.add_task(process_queued_deliveries, ids)
+        background_tasks.add_task(drain_parent_email_deliveries, ids)
+
+
+def _normalize_ids(notification_ids: Iterable[int] | None) -> list[int] | None:
+    if notification_ids is None:
+        return None
+    return [int(value) for value in notification_ids]
+
+
+def _eligible_email_deliveries(db, notification_ids: Iterable[int] | None = None):
+    """Queued rows, plus failed rows whose retry delay has elapsed.
+
+    Excluding ineligible failures from the query is what lets a batch loop make
+    progress: a recently failed row never keeps showing up in every pass.
+    """
+    cutoff = _now() - RETRY_MIN_AGE
+    query = db.query(ParentNotificationDelivery).filter(
+        ParentNotificationDelivery.channel == "email",
+        ParentNotificationDelivery.status.in_(["queued", "failed"]),
+        ParentNotificationDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
+        or_(
+            ParentNotificationDelivery.status == "queued",
+            and_(
+                ParentNotificationDelivery.status == "failed",
+                or_(
+                    ParentNotificationDelivery.last_attempt_at.is_(None),
+                    ParentNotificationDelivery.last_attempt_at <= cutoff,
+                ),
+            ),
+        ),
+    )
+    ids = _normalize_ids(notification_ids)
+    if ids is not None:
+        query = query.filter(ParentNotificationDelivery.notification_id.in_(ids or [-1]))
+    return query
 
 
 def process_queued_deliveries(
     notification_ids: Iterable[int] | None = None, limit: int = 50
 ) -> int:
-    """Attempt queued/stale Email deliveries using the existing email outbox.
+    """Attempt one batch of eligible queued/stale Email deliveries.
 
     Runs in its own session so it can be called after the request response has
-    been sent. Failures stay visible as Failed delivery rows; retries are
-    bounded by the same limits as common.email.dispatch_email.
+    been sent. Failures stay visible as Failed delivery rows; the async drain
+    owns bounded retries after RETRY_MIN_AGE.
     """
     db = SessionLocal()
     processed = 0
     try:
-        query = db.query(ParentNotificationDelivery).filter(
-            ParentNotificationDelivery.channel == "email",
-            ParentNotificationDelivery.status.in_(["queued", "failed"]),
-            ParentNotificationDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
+        rows = (
+            _eligible_email_deliveries(db, notification_ids)
+            .order_by(ParentNotificationDelivery.last_attempt_at)
+            .limit(limit)
+            .all()
         )
-        if notification_ids is not None:
-            ids = [int(value) for value in notification_ids]
-            query = query.filter(ParentNotificationDelivery.notification_id.in_(ids or [-1]))
-        rows = query.order_by(ParentNotificationDelivery.last_attempt_at).limit(limit).all()
-        cutoff = _now() - RETRY_MIN_AGE
         for row in rows:
-            if row.status == "failed" and row.last_attempt_at and row.last_attempt_at > cutoff:
-                continue
             notification = (
                 db.query(ParentNotification)
                 .filter(ParentNotification.notification_id == row.notification_id)
@@ -600,6 +630,7 @@ def process_queued_deliveries(
                 db=db,
                 school_email=school.primary_email,
                 school_phone=school.primary_contact,
+                delivery_id=row.delivery_id,
             )
             if ok:
                 row.status = "sent"
@@ -613,3 +644,62 @@ def process_queued_deliveries(
     finally:
         db.close()
     return processed
+
+
+def _retryable_delivery_count(notification_ids: Iterable[int] | None = None) -> int:
+    """How many deliveries still have an attempt left (eligible or waiting)."""
+    db = SessionLocal()
+    try:
+        query = db.query(ParentNotificationDelivery).filter(
+            ParentNotificationDelivery.channel == "email",
+            ParentNotificationDelivery.status.in_(["queued", "failed"]),
+            ParentNotificationDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
+        )
+        ids = _normalize_ids(notification_ids)
+        if ids is not None:
+            query = query.filter(ParentNotificationDelivery.notification_id.in_(ids or [-1]))
+        return query.count()
+    finally:
+        db.close()
+
+
+def _next_retry_delay(notification_ids: Iterable[int] | None = None) -> float:
+    """Seconds until the earliest waiting failure becomes eligible again."""
+    db = SessionLocal()
+    try:
+        query = db.query(ParentNotificationDelivery.last_attempt_at).filter(
+            ParentNotificationDelivery.channel == "email",
+            ParentNotificationDelivery.status == "failed",
+            ParentNotificationDelivery.attempts < MAX_DELIVERY_ATTEMPTS,
+            ParentNotificationDelivery.last_attempt_at.is_not(None),
+        )
+        ids = _normalize_ids(notification_ids)
+        if ids is not None:
+            query = query.filter(ParentNotificationDelivery.notification_id.in_(ids or [-1]))
+        moments = [row[0] for row in query.all() if row[0] is not None]
+        if not moments:
+            return RETRY_MIN_AGE.total_seconds()
+        return max(0.0, (min(moments) + RETRY_MIN_AGE - _now()).total_seconds())
+    finally:
+        db.close()
+
+
+async def drain_parent_email_deliveries(
+    notification_ids: Iterable[int] | None = None, batch_size: int = 50
+) -> int:
+    """Drain every eligible row, then retry waiting failures until bounded out.
+
+    A single background task loops over batches (so a 200-recipient broadcast
+    does not stop at 50). When only not-yet-eligible failures remain it sleeps
+    until the next retry is due, instead of spinning on rows it cannot send.
+    """
+    ids = _normalize_ids(notification_ids)
+    total = 0
+    while True:
+        processed = await asyncio.to_thread(process_queued_deliveries, ids, batch_size)
+        total += processed
+        if processed:
+            continue
+        if not await asyncio.to_thread(_retryable_delivery_count, ids):
+            return total
+        await asyncio.sleep(await asyncio.to_thread(_next_retry_delay, ids))

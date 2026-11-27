@@ -1066,6 +1066,9 @@ class LeaveRequest(AuditColumnsMixin, Base):
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     requester_type = Column(String(10), nullable=False)
     requester_name = Column(String(100), nullable=False)
+    # Verified child identity for Student requests. Name matching alone is not
+    # an identity and must never decide which family receives a notification.
+    student_id = Column(Integer, ForeignKey("students.student_id", ondelete="SET NULL"))
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
     reason = Column(String(255))
