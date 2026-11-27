@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile
 from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy.orm import Session
 
@@ -7,6 +7,8 @@ from common.authz import is_master_like
 from common.authz import is_master_like, is_school_admin
 from common.dependencies import require_role, require_examinations_enabled, CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
+from common.models import Mark
+from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 import bulk
 import repository as repo
 
@@ -238,14 +240,60 @@ def publish_session_marks(
     session_id: int,
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("admin")),
+    background_tasks: BackgroundTasks = None,
 ):
     # Publishing is admin-only; require_school_scope is folded into the
     # session lookup so cross-school ids are a uniform 404.
     require_examinations_enabled(db, current_user.school_id)
     if current_user.school_id is None:
         raise ForbiddenError("User is not associated with a school")
-    session, _ = _session_and_exam(db, current_user.school_id, session_id)
-    return repo.publish_session_marks(db, session)
+    session, exam = _session_and_exam(db, current_user.school_id, session_id)
+
+    # Capture the students whose marks are about to become visible before the
+    # repository flips their workflow status. Publication and notification
+    # creation commit together below, so a notification failure cannot leave
+    # results published with no way to retry those notifications.
+    student_ids = [
+        row[0]
+        for row in db.query(Mark.student_id)
+        .filter(
+            Mark.examination_session_id == session.session_id,
+            Mark.workflow_status == "submitted",
+        )
+        .distinct()
+        .all()
+    ]
+    result = repo.publish_session_marks(db, session, commit=False)
+
+    created = []
+    for student_id in student_ids:
+        created.extend(
+            notify_parents_for_student(
+                db,
+                student_id,
+                category="academics",
+                title=f"Results published: {exam.name}",
+                message=(
+                    f"Examination results for {exam.name} are now available in "
+                    "the Parent Portal."
+                ),
+                source_module="marks",
+                source_type="exam_results",
+                source_event_key=(
+                    f"exam:{exam.exam_id}:session:{session.session_id}:"
+                    f"student:{student_id}:published"
+                ),
+                priority="important",
+                deep_link=f"/parent/marks?studentId={student_id}",
+            )
+        )
+    # Always commit: no recipients is still a successful publication. A raised
+    # notification error leaves this uncommitted, so the session stays submitted
+    # and the retry can rebuild the notifications.
+    db.commit()
+    if created:
+        schedule_deliveries(background_tasks, created)
+    return result
 
 
 @router.get("/sessions/{session_id}/roster", response_model=SessionRosterRead)

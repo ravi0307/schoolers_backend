@@ -6,9 +6,11 @@ closing) and the right signature — rendered as a plain-text/HTML pair.
 
 Delivery modes:
 - `dispatch_email(db, ...)` — outbox-backed: one row per logical message in
-  `email_deliveries` with an explicit Pending/Sent/Failed state, payload-hash
-  dedupe so retries never create a duplicate delivery, and bounded
-  opportunistic retry. Use for mail whose body is safe to persist.
+  `email_deliveries` with an explicit Pending/Sent/Failed state, stable identity
+  (payload hash, or an explicit delivery key) so retries never create a
+  duplicate delivery, and bounded opportunistic retry. Use for mail whose body
+  is safe to persist. Parent notifications pass their delivery id and own their
+  retries; the generic sweep never touches those rows.
 - Direct send (`db=None` helpers / `try_send_email`) — best-effort, never
   raises. Use for mail whose body carries live secrets (password-reset OTPs,
   temporary credentials) that must not be stored at rest.
@@ -36,6 +38,15 @@ logger = logging.getLogger(__name__)
 MAX_DELIVERY_ATTEMPTS = 5
 RETRY_MIN_AGE = timedelta(seconds=120)
 IDEMPOTENCY_WINDOW = timedelta(minutes=10)
+
+# Parent notifications own their retry loop, so their outbox rows are excluded
+# from the generic stale sweep. The id itself is the stable identity: it stays
+# the same across retries and differs for two deliveries with identical text.
+PARENT_DELIVERY_KEY_PREFIX = "parent-delivery:"
+
+
+def _parent_delivery_key(delivery_id: int) -> str:
+    return f"{PARENT_DELIVERY_KEY_PREFIX}{delivery_id}"
 
 # Fallback subject purposes when an announcement body has no usable first line.
 _NOTIFICATION_PURPOSES = {
@@ -140,6 +151,46 @@ def send_school_notification_email(
     return _deliver(db, recipients, subject, text, html)
 
 
+def send_parent_notification_email(
+    school_name: str,
+    title: str,
+    message: str,
+    recipients: list[str],
+    *,
+    db=None,
+    school_email: str | None = None,
+    school_phone: str | None = None,
+    delivery_id: int | None = None,
+) -> bool:
+    """Parent-inbox notification email, using the shared outbox when given a db.
+
+    The outbox identity is the parent notification delivery id, not a payload
+    hash: retries across time buckets reuse the same row, and two different
+    notifications with identical content never collapse into one send. The
+    parent-delivery worker is the only retry owner for these rows.
+    """
+    subject = school_subject(school_name, truncate_words(collapse(title)))
+    paragraphs = [para.strip() for para in str(message).split("\n\n") if para.strip()]
+    text, html = render_email(
+        greeting="Hello,",
+        paragraphs=[
+            f"You have a new update from {collapse(school_name)}.",
+            *paragraphs,
+        ],
+        closing="Sign in to the Parent Portal to view the full details or manage preferences.",
+        signature=school_signature(school_name, school_email, school_phone),
+    )
+    return _deliver(
+        db,
+        recipients,
+        subject,
+        text,
+        html,
+        idempotency_key=_parent_delivery_key(delivery_id) if delivery_id is not None else None,
+        retry_stale=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Account-lifecycle notifications (best-effort)
 # ---------------------------------------------------------------------------
@@ -201,7 +252,8 @@ def _retry_stale_deliveries(db, limit: int = 2) -> None:
 
     Runs alongside a fresh dispatch so retries need no separate daemon: any
     later email in the same database sweeps the backlog. Rows already at the
-    attempt cap are left as a visible Failed record.
+    attempt cap are left as a visible Failed record. Parent notification rows
+    are skipped here: their worker is the single retry owner.
     """
     cutoff = _now() - RETRY_MIN_AGE
     stale = (
@@ -209,6 +261,7 @@ def _retry_stale_deliveries(db, limit: int = 2) -> None:
         .filter(EmailDelivery.state.in_(["Pending", "Failed"]))
         .filter(EmailDelivery.attempts < MAX_DELIVERY_ATTEMPTS)
         .filter(EmailDelivery.updated_at < cutoff)
+        .filter(EmailDelivery.idempotency_key.notlike(f"{PARENT_DELIVERY_KEY_PREFIX}%"))
         .order_by(EmailDelivery.updated_at)
         .limit(limit)
         .all()
@@ -217,8 +270,22 @@ def _retry_stale_deliveries(db, limit: int = 2) -> None:
         _attempt_delivery(db, row)
 
 
-def dispatch_email(db, to_addrs: list[str], subject: str, body: str, html: str | None = None) -> bool:
-    """Outbox-backed delivery with dedupe, explicit states and bounded retry."""
+def dispatch_email(
+    db,
+    to_addrs: list[str],
+    subject: str,
+    body: str,
+    html: str | None = None,
+    *,
+    idempotency_key: str | None = None,
+    retry_stale: bool = True,
+) -> bool:
+    """Outbox-backed delivery with stable identity and bounded retry.
+
+    `idempotency_key` is for messages with a durable business identity (parent
+    notification deliveries); omit it for ordinary payload dedupe. Callers that
+    own their own retry loop pass `retry_stale=False`.
+    """
     if not to_addrs:
         logger.warning("Skipping email %r: no recipients", subject)
         return False
@@ -228,7 +295,7 @@ def dispatch_email(db, to_addrs: list[str], subject: str, body: str, html: str |
     # pre-checks configuration before creating its row, so it never reaches
     # this path unconfigured.)
 
-    key = _payload_key(to_addrs, subject, body)
+    key = idempotency_key or _payload_key(to_addrs, subject, body)
     row = db.query(EmailDelivery).filter(EmailDelivery.idempotency_key == key).first()
     if row is not None and row.state == "Sent":
         logger.info("Email delivery %s already sent — duplicate skipped", row.delivery_id)
@@ -249,7 +316,8 @@ def dispatch_email(db, to_addrs: list[str], subject: str, body: str, html: str |
         # instead of an unrecorded message.
         db.commit()
     ok = _attempt_delivery(db, row)
-    _retry_stale_deliveries(db)
+    if retry_stale:
+        _retry_stale_deliveries(db)
     return ok
 
 
@@ -280,6 +348,9 @@ def _deliver(
     subject: str,
     text: str,
     html: str | None = None,
+    *,
+    idempotency_key: str | None = None,
+    retry_stale: bool = True,
 ) -> bool:
     """Route one composed message to the right delivery mode."""
     to_addrs = _dedupe_recipients(recipients)
@@ -288,7 +359,10 @@ def _deliver(
         return False
     if db is None:
         return try_send_email(to_addrs, subject, text, html=html)
-    return dispatch_email(db, to_addrs, subject, text, html)
+    return dispatch_email(
+        db, to_addrs, subject, text, html,
+        idempotency_key=idempotency_key, retry_stale=retry_stale,
+    )
 
 
 def send_school_registered_email(

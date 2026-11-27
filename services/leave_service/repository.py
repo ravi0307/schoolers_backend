@@ -1,3 +1,4 @@
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from common.audit import bulk_modified_columns
@@ -62,11 +63,22 @@ def _attach_reviewer_info(db: Session, leaves: list[LeaveRequest]) -> list[Leave
     return leaves
 
 
-def create(db: Session, school_id: int, data: dict) -> LeaveRequest:
+def create(
+    db: Session, school_id: int, data: dict, *, commit: bool = True
+) -> LeaveRequest:
+    """Create a leave request.
+
+    Callers that also write parent notifications pass ``commit=False`` so the
+    leave and those notifications commit as one unit. ``flush`` still assigns
+    the id needed by notification event keys.
+    """
     leave = LeaveRequest(school_id=school_id, **data)
     db.add(leave)
-    db.commit()
-    db.refresh(leave)
+    if commit:
+        db.commit()
+        db.refresh(leave)
+    else:
+        db.flush()
     return leave
 
 
@@ -83,19 +95,30 @@ def list_for_requester_names(
     school_id: int,
     names: list[str],
     requester_types: list[str] | None = None,
+    student_ids: list[int] | None = None,
 ) -> list[LeaveRequest]:
     """Active requests in this school filed under any of *names*.
 
     ``requester_types`` matters because display names are not unique: the same
     school can have a student and a staff member with the same name, and a
     parent's child list must never surface the staff member's requests.
+
+    New student leaves carry a verified ``student_id``, so those rows are
+    selected by identity. Legacy name-only rows remain visible as a fallback
+    until they are retired; they must not shadow identity-based rows.
     """
-    if not names:
+    if not names and not student_ids:
         return []
+    name_match = LeaveRequest.requester_name.in_(names or [])
+    identity_match = LeaveRequest.student_id.in_(student_ids or [])
+    name_only_legacy = and_(
+        LeaveRequest.student_id.is_(None),
+        name_match,
+    )
     q = db.query(LeaveRequest).filter(
         LeaveRequest.school_id == school_id,
-        LeaveRequest.requester_name.in_(names),
         LeaveRequest.is_active.is_(True),
+        or_(identity_match, name_only_legacy) if student_ids is not None else name_match,
     )
     if requester_types:
         q = q.filter(LeaveRequest.requester_type.in_(requester_types))
@@ -103,6 +126,66 @@ def list_for_requester_names(
     # The requester's own history shows approval details too, so resolve the
     # reviewer from the audit columns exactly like the admin view does.
     return _attach_reviewer_info(db, rows)
+
+
+def child_student_ids_of_parent(db: Session, school_id: int, parent_id: int | None) -> list[int]:
+    """Active child ids linked to one parent in this school."""
+    if parent_id is None:
+        return []
+    rows = (
+        db.query(Student.student_id)
+        .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+        .filter(
+            ParentStudent.parent_id == parent_id,
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+        )
+        .all()
+    )
+    return [row[0] for row in rows]
+
+
+def resolve_student_id(
+    db: Session,
+    school_id: int,
+    *,
+    requester_name: str,
+    student_id: int | None = None,
+    parent_id: int | None = None,
+) -> int | None:
+    """Resolve the one verified child a student leave belongs to.
+
+    An explicit id wins, but only when it belongs to this school and, for a
+    parent filing, to that parent's own child list. Without an id, a parent is
+    matched only against their own children; other roles need a unique active
+    student in the school. Ambiguous names require an explicit id.
+    """
+    query = db.query(Student).filter(
+        Student.school_id == school_id,
+        Student.is_active.is_(True),
+    )
+    if student_id is not None:
+        student = query.filter(Student.student_id == student_id).first()
+        if not student:
+            return None
+        if parent_id is not None and student_id not in child_student_ids_of_parent(
+            db, school_id, parent_id
+        ):
+            return None
+        return student_id
+    if parent_id is not None:
+        matches = [
+            row.student_id
+            for row in query.filter(
+                Student.student_id.in_(child_student_ids_of_parent(db, school_id, parent_id)),
+                Student.name == requester_name,
+            ).all()
+        ]
+    else:
+        matches = [
+            row.student_id for row in query.filter(Student.name == requester_name).all()
+        ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def child_names_of_parent(db: Session, school_id: int, parent_id: int | None) -> list[str]:
@@ -156,6 +239,8 @@ def set_status(
     leave: LeaveRequest,
     status: str,
     remark: str | None = None,
+    *,
+    commit: bool = True,
 ) -> LeaveRequest:
     allowed = _REVIEW_TRANSITIONS.get(leave.status, set())
     if status not in allowed:
@@ -181,6 +266,7 @@ def set_status(
         db.rollback()
         raise ConflictError("Leave request was already reviewed")
 
-    db.commit()
+    if commit:
+        db.commit()
     db.refresh(leave)
     return _attach_reviewer_info(db, [leave])[0]

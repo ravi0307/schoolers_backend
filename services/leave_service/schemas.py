@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 class LeaveRequestCreate(BaseModel):
     requester_type: str  # 'Teacher' | 'Student' | 'Staff' | 'Pilot'
     requester_name: str
+    student_id: int | None = None  # verified child for Student requests
     from_date: date
     to_date: date
     reason: str | None = None
@@ -21,6 +22,7 @@ class LeaveRequestRead(BaseModel):
     school_id: int
     requester_type: str
     requester_name: str
+    student_id: int | None = None
     from_date: date
     to_date: date
     reason: str | None

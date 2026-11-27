@@ -1,12 +1,13 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.authz import is_school_admin
 from common.dependencies import require_role, CurrentUser
 from common.exceptions import ForbiddenError, NotFoundError
+from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 import repository as repo
 from schemas import (
     AttendanceMarkBulk, AttendanceRead, ClassAttendanceSummary,
@@ -21,6 +22,7 @@ def mark_attendance(
     payload: AttendanceMarkBulk,
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+    background_tasks: BackgroundTasks = None,
 ):
     # The class must belong to the caller's school; a teacher must additionally
     # be assigned to the class. Never trust the class/student ids in the body.
@@ -41,10 +43,39 @@ def mark_attendance(
             raise NotFoundError(f"Student {entry.student_id} is not in this class")
 
     marked_by = current_user.linked_person_id if current_user.role == "teacher" else None
-    return repo.mark_bulk(
+    result = repo.mark_bulk(
         db, payload.class_id, payload.date,
         [e.model_dump() for e in payload.entries], marked_by,
     )
+
+    # One notification per student per status. Re-marking a row with the same
+    # status is a no-op; changing Present -> Absent is a real correction and
+    # produces a distinct, idempotent record.
+    created = []
+    for entry in payload.entries:
+        created.extend(
+            notify_parents_for_student(
+                db,
+                entry.student_id,
+                category="attendance",
+                title=f"Attendance marked {entry.status.lower()}",
+                message=(
+                    f"Attendance for {payload.date.isoformat()} was recorded as "
+                    f"{entry.status}."
+                ),
+                source_module="attendance",
+                source_type="attendance",
+                source_event_key=(
+                    f"attendance:{entry.student_id}:{payload.date.isoformat()}:{entry.status}"
+                ),
+                priority="normal",
+                deep_link="/parent/attendance",
+            )
+        )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
+    return result
 
 
 @router.get("", response_model=list[AttendanceRead])

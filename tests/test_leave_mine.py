@@ -8,7 +8,9 @@ import sys
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
+from fastapi import BackgroundTasks
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -224,6 +226,267 @@ class LeaveMineTests(unittest.TestCase):
         )
         self.assertEqual(out.requester_name, "Rohan Kulkarni")
         self.assertIn(out.leave_id, [row.leave_id for row in self._mine("pilot", 25)])
+
+    def _add_namesake_child(self):
+        """A second 'Aarav Rao' linked to a different parent. Names are not ids."""
+        self.session.add_all([
+            Student(
+                student_id=105, school_id=1, class_id=5,
+                admission_no="ADM105", name="Aarav Rao",
+            ),
+            ParentStudent(parent_id=11, student_id=105, relationship_="Mother"),
+        ])
+        self.session.commit()
+
+    def _parent_user(self, parent_id):
+        return CurrentUser(user_id=30, role="parent", school_id=1, linked_person_id=parent_id)
+
+    def test_create_student_leave_persists_verified_child(self):
+        with patch.object(self.router, "notify_parents_for_student", return_value=[]):
+            out = self.router.create_leave_request(
+                payload=self._payload(
+                    requester_type="Student", requester_name="Aarav Rao", student_id=101
+                ),
+                db=self.session,
+                school_id=1,
+                current_user=self._parent_user(10),
+            )
+        self.assertEqual(out.student_id, 101)
+
+    def test_create_student_leave_rejects_another_parents_child(self):
+        self._add_namesake_child()
+        from common.exceptions import NotFoundError
+
+        with self.assertRaises(NotFoundError):
+            self.router.create_leave_request(
+                payload=self._payload(
+                    requester_type="Student", requester_name="Aarav Rao", student_id=105
+                ),
+                db=self.session,
+                school_id=1,
+                current_user=self._parent_user(10),
+            )
+
+    def test_create_student_leave_resolves_name_without_student_id(self):
+        with patch.object(self.router, "notify_parents_for_student", return_value=[]):
+            out = self.router.create_leave_request(
+                payload=self._payload(
+                    requester_type="Student", requester_name="Aarav Rao"
+                ),
+                db=self.session,
+                school_id=1,
+                current_user=self._parent_user(10),
+            )
+        self.assertEqual(out.student_id, 101)
+
+    def test_create_non_parent_student_leave_resolves_unique_name_without_id(self):
+        with patch.object(self.router, "notify_parents_for_student", return_value=[]):
+            out = self.router.create_leave_request(
+                payload=self._payload(
+                    requester_type="Student", requester_name="Anika Rao"
+                ),
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=31, role="teacher", school_id=1, linked_person_id=None
+                ),
+            )
+        self.assertEqual(out.student_id, 102)
+
+    def test_non_parent_student_leave_rejects_ambiguous_name(self):
+        self._add_namesake_child()
+        from common.exceptions import NotFoundError
+
+        with self.assertRaises(NotFoundError):
+            self.router.create_leave_request(
+                payload=self._payload(
+                    requester_type="Student", requester_name="Aarav Rao"
+                ),
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=31, role="teacher", school_id=1, linked_person_id=None
+                ),
+            )
+
+    def test_create_rejects_unlinked_parent_for_student_leave(self):
+        from common.exceptions import ForbiddenError
+
+        with self.assertRaises(ForbiddenError):
+            self.router.create_leave_request(
+                payload=self._payload(
+                    requester_type="Student", requester_name="Aarav Rao", student_id=101
+                ),
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=30, role="parent", school_id=1, linked_person_id=None
+                ),
+            )
+
+    def test_create_rolls_back_leave_when_notification_fails(self):
+        with patch.object(
+            self.router,
+            "notify_parents_for_student",
+            side_effect=RuntimeError("email down"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.router.create_leave_request(
+                    payload=self._payload(
+                        requester_type="Student",
+                        requester_name="Aarav Rao",
+                        student_id=101,
+                        reason="atomic-create",
+                    ),
+                    db=self.session,
+                    school_id=1,
+                    current_user=self._parent_user(10),
+                )
+        self.session.rollback()
+        self.assertEqual(
+            self.session.query(LeaveRequest)
+            .filter(LeaveRequest.reason == "atomic-create")
+            .count(),
+            0,
+        )
+
+    def test_approve_rolls_back_status_when_notification_fails(self):
+        leave = self.session.get(LeaveRequest, 1)
+        leave.student_id = 101
+        self.session.commit()
+        with patch.object(
+            self.router,
+            "notify_parents_for_student",
+            side_effect=RuntimeError("email down"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.router.approve(
+                    1,
+                    db=self.session,
+                    school_id=1,
+                    current_user=CurrentUser(
+                        user_id=99, role="admin", school_id=1, linked_person_id=None
+                    ),
+                )
+        self.session.rollback()
+        self.assertEqual(self.session.get(LeaveRequest, 1).status, "Pending")
+
+    def test_leave_history_uses_identity_not_name_for_new_rows(self):
+        self._add_namesake_child()
+        # Identity-based leave for the namesake child of parent 11.
+        self.session.add(LeaveRequest(
+            leave_id=7, school_id=1, requester_type="Student",
+            requester_name="Aarav Rao", student_id=105,
+            from_date=date(2026, 7, 1), to_date=date(2026, 7, 2), status="Pending",
+        ))
+        self.session.commit()
+        self.assertNotIn(
+            7, {row.leave_id for row in self._mine("parent", 10)},
+            "identity-based leave for another parent's child must not leak",
+        )
+        self.assertIn(7, {row.leave_id for row in self._mine("parent", 11)})
+
+    def test_leave_notification_targets_only_verified_child(self):
+        self._add_namesake_child()
+        leave = self.session.get(LeaveRequest, 1)  # legacy name-only row
+        # Legacy name-only rows stay visible but must not notify namesakes.
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request submitted", source_type="submitted",
+            )
+        notify.assert_not_called()
+
+        # A verified identity row notifies exactly that child, never the namesake.
+        leave.student_id = 101
+        self.session.commit()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request submitted", source_type="submitted",
+            )
+        notify.assert_called_once()
+        self.assertEqual(notify.call_args.args[1], 101)
+
+    def test_notify_leave_no_op_exits_return_empty_lists(self):
+        leave = self.session.get(LeaveRequest, 1)  # legacy name-only student row
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            result = self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request approved", source_type="approved",
+            )
+        self.assertEqual(result, [])
+        notify.assert_not_called()
+
+        leave.requester_type = "Pilot"  # non-student requester
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            result = self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request submitted", source_type="submitted",
+            )
+        self.assertEqual(result, [])
+        notify.assert_not_called()
+
+        leave.requester_type = "Student"
+        leave.student_id = 101
+        notifications = [object()]
+        with patch.object(
+            self.router, "notify_parents_for_student", return_value=notifications
+        ) as notify:
+            result = self.router._notify_leave(
+                self.session, None, 1, leave,
+                title="Leave request rejected", source_type="rejected",
+            )
+        self.assertIs(result, notifications)
+        notify.assert_called_once()
+
+    def test_create_non_student_leave_with_background_tasks_is_notification_no_op(self):
+        tasks = BackgroundTasks()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            out = self.router.create_leave_request(
+                payload=self._payload(requester_type="Pilot", reason="no-op-create"),
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=30, role="pilot", school_id=1, linked_person_id=25
+                ),
+                background_tasks=tasks,
+            )
+        self.assertEqual(out.reason, "no-op-create")
+        self.assertEqual(tasks.tasks, [])
+        notify.assert_not_called()
+
+    def test_approve_legacy_leave_with_background_tasks_is_notification_no_op(self):
+        tasks = BackgroundTasks()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            out = self.router.approve(
+                1,
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=99, role="admin", school_id=1, linked_person_id=None
+                ),
+                background_tasks=tasks,
+            )
+        self.assertEqual(out.status, "Approved")
+        self.assertEqual(tasks.tasks, [])
+        notify.assert_not_called()
+
+    def test_reject_legacy_leave_with_background_tasks_is_notification_no_op(self):
+        tasks = BackgroundTasks()
+        with patch.object(self.router, "notify_parents_for_student") as notify:
+            out = self.router.reject(
+                1,
+                db=self.session,
+                school_id=1,
+                current_user=CurrentUser(
+                    user_id=99, role="admin", school_id=1, linked_person_id=None
+                ),
+                background_tasks=tasks,
+            )
+        self.assertEqual(out.status, "Rejected")
+        self.assertEqual(tasks.tasks, [])
+        notify.assert_not_called()
 
     def _payload(self, **overrides):
         data = {
