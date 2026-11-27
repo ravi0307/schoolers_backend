@@ -614,12 +614,19 @@ class BarterTests(unittest.TestCase):
                 {"listing_id": offered.listing_id, "request_type": "exchange", "exchange_listing_id": other_offered.listing_id},
             )
 
-    def test_counteroffers_can_be_accepted_by_both_parties_with_latest_terms(self):
+    def test_counteroffers_are_accepted_only_by_requester_with_latest_terms(self):
         listing = self._listing(1)
         request = repo.create_request(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150})
         with self.assertRaises(ForbiddenError):
             repo.respond_request(self.db, SCHOOL_A, self.parent_b, request["request_id"], "accept")
         repo.counter_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], {"counter_price": 175})
+        # The seller cannot accept their own counteroffer before the buyer agrees.
+        with self.assertRaises(ForbiddenError):
+            repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        self.assertEqual(
+            self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one().status,
+            "countered",
+        )
         accepted = repo.respond_request(self.db, SCHOOL_A, self.parent_b, request["request_id"], "accept")
         self.assertEqual(accepted["status"], "accepted")
         transaction = self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one()
@@ -628,7 +635,9 @@ class BarterTests(unittest.TestCase):
         self._listing(2, seller=11, seller_name="Parent B", title="Second item")
         second = repo.create_request(self.db, SCHOOL_A, self.parent_d, {"listing_id": 2, "offered_price": 120})
         repo.counter_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], {"counter_price": 190})
-        repo.respond_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], "accept")
+        with self.assertRaises(ForbiddenError):
+            repo.respond_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], "accept")
+        repo.respond_request(self.db, SCHOOL_A, self.parent_d, second["request_id"], "accept")
         second_transaction = self.db.query(BarterTransaction).filter_by(request_id=second["request_id"]).one()
         self.assertEqual(float(second_transaction.final_price), 190)
 
@@ -1030,6 +1039,76 @@ class BarterTests(unittest.TestCase):
         retry = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
         self.assertEqual(retry["completed_at"], completed_at)
         self.assertEqual(retry["buyer_confirmed_at"], buyer_at)
+
+    # ------------------------------------------------------------------
+    # CodeRabbit review regressions (third round)
+    # ------------------------------------------------------------------
+    def test_single_unrelated_namesake_cannot_claim_legacy_listing(self):
+        listing = self._listing(1, seller=None, seller_name="Parent A")
+        self.db.add_all([
+            Parent(
+                parent_id=106, school_id=SCHOOL_A, name="Parent A",
+                phone="906", email="namesake@example.com",
+            ),
+            User(
+                user_id=16, school_id=SCHOOL_A, role="parent", username="parenta3",
+                password_hash="x", linked_person_id=106,
+            ),
+        ])
+        self.db.commit()
+        namesake = CurrentUser(
+            user_id=16, role="parent", school_id=SCHOOL_A, linked_person_id=106
+        )
+        with self.assertRaises(ConflictError):
+            repo.create_request(
+                self.db, SCHOOL_A, namesake,
+                {"listing_id": listing.listing_id, "offered_price": 100},
+            )
+        with self.assertRaises(ConflictError):
+            repo.create_inquiry(
+                self.db, SCHOOL_A, namesake,
+                {"listing_id": listing.listing_id, "body": "Private"},
+            )
+        self.assertEqual(self.db.query(BarterRequest).count(), 0)
+        self.assertEqual(self.db.query(BarterInquiry).count(), 0)
+
+    def test_numeric_12_2_price_range_is_enforced_everywhere(self):
+        huge = "10000000000"
+        self.assertIsNone(_parse_price_amount(huge))
+        self.assertIsNone(_parse_price_amount(10000000000))
+        self.assertEqual(_parse_price_amount("9999999999.99"), 9999999999.99)
+        with self.assertRaises(ValidationError):
+            BarterCreate(
+                title="Huge", listing_type="sale", status="draft",
+                condition="good", price_amount=10000000000,
+            )
+        with self.assertRaises(ValidationError):
+            BarterUpdate.model_validate({"price_amount": 10000000000})
+        self.assertIsNone(normalize_legacy_create_payload({
+            "title": "Huge legacy", "price": huge, "listed_by": "Parent A",
+            "status": "draft",
+        })["price_amount"])
+        with self.assertRaises(AppError):
+            repo.create_listing(
+                self.db, SCHOOL_A, self.parent_a,
+                self._payload(status="draft", price_amount=10000000000),
+            )
+
+        draft = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a, self._payload(status="draft")
+        )
+        with self.assertRaises(AppError):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, draft["listing_id"],
+                {"price_amount": 10000000000},
+            )
+        row = self.db.query(BarterListing).filter_by(listing_id=draft["listing_id"]).one()
+        row.price_amount = 10000000000
+        self.db.commit()
+        with self.assertRaises(AppError):
+            repo.set_listing_status(
+                self.db, SCHOOL_A, self.parent_a, draft["listing_id"], "active"
+            )
 
 
 if __name__ == "__main__":

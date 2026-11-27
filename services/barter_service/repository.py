@@ -30,9 +30,13 @@ from common.models import (
 from common.parent_notifications import resolve_parent_user
 from common.storage import ALLOWED_IMAGE_TYPES, resolve_upload_path, save_media
 try:  # the service runs with its own directory on PYTHONPATH
-    from schemas import CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES
+    from schemas import (
+        CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES, _price_in_range,
+    )
 except ModuleNotFoundError:  # imported from the repository root by tests
-    from services.barter_service.schemas import CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES
+    from services.barter_service.schemas import (
+        CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES, _price_in_range,
+    )
 
 PAGE_SIZE_CAP = 100
 
@@ -134,27 +138,17 @@ def _owned_listing(db: Session, school_id: int, current_user, listing_id: int):
 
 
 def _owner_user_id(db: Session, school_id: int, listing: BarterListing) -> int:
+    """Return the verified seller id, or refuse to route private traffic.
+
+    A legacy listing with no ``seller_user_id`` has no authoritative owner:
+    display names are not unique and the named parent may have left or
+    changed their name. Routing a request or private inquiry by name would
+    hand one family's messages to an unrelated namesake, so those operations
+    stay unavailable until the listing is recreated with a verified seller.
+    """
     if listing.seller_user_id is not None:
         return listing.seller_user_id
-    # Legacy fallback: resolve by the recorded display name in this school only.
-    # A display name is not unique, so never guess when more than one parent
-    # matches — that would route a private inquiry to the wrong family.
-    candidates = (
-        db.query(User.user_id)
-        .join(Parent, Parent.parent_id == User.linked_person_id)
-        .filter(
-            User.school_id == school_id,
-            User.role == "parent",
-            Parent.school_id == school_id,
-            Parent.name == listing.listed_by,
-        )
-        .all()
-    )
-    if len(candidates) == 1:
-        return candidates[0][0]
-    if candidates:
-        raise ConflictError("Listing owner is ambiguous; ask the seller to recreate the listing")
-    raise ForbiddenError("Listing owner is no longer available")
+    raise ConflictError("Listing owner is not verified; ask the seller to recreate the listing")
 
 
 def _images_for(db: Session, school_id: int, listing_id: int) -> list[dict]:
@@ -214,6 +208,11 @@ def _price_string(listing_type: str, amount) -> str:
     if listing_type == "exchange":
         return "Exchange"
     return f"₹{amount:g}" if amount is not None else "₹0"
+
+
+def _valid_price(amount) -> bool:
+    """Guard the NUMERIC(12, 2) column from direct repository callers too."""
+    return amount is None or _price_in_range(amount)
 
 
 def _listing_dict(
@@ -462,8 +461,8 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
         raise AppError("Unknown category")
     if condition is not None and condition not in CONDITIONS:
         raise AppError("Unknown condition")
-    if listing_type == "sale" and amount is not None and amount < 0:
-        raise AppError("A sale listing needs a non-negative asking price")
+    if listing_type == "sale" and not _valid_price(amount):
+        raise AppError("Asking price must be between 0 and 9999999999.99")
     if status == "active":
         if not condition:
             raise AppError("Item condition is required for a published listing")
@@ -520,8 +519,8 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     if "listing_type" in data:
         listing.listing_type = data["listing_type"]
     if "price_amount" in data:
-        if data["price_amount"] is not None and data["price_amount"] < 0:
-            raise AppError("A sale listing needs a non-negative asking price")
+        if not _valid_price(data["price_amount"]):
+            raise AppError("Asking price must be between 0 and 9999999999.99")
         listing.price_amount = data["price_amount"]
         if listing.listing_type == "sale":
             listing.price = _price_string("sale", data["price_amount"])
@@ -534,10 +533,8 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     if listing.status == "active":
         if not listing.condition:
             raise AppError("Item condition is required")
-        if listing.listing_type == "sale" and (
-            listing.price_amount is None or listing.price_amount < 0
-        ):
-            raise AppError("A non-negative asking price is required for a sale listing")
+        if listing.listing_type == "sale" and not _valid_price(listing.price_amount):
+            raise AppError("A price between 0 and 9999999999.99 is required for a sale listing")
         if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
 
@@ -637,10 +634,8 @@ def set_listing_status(db: Session, school_id: int, current_user, listing_id: in
     if status == "active":
         if not listing.condition:
             raise AppError("Item condition is required before publishing")
-        if listing.listing_type == "sale" and (
-            listing.price_amount is None or listing.price_amount < 0
-        ):
-            raise AppError("A non-negative asking price is required before publishing")
+        if listing.listing_type == "sale" and not _valid_price(listing.price_amount):
+            raise AppError("A price between 0 and 9999999999.99 is required before publishing")
         if listing.listing_type == "exchange" and not (listing.exchange_item or listing.exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
         # Reopening cancels any deal that had reserved this item or that used it
@@ -945,12 +940,16 @@ def respond_request(db: Session, school_id: int, current_user, request_id: int, 
     owner = row.owner_user_id == current_user.user_id
     requester = row.requester_user_id == current_user.user_id
     if action == "accept":
-        # The seller accepts a pending offer; the requester accepts a
-        # counteroffer. Both paths use the same endpoint and the latest terms.
-        if not (owner or requester):
-            raise ForbiddenError("Only a party to this request can accept it")
-        if requester and (not owner and row.status != "countered"):
-            raise ForbiddenError("Only the listing owner can accept a pending request")
+        # A pending request is the buyer's offer for the seller to accept. A
+        # countered request is the seller's offer, so only the requester may
+        # agree to it — otherwise the seller could counter and immediately
+        # accept their own terms before the buyer ever sees them.
+        if row.status == "countered":
+            if not requester:
+                raise ForbiddenError("Only the requester can accept a counteroffer")
+        elif row.status == "pending":
+            if not owner:
+                raise ForbiddenError("Only the listing owner can accept a pending request")
     elif action in ("reject", "counter") and not owner:
         raise ForbiddenError("Only the listing owner can do that")
     elif action == "withdraw" and not requester:

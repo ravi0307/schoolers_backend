@@ -36,7 +36,7 @@ UPDATE schoolers.barter_listings
 -- Derive a sortable price from the legacy display string. Currency prefixes
 -- are removed separately so "Rs. 1,200.00" becomes 1200.00 (not .1200.00),
 -- and only validated numeric amounts are cast.
-WITH normalized_prices AS (
+WITH cleaned_prices AS (
     SELECT listing_id,
            regexp_replace(
                regexp_replace(
@@ -48,12 +48,18 @@ WITH normalized_prices AS (
       FROM schoolers.barter_listings
      WHERE price_amount IS NULL
        AND price IS NOT NULL
+), valid_prices AS (
+    SELECT listing_id, amount_text::numeric AS amount
+      FROM cleaned_prices
+     WHERE amount_text ~ '^[0-9]+(\.[0-9]{1,2})?$'
 )
 UPDATE schoolers.barter_listings AS listing
-   SET price_amount = normalized_prices.amount_text::numeric
-  FROM normalized_prices
- WHERE listing.listing_id = normalized_prices.listing_id
-   AND normalized_prices.amount_text ~ '^[0-9]+(\.[0-9]{1,2})?$';
+   SET price_amount = valid_prices.amount
+  FROM valid_prices
+ WHERE listing.listing_id = valid_prices.listing_id
+   -- NUMERIC(12, 2) holds at most ten integer digits. Larger legacy values
+   -- stay unset instead of aborting the whole backfill with an overflow.
+   AND valid_prices.amount <= 9999999999.99;
 
 DO $$
 BEGIN
@@ -267,8 +273,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted_offer
     WHERE status = 'accepted' AND exchange_listing_id IS NOT NULL;
 
 -- One active request per buyer and listing, including pending and countered
--- rows. Keep the newest duplicate and retain older rows as rejected history so
--- an existing database can install the unique index without losing records.
+-- rows. An accepted row always wins, even when a pending duplicate has a
+-- higher id; otherwise keep the newest row and reject the rest so an existing
+-- database can install the unique index without losing records.
 UPDATE schoolers.barter_requests AS duplicate
    SET status = 'rejected', updated_at = now()
  WHERE duplicate.status IN ('pending', 'countered')
@@ -279,7 +286,10 @@ UPDATE schoolers.barter_requests AS duplicate
           AND keeper.listing_id = duplicate.listing_id
           AND keeper.requester_user_id IS NOT DISTINCT FROM duplicate.requester_user_id
           AND keeper.status IN ('pending', 'countered', 'accepted')
-          AND keeper.request_id > duplicate.request_id
+          AND (
+              keeper.status = 'accepted'
+              OR keeper.request_id > duplicate.request_id
+          )
    );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_active

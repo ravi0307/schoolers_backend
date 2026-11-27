@@ -597,13 +597,16 @@ class BackendContractTests(unittest.TestCase):
         for path in ("db-migration-parent-barter.sql", "db-migrations.sql"):
             migration = (ROOT / path).read_text(encoding="utf-8")
             for fragment in (
-                "WITH normalized_prices AS (",
+                "WITH cleaned_prices AS (",
                 "amount_text ~ '^[0-9]+(\\.[0-9]{1,2})?$'",
+                "valid_prices.amount <= 9999999999.99",
                 "ALTER COLUMN requester_user_id DROP NOT NULL",
                 "ALTER COLUMN buyer_id DROP NOT NULL",
                 "ALTER COLUMN reporter_user_id DROP NOT NULL",
                 "idx_barter_requests_one_active",
                 "status IN ('pending', 'countered', 'accepted')",
+                "keeper.status = 'accepted'",
+                "OR keeper.request_id > duplicate.request_id",
             ):
                 with self.subTest(migration=path, fragment=fragment):
                     self.assertIn(fragment, migration)
@@ -642,6 +645,26 @@ class BackendContractTests(unittest.TestCase):
         )
         self.assertIn("if student_id is not None", repository)
         self.assertNotIn(") if student_id else None", repository)
+
+    def test_barter_third_round_review_contract(self):
+        """Price range, counteroffer acceptance and verified-seller guards."""
+        schemas = (ROOT / "services" / "barter_service" / "schemas.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('MAX_PRICE_AMOUNT = Decimal("9999999999.99")', schemas)
+        self.assertIn("def _price_in_range", schemas)
+
+        repository = (ROOT / "services" / "barter_service" / "repository.py").read_text(
+            encoding="utf-8"
+        )
+        owner_fn = repository.split("def _owner_user_id(", 1)[1].split("\ndef ", 1)[0]
+        self.assertNotIn("Parent.name == listing.listed_by", owner_fn)
+        self.assertIn("Listing owner is not verified", owner_fn)
+
+        accept = repository.split('if action == "accept":', 1)[1].split("elif action in", 1)[0]
+        self.assertIn('row.status == "countered"', accept)
+        self.assertIn("Only the requester can accept a counteroffer", accept)
+        self.assertIn("Only the listing owner can accept a pending request", accept)
 
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""

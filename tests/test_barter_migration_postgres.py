@@ -1,0 +1,156 @@
+"""PostgreSQL regression tests for the barter migration backfills.
+
+The rest of the suite uses in-memory SQLite, which silently accepts values
+that ``NUMERIC(12, 2)`` rejects and has no partial-index DDL. These tests run
+the exact statements from the shipped migration files against a throwaway
+schema so the two edge cases CodeRabbit found are verified on Postgres.
+
+Skipped when psql or a local Postgres instance is unavailable.
+"""
+import os
+import shutil
+import subprocess
+import unittest
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DSN = os.environ.get(
+    "SCHOOLERS_TEST_DATABASE_URL",
+    "postgresql://ravi:ravi@localhost:5432/schoolersdb",
+)
+
+
+def _statement(sql: str, marker: str) -> str:
+    """Return one complete statement starting at ``marker``."""
+    start = sql.index(marker)
+    end = sql.index(";", start) + 1
+    return sql[start:end]
+
+
+def _price_backfill(sql: str) -> str:
+    """The legacy price CTE/UPDATE, taken verbatim from a migration file."""
+    return _statement(sql, "WITH cleaned_prices AS (")
+
+
+def _request_cleanup(sql: str) -> str:
+    """The duplicate-request UPDATE, taken verbatim from a migration file."""
+    return _statement(sql, "UPDATE schoolers.barter_requests AS duplicate")
+
+
+def _active_index(sql: str) -> str:
+    return _statement(sql, "CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_active")
+
+
+class BarterPostgresMigrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("psql"):
+            raise unittest.SkipTest("psql is not installed")
+        probe = subprocess.run(
+            ["psql", DSN, "-At", "-c", "SELECT 1"],
+            capture_output=True, text=True,
+        )
+        if probe.returncode != 0:
+            raise unittest.SkipTest("local Postgres is not reachable")
+        cls.schema = "barter_mig_" + uuid.uuid4().hex[:8]
+        cls._run(f"CREATE SCHEMA {cls.schema}")
+        cls._run(f"""
+            CREATE TABLE {cls.schema}.barter_listings (
+                listing_id SERIAL PRIMARY KEY,
+                price VARCHAR(60),
+                price_amount NUMERIC(12, 2)
+            );
+            CREATE TABLE {cls.schema}.barter_requests (
+                request_id SERIAL PRIMARY KEY,
+                school_id INTEGER,
+                listing_id INTEGER,
+                requester_user_id INTEGER,
+                status VARCHAR(12),
+                updated_at TIMESTAMP
+            );
+        """)
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "schema"):
+            cls._run(f"DROP SCHEMA IF EXISTS {cls.schema} CASCADE")
+
+    @classmethod
+    def _run(cls, sql: str) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            ["psql", DSN, "-v", "ON_ERROR_STOP=1", "-At", "-F", "|", "-c", sql],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            raise AssertionError(f"psql failed: {result.stderr.strip()}")
+        return result
+
+    def setUp(self):
+        self.migrations = {
+            path: (ROOT / path).read_text(encoding="utf-8")
+            for path in ("db-migration-parent-barter.sql", "db-migrations.sql")
+        }
+
+    def _reset(self):
+        self._run(
+            f"TRUNCATE {self.schema}.barter_listings, {self.schema}.barter_requests "
+            "RESTART IDENTITY"
+        )
+        self._run(f"DROP INDEX IF EXISTS {self.schema}.idx_barter_requests_one_active")
+
+    def _local(self, statement: str) -> str:
+        return statement.replace("schoolers.", f"{self.schema}.")
+
+    def test_out_of_range_legacy_price_is_left_unset(self):
+        for path, migration in self.migrations.items():
+            with self.subTest(migration=path):
+                self._reset()
+                self._run(f"""
+                    INSERT INTO {self.schema}.barter_listings (listing_id, price) VALUES
+                        (1, 'Rs. 1,200.00'),
+                        (2, '10000000000'),
+                        (3, '9999999999.99'),
+                        (4, '.1200.00'),
+                        (5, 'Free');
+                """)
+                self._run(self._local(_price_backfill(migration)))
+                rows = self._run(f"""
+                    SELECT listing_id || '|' || COALESCE(price_amount::text, 'NULL')
+                      FROM {self.schema}.barter_listings
+                     ORDER BY listing_id;
+                """).stdout.strip().splitlines()
+                self.assertEqual(rows, [
+                    "1|1200.00", "2|NULL", "3|9999999999.99", "4|NULL", "5|NULL",
+                ])
+
+    def test_accepted_request_wins_over_higher_id_duplicate(self):
+        for path, migration in self.migrations.items():
+            with self.subTest(migration=path):
+                self._reset()
+                self._run(f"""
+                    INSERT INTO {self.schema}.barter_requests
+                        (request_id, school_id, listing_id, requester_user_id, status)
+                    VALUES
+                        (10, 1, 1, 5, 'accepted'),
+                        (11, 1, 1, 5, 'pending'),
+                        (12, 1, 1, 5, 'countered'),
+                        (20, 1, 2, 6, 'pending'),
+                        (21, 1, 2, 6, 'countered');
+                """)
+                self._run(self._local(_request_cleanup(migration)))
+                rows = self._run(f"""
+                    SELECT request_id || '|' || status
+                      FROM {self.schema}.barter_requests
+                     ORDER BY request_id;
+                """).stdout.strip().splitlines()
+                self.assertEqual(rows, [
+                    "10|accepted", "11|rejected", "12|rejected",
+                    "20|rejected", "21|countered",
+                ])
+                # The cleanup must leave a state the unique index can accept.
+                self._run(self._local(_active_index(migration)))
+
+
+if __name__ == "__main__":
+    unittest.main()

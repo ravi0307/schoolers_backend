@@ -2,6 +2,7 @@
 import re
 
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -34,25 +35,41 @@ class _DictModel(BaseModel):
 _PRICE_PREFIX_RE = re.compile(r"^\s*(?:₹|rs\.?|inr|\$)\s*", re.IGNORECASE)
 _VALID_AMOUNT_RE = re.compile(r"^\d+(?:\.\d{1,2})?$")
 
+# price_amount is NUMERIC(12, 2) in Postgres: ten integer digits plus two
+# decimals. Anything larger would abort the migration backfill on assignment.
+MAX_PRICE_AMOUNT = Decimal("9999999999.99")
+
+
+def _price_in_range(value) -> bool:
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return False
+    return amount.is_finite() and 0 <= amount <= MAX_PRICE_AMOUNT
+
 
 def _parse_price_amount(value) -> float | None:
     """Parse a legacy display price without coercing malformed text.
 
     Currency prefixes and thousands separators are stripped before the value
-    is validated, so ``Rs. 1,200.00`` yields 1200.0 while ``.1200.00`` and
-    other unusable legacy strings remain unset instead of becoming a weird
-    sortable number.
+    is validated, so ``Rs. 1,200.00`` yields 1200.0 while ``.1200.00`` stays
+    unset. Values outside the NUMERIC(12, 2) target range are also left unset
+    instead of producing a sortable number that the database cannot store.
     """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return float(value) if value >= 0 else None
+        if not _price_in_range(value):
+            return None
+        return float(value)
     if not isinstance(value, str):
         return None
     cleaned = _PRICE_PREFIX_RE.sub("", value.strip()).replace(",", "").replace(" ", "")
-    if _VALID_AMOUNT_RE.fullmatch(cleaned):
-        return float(cleaned)
-    return None
+    if not _VALID_AMOUNT_RE.fullmatch(cleaned):
+        return None
+    if not _price_in_range(cleaned):
+        return None
+    return float(cleaned)
 
 
 class BarterCreate(BaseModel):
@@ -101,6 +118,13 @@ class BarterCreate(BaseModel):
             raise ValueError("a listing can have at most 8 images")
         if len(set(value)) != len(value):
             raise ValueError("duplicate image ids are not allowed")
+        return value
+
+    @field_validator("price_amount")
+    @classmethod
+    def _price_range(cls, value):
+        if value is not None and not _price_in_range(value):
+            raise ValueError("price is outside the supported range")
         return value
 
     @model_validator(mode="after")
@@ -185,6 +209,13 @@ class BarterUpdate(BaseModel):
     availability_notes: str | None = None
     expires_at: datetime | None = None
     image_ids: list[int] | None = None
+
+    @field_validator("price_amount")
+    @classmethod
+    def _price_range(cls, value):
+        if value is not None and not _price_in_range(value):
+            raise ValueError("price is outside the supported range")
+        return value
 
     @model_validator(mode="before")
     @classmethod
