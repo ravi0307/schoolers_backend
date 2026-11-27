@@ -22,7 +22,12 @@ from schemas import (
     CounterUpdate, FavouriteRead, ImageRead, InquiryCreate, InquiryRead,
     InquiryReply, ListingStatusUpdate, ReportCreate, RequestCreate,
     TransactionList, TransactionRead,
+    normalize_legacy_create_payload, normalize_legacy_update_payload,
 )
+try:  # the service runs with its own directory on PYTHONPATH
+    from uploads import read_upload_limited
+except ModuleNotFoundError:  # imported from the repository root by tests
+    from services.barter_service.uploads import read_upload_limited
 
 router = APIRouter(prefix="/barter", tags=["barter"])
 
@@ -270,13 +275,19 @@ async def upload_images(
     school_id, user = parent_scope
     if len(files) > 8:
         raise AppError("At most 8 images can be uploaded at once")
-    uploads = []
+    created = []
     for upload in files:
-        uploads.append({
-            "data": await upload.read(),
-            "content_type": upload.content_type or "",
-        })
-    return repo.save_images(db, school_id, user, uploads)
+        content_type = upload.content_type or ""
+        if not content_type.startswith("image/"):
+            raise AppError("Only image files can be uploaded")
+        # Read, validate and persist one file at a time so eight large uploads
+        # never sit in memory together.
+        data = await read_upload_limited(upload)
+        created.extend(repo.save_images(
+            db, school_id, user,
+            [{"data": data, "content_type": content_type}],
+        ))
+    return created
 
 
 @router.get("/images/{image_id}")
@@ -285,8 +296,8 @@ def serve_image(
     db: Session = Depends(get_db),
     parent_scope=Depends(_parent_scope),
 ):
-    school_id, _user = parent_scope
-    path, filename = repo.image_path(db, school_id, image_id)
+    school_id, user = parent_scope
+    path, filename = repo.image_path(db, school_id, user, image_id)
     return FileResponse(path, media_type=media_type_for_filename(filename))
 
 
@@ -401,7 +412,7 @@ def legacy_create_listing(
     parent_scope=Depends(_parent_scope),
 ):
     school_id, user = parent_scope
-    data = BarterCreate.model_validate(payload).model_dump()
+    data = normalize_legacy_create_payload(payload)
     return repo.create_listing(db, school_id, user, data)
 
 
@@ -413,7 +424,7 @@ def legacy_update_listing(
     parent_scope=Depends(_parent_scope),
 ):
     school_id, user = parent_scope
-    data = BarterUpdate.model_validate(payload).model_dump(exclude_unset=True)
+    data = normalize_legacy_update_payload(payload)
     return repo.update_listing(db, school_id, user, listing_id, data)
 
 

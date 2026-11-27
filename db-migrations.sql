@@ -1572,6 +1572,13 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_images (
 CREATE INDEX IF NOT EXISTS idx_barter_images_school_listing
     ON schoolers.barter_images (school_id, listing_id);
 
+-- Earlier uploads stored a filename in file_url although serve_image accepts
+-- only numeric image ids. Repair those rows in place; the condition is false
+-- once every row already points at its own id.
+UPDATE schoolers.barter_images
+    SET file_url = '/api/v1/barter/images/' || image_id::text
+    WHERE file_url IS DISTINCT FROM '/api/v1/barter/images/' || image_id::text;
+
 -- ---------------------------------------------------------------------------
 -- 6. Listing-specific parent inquiries and moderation reports
 -- ---------------------------------------------------------------------------
@@ -1617,3 +1624,8 @@ CREATE TABLE IF NOT EXISTS schoolers.barter_reports (
 -- so concurrent accepts cannot both win a race.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted
     ON schoolers.barter_requests (listing_id) WHERE status = 'accepted';
+
+-- The offered side of an exchange must not be promised in two deals either.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted_offer
+    ON schoolers.barter_requests (exchange_listing_id)
+    WHERE status = 'accepted' AND exchange_listing_id IS NOT NULL;

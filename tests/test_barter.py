@@ -6,13 +6,17 @@ Postgres. Covers marketplace retrieval and filters, ownership, request state
 machine, transactions, favourites, images, inquiries and cross-school isolation
 (the marketplace's most important rule).
 """
+import asyncio
 import unittest
 from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from common.config import settings
 from common.dependencies import CurrentUser
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 from common.models import (
@@ -20,6 +24,8 @@ from common.models import (
     BarterReport, BarterRequest, BarterTransaction, Parent, School, User,
 )
 import services.barter_service.repository as repo
+from services.barter_service.schemas import normalize_legacy_create_payload
+from services.barter_service.uploads import declared_upload_size, read_upload_limited
 
 TABLES = [
     "schools", "users", "parents", "barter_listings", "barter_requests",
@@ -30,6 +36,22 @@ TABLES = [
 SCHOOL_A = 1
 SCHOOL_B = 2
 NOW = datetime(2026, 11, 27, 10, 0, 0)
+
+
+class FakeUpload:
+    """Minimal UploadFile shape for the bounded-read helper tests."""
+
+    def __init__(self, chunks, *, size=None, content_length=None):
+        self.chunks = list(chunks)
+        self.size = size
+        self.headers = {}
+        if content_length is not None:
+            self.headers["content-length"] = str(content_length)
+        self.read_sizes = []
+
+    async def read(self, size=-1):
+        self.read_sizes.append(size)
+        return self.chunks.pop(0) if self.chunks else b""
 
 
 class BarterTests(unittest.TestCase):
@@ -100,6 +122,7 @@ class BarterTests(unittest.TestCase):
             listed_by=seller_name, title=title, price="Free" if listing_type == "free" else f"₹{price_amount}",
             price_amount=None if listing_type in ("free", "exchange") else price_amount,
             listing_type=listing_type, category=category, condition=condition,
+            exchange_item="Expected book" if listing_type == "exchange" else None,
             status=status, is_active=is_active,
             created_at=created_at or NOW - timedelta(days=listing_id),
             expires_at=expires_at,
@@ -436,7 +459,7 @@ class BarterTests(unittest.TestCase):
         self.db.add(image)
         self.db.commit()
         with self.assertRaises(NotFoundError):
-            repo.image_path(self.db, SCHOOL_A, image.image_id)
+            repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
 
     # ------------------------------------------------------------------
     # Inquiries and reports
@@ -481,6 +504,281 @@ class BarterTests(unittest.TestCase):
                 self.db, SCHOOL_A, self.parent_b,
                 {"listing_id": cross.listing_id, "reason": "prohibited"},
             )
+
+    # ------------------------------------------------------------------
+    # PR #97 review regressions
+    # ------------------------------------------------------------------
+    def test_saved_image_url_uses_numeric_serving_id(self):
+        with patch.object(repo, "save_media", return_value="image_review.png"):
+            created = repo.save_images(
+                self.db, SCHOOL_A, self.parent_a,
+                [{"data": b"png", "content_type": "image/png"}],
+            )
+        expected = f"/api/v1/barter/images/{created[0]['image_id']}"
+        self.assertEqual(created[0]["file_url"], expected)
+        row = self.db.query(BarterImage).filter_by(image_id=created[0]["image_id"]).one()
+        self.assertEqual(row.file_url, expected)
+        self.assertEqual(row.file_name, "image_review.png")
+
+    def test_image_access_requires_public_listing_and_active_parent(self):
+        listing = self._listing(1)
+        image = BarterImage(
+            school_id=SCHOOL_A, uploader_user_id=10, listing_id=listing.listing_id,
+            file_name="image_a.png", file_url="/api/v1/barter/images/1", is_active=True,
+        )
+        self.db.add(image)
+        self.db.commit()
+        with patch.object(repo, "resolve_upload_path", return_value=Path("image_a.png")):
+            path, filename = repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
+            self.assertEqual(filename, "image_a.png")
+            self.assertEqual(path, Path("image_a.png"))
+
+            # The uploader may preview its own unattached photo.
+            image.listing_id = None
+            self.db.commit()
+            repo.image_path(self.db, SCHOOL_A, self.parent_a, image.image_id)
+            with self.assertRaises(NotFoundError):
+                repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
+
+            # A draft listing is not publishable to other parents.
+            image.listing_id = listing.listing_id
+            listing.status = "draft"
+            self.db.commit()
+            with self.assertRaises(NotFoundError):
+                repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
+
+            # An unexpired token is not enough after deactivation.
+            self.db.query(User).filter_by(user_id=11).one().is_active = False
+            self.db.commit()
+            with self.assertRaises(ForbiddenError):
+                repo.image_path(self.db, SCHOOL_A, self.parent_b, image.image_id)
+
+    def test_exchange_accept_reserves_both_listings_and_rejects_competitors(self):
+        target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        offered = self._listing(2, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        other_offered = self._listing(3, listing_type="exchange", seller=13, seller_name="Parent D", price_amount=None)
+        first = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": offered.listing_id},
+        )
+        competing = repo.create_request(
+            self.db, SCHOOL_A, self.parent_d,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": other_offered.listing_id},
+        )
+        targeting_offered = repo.create_request(
+            self.db, SCHOOL_A, self.parent_a,
+            {"listing_id": offered.listing_id, "request_type": "exchange", "exchange_listing_id": target.listing_id},
+        )
+        accepted = repo.respond_request(self.db, SCHOOL_A, self.parent_a, first["request_id"], "accept")
+        self.assertEqual(accepted["status"], "accepted")
+
+        for listing_id in (target.listing_id, offered.listing_id):
+            row = self.db.query(BarterListing).filter_by(listing_id=listing_id).one()
+            self.assertEqual(row.status, "reserved")
+            self.assertFalse(row.is_active)
+        statuses = {
+            row.request_id: row.status
+            for row in self.db.query(BarterRequest).filter(
+                BarterRequest.request_id.in_([
+                    first["request_id"], competing["request_id"], targeting_offered["request_id"],
+                ])
+            ).all()
+        }
+        self.assertEqual(statuses[first["request_id"]], "accepted")
+        self.assertEqual(statuses[competing["request_id"]], "rejected")
+        self.assertEqual(statuses[targeting_offered["request_id"]], "rejected")
+        self.assertEqual(self.db.query(BarterTransaction).filter_by(listing_id=target.listing_id).count(), 1)
+
+        with self.assertRaises(NotFoundError):
+            repo.create_request(
+                self.db, SCHOOL_A, self.parent_d,
+                {"listing_id": offered.listing_id, "request_type": "exchange", "exchange_listing_id": other_offered.listing_id},
+            )
+
+    def test_counteroffers_can_be_accepted_by_both_parties_with_latest_terms(self):
+        listing = self._listing(1)
+        request = repo.create_request(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150})
+        with self.assertRaises(ForbiddenError):
+            repo.respond_request(self.db, SCHOOL_A, self.parent_b, request["request_id"], "accept")
+        repo.counter_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], {"counter_price": 175})
+        accepted = repo.respond_request(self.db, SCHOOL_A, self.parent_b, request["request_id"], "accept")
+        self.assertEqual(accepted["status"], "accepted")
+        transaction = self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one()
+        self.assertEqual(float(transaction.final_price), 175)
+
+        self._listing(2, seller=11, seller_name="Parent B", title="Second item")
+        second = repo.create_request(self.db, SCHOOL_A, self.parent_d, {"listing_id": 2, "offered_price": 120})
+        repo.counter_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], {"counter_price": 190})
+        repo.respond_request(self.db, SCHOOL_A, self.parent_b, second["request_id"], "accept")
+        second_transaction = self.db.query(BarterTransaction).filter_by(request_id=second["request_id"]).one()
+        self.assertEqual(float(second_transaction.final_price), 190)
+
+    def test_reopening_reserved_listing_cancels_deal_and_releases_both_items(self):
+        target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        offered = self._listing(2, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": offered.listing_id},
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        transaction = self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one()
+
+        reopened = repo.set_listing_status(self.db, SCHOOL_A, self.parent_a, target.listing_id, "active")
+        self.assertEqual(reopened["status"], "active")
+        self.assertTrue(
+            self.db.query(BarterListing).filter_by(listing_id=target.listing_id).one().is_active
+        )
+        self.assertEqual(
+            self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one().status,
+            "withdrawn",
+        )
+        for listing_id in (target.listing_id, offered.listing_id):
+            released = self.db.query(BarterListing).filter_by(listing_id=listing_id).one()
+            self.assertEqual(released.status, "active")
+            self.assertTrue(released.is_active)
+        self.db.refresh(transaction)
+        self.assertEqual(transaction.status, "cancelled")
+
+        # The released item can be reserved by a new deal. Parent B owns the
+        # offered item and its previous request was cancelled.
+        replacement = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": offered.listing_id},
+        )
+        self.assertEqual(
+            repo.respond_request(self.db, SCHOOL_A, self.parent_a, replacement["request_id"], "accept")["status"],
+            "accepted",
+        )
+
+    def test_second_confirmation_sees_first_confirmation_after_refresh(self):
+        self._listing(1)
+        request = repo.create_request(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150})
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        transaction_id = self.db.query(BarterTransaction).filter_by(request_id=request["request_id"]).one().transaction_id
+
+        # Load a stale snapshot into this session, then commit the buyer's
+        # confirmation from another session before the seller confirms.
+        stale = self.db.query(BarterTransaction).filter_by(transaction_id=transaction_id).one()
+        self.assertIsNone(stale.buyer_confirmed_at)
+        other = self.Session()
+        try:
+            other_transaction = other.query(BarterTransaction).filter_by(transaction_id=transaction_id).one()
+            other_transaction.buyer_confirmed_at = datetime.utcnow()
+            other.commit()
+        finally:
+            other.close()
+
+        completed = repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
+        self.assertEqual(completed["status"], "completed")
+        self.db.refresh(stale)
+        self.assertIsNotNone(stale.seller_confirmed_at)
+        self.assertIsNotNone(stale.buyer_confirmed_at)
+        self.assertEqual(
+            self.db.query(BarterListing).filter_by(listing_id=1).one().status,
+            "completed",
+        )
+
+    def test_overlapping_inquiry_messages_are_not_lost(self):
+        self._listing(1)
+        inquiry = repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "Hello"})
+        first = repo.reply_inquiry(self.db, SCHOOL_A, self.parent_a, inquiry["inquiry_id"], "Seller reply")
+        second = repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "Buyer follow-up"})
+        bodies = [message["body"] for message in second["messages"]]
+        self.assertEqual(bodies, ["Hello", "Seller reply", "Buyer follow-up"])
+        self.assertEqual(len(first["messages"]), 2)
+
+    def test_message_limit_counts_thread_replies_and_new_messages(self):
+        self._listing(1)
+        inquiry = repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "Message 1"})
+        for index in range(2, 6):
+            result = repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": f"Message {index}"})
+            self.assertEqual(len(result["messages"]), index)
+        with self.assertRaises(AppError):
+            repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "Flood"})
+        with self.assertRaises(AppError):
+            repo.reply_inquiry(self.db, SCHOOL_A, self.parent_b, inquiry["inquiry_id"], "Flood reply")
+
+    def test_ambiguous_legacy_owner_does_not_route_private_inquiry(self):
+        listing = self._listing(1, seller=None, seller_name="Parent A")
+        self.db.add_all([
+            Parent(parent_id=104, school_id=SCHOOL_A, name="Parent A", phone="904", email="dup@example.com"),
+            User(
+                user_id=14, school_id=SCHOOL_A, role="parent", username="parenta2",
+                password_hash="x", linked_person_id=104,
+            ),
+        ])
+        self.db.commit()
+        with self.assertRaises(ConflictError):
+            repo.create_request(self.db, SCHOOL_A, self.parent_b, {"listing_id": listing.listing_id, "offered_price": 100})
+        with self.assertRaises(ConflictError):
+            repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": listing.listing_id, "body": "Private"})
+
+    def test_draft_exchange_listing_is_validated_and_title_hidden(self):
+        sale_target = self._listing(1)
+        exchange_target = self._listing(4, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        own_draft = self._listing(2, seller=11, seller_name="Parent B", title="Secret draft", status="draft")
+        other_draft = self._listing(3, seller=13, seller_name="Parent D", title="Other secret", status="draft")
+        # A draft cannot be offered in a real exchange.
+        with self.assertRaises(ConflictError):
+            repo.create_request(
+                self.db, SCHOOL_A, self.parent_b,
+                {"listing_id": exchange_target.listing_id, "request_type": "exchange", "exchange_listing_id": own_draft.listing_id},
+            )
+        with self.assertRaises(ForbiddenError):
+            repo.create_request(
+                self.db, SCHOOL_A, self.parent_b,
+                {"listing_id": exchange_target.listing_id, "request_type": "exchange", "exchange_listing_id": other_draft.listing_id},
+            )
+        # A stray id on a purchase request is dropped, never stored.
+        purchase = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": sale_target.listing_id, "offered_price": 100, "exchange_listing_id": own_draft.listing_id},
+        )
+        self.assertIsNone(purchase["exchange_item_title"])
+        self.assertIsNone(
+            self.db.query(BarterRequest).filter_by(request_id=purchase["request_id"]).one().exchange_listing_id
+        )
+
+        # Even a legacy/stale row that references a draft must not leak its
+        # title through request serialization.
+        row = self.db.query(BarterRequest).filter_by(request_id=purchase["request_id"]).one()
+        row.exchange_listing_id = own_draft.listing_id
+        self.db.commit()
+        shown = repo.list_requests(self.db, SCHOOL_A, self.parent_b, direction="sent")["items"][0]
+        self.assertEqual(shown["item_title"], sale_target.title)
+        self.assertIsNone(shown["exchange_item_title"])
+
+    def test_legacy_seeder_payload_gets_default_condition_and_4xx_errors(self):
+        payload = normalize_legacy_create_payload({
+            "title": "Grade III Maths textbook",
+            "price": "₹200",
+            "listed_by": "Parent A",
+        })
+        self.assertEqual(payload["condition"], "good")
+        self.assertEqual(payload["price_amount"], 200.0)
+        created = repo.create_listing(self.db, SCHOOL_A, self.parent_a, payload)
+        self.assertEqual(created["condition"], "good")
+        self.assertEqual(created["status"], "active")
+        with self.assertRaises(AppError):
+            normalize_legacy_create_payload({"price": "₹200"})
+
+    def test_upload_helper_rejects_declared_and_streamed_oversize_files(self):
+        declared = FakeUpload([], size=settings.UPLOAD_MAX_BYTES + 1)
+        self.assertEqual(declared_upload_size(declared), settings.UPLOAD_MAX_BYTES + 1)
+        with self.assertRaises(AppError):
+            asyncio.run(read_upload_limited(declared))
+        self.assertEqual(declared.read_sizes, [])
+
+        by_header = FakeUpload([], content_length=settings.UPLOAD_MAX_BYTES + 1)
+        self.assertEqual(declared_upload_size(by_header), settings.UPLOAD_MAX_BYTES + 1)
+
+        streamed = FakeUpload([b"x" * (settings.UPLOAD_MAX_BYTES + 1)])
+        with self.assertRaises(AppError):
+            asyncio.run(read_upload_limited(streamed))
+        self.assertTrue(streamed.read_sizes)
+
+        small = FakeUpload([b"abc", b"def"])
+        self.assertEqual(asyncio.run(read_upload_limited(small)), b"abcdef")
 
 
 if __name__ == "__main__":

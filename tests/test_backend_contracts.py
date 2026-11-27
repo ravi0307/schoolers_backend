@@ -542,6 +542,8 @@ class BackendContractTests(unittest.TestCase):
             "CREATE TABLE IF NOT EXISTS schoolers.barter_reports",
             "barter_favourites_user_listing_unique UNIQUE (user_id, listing_id)",
             "idx_barter_requests_one_accepted",
+            "idx_barter_requests_one_accepted_offer",
+            "'/api/v1/barter/images/' || image_id::text",
         )
         for fragment in required_fragments:
             with self.subTest(fragment=fragment):
@@ -560,6 +562,14 @@ class BackendContractTests(unittest.TestCase):
             '"/reports"',
         ):
             self.assertIn(route, router)
+
+        # Uploaded photos must survive a container rebuild: the barter service
+        # owns a named volume mounted at the same path it stores files under.
+        compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("barter_media:/srv/barter-media", compose)
+        self.assertIn("UPLOAD_LOCAL_PATH: /srv/barter-media", compose)
+        self.assertIn("volumes:", compose)
+        self.assertIn("barter_media:", compose)
 
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""

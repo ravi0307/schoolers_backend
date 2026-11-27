@@ -1,7 +1,9 @@
 """Request/response schemas for the school-scoped parent barter marketplace."""
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+from common.exceptions import AppError
 
 LISTING_TYPES = ("sale", "exchange", "free")
 LISTING_STATUSES = ("draft", "active", "reserved", "completed", "withdrawn", "expired")
@@ -112,6 +114,36 @@ class BarterCreate(BaseModel):
         if self.status == "active" and not self.condition:
             raise ValueError("item condition is required for a published listing")
         return self
+
+
+# Old seed scripts post only title/price/listed_by. They have no condition
+# field, so the legacy endpoint supplies a safe default instead of rejecting
+# them with a Pydantic error (which would surface as a 500).
+LEGACY_DEFAULT_CONDITION = "good"
+
+
+def _validate_legacy_payload(payload, model, *, exclude_unset: bool = False):
+    if not isinstance(payload, dict):
+        raise AppError("Listing payload must be a JSON object")
+    try:
+        return model.model_validate(payload).model_dump(exclude_unset=exclude_unset)
+    except ValidationError as exc:
+        errors = exc.errors()
+        detail = errors[0].get("msg", "Invalid listing payload") if errors else "Invalid listing payload"
+        raise AppError(f"Invalid listing payload: {detail}") from exc
+
+
+def normalize_legacy_create_payload(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise AppError("Listing payload must be a JSON object")
+    data = dict(payload)
+    if not data.get("condition"):
+        data["condition"] = LEGACY_DEFAULT_CONDITION
+    return _validate_legacy_payload(data, BarterCreate)
+
+
+def normalize_legacy_update_payload(payload) -> dict:
+    return _validate_legacy_payload(payload, BarterUpdate, exclude_unset=True)
 
 
 class BarterUpdate(BaseModel):
