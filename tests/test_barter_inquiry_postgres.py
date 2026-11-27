@@ -42,7 +42,10 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         cls.schema = "barter_locks_" + uuid.uuid4().hex[:8]
         import psycopg2
 
-        conn = psycopg2.connect(DSN)
+        try:
+            conn = psycopg2.connect(DSN, connect_timeout=3)
+        except psycopg2.OperationalError as exc:
+            raise unittest.SkipTest(f"local Postgres is not reachable: {exc}") from exc
         try:
             conn.autocommit = True
             with conn.cursor() as cur:
