@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+from common.config import settings
 from common.exceptions import AppError
 from services.barter_service.uploads import (
     UPLOAD_BODY_LIMIT_BYTES,
@@ -227,6 +228,21 @@ class UploadRouteBatchTests(unittest.TestCase):
             validate_image_bytes(
                 captured["files"][1]["content_type"], captured["files"][1]["data"]
             )
+
+    def test_route_rejects_oversized_second_file_before_persistence(self):
+        oversized = FakeUpload(b"x", "image/png")
+        oversized.size = settings.UPLOAD_MAX_BYTES + 1
+        with patch.object(barter_router.repo, "save_images") as persist:
+            with self.assertRaises(AppError):
+                asyncio.run(barter_router.upload_images(
+                    files=[
+                        FakeUpload(VALID_IMAGES["image/png"], "image/png"),
+                        oversized,
+                    ],
+                    db=object(),
+                    parent_scope=(1, object()),
+                ))
+        persist.assert_not_called()
 
 
 class GatewayUploadBodyLimitTests(unittest.TestCase):
