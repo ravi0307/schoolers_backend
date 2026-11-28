@@ -149,6 +149,13 @@ class BroadcastDeliveryTests(unittest.TestCase):
         self.assertNotIn("Route 51 delay", seen)  # no taught class rides route 51
         self.assertNotIn("Pilot notice", seen)
 
+    def test_inactive_teaching_assignment_does_not_grant_class_or_route_access(self):
+        assignment = self.db.query(TeacherClassSubject).one()
+        assignment.is_active = False
+        self.db.commit()
+        seen = self._list("teacher", linked_person_id=1)
+        self.assertEqual(seen, {"School-wide"})
+
     def test_unlinked_teacher_sees_only_school_wide(self):
         seen = self._list("teacher")
         self.assertEqual(seen, {"School-wide"})

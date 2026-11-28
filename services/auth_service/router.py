@@ -152,11 +152,23 @@ def me(
     """
     school_name = None
     school_logo_url = None
+    school = None
     if current_user.school_id is not None:
         school = db.query(School).filter(School.school_id == current_user.school_id).first()
         if school is not None:
             school_name = school.name
             school_logo_url = school.logo_url
+
+    # A teacher's dashboard must not guess whether examinations are enabled or
+    # which marking system the school uses. Those are school facts, but the
+    # feature endpoint is master/admin-only, so the one endpoint every
+    # authenticated role can reach carries the small teacher-safe subset.
+    # The full feature set stays behind /schools/{id}/features.
+    features = None
+    marking_system = None
+    if school is not None and current_user.role == "teacher":
+        features = {"examinations_enabled": school.examinations_enabled}
+        marking_system = school.marking_system
 
     username = None
     email = None
@@ -177,6 +189,8 @@ def me(
         "username": username,
         "email": email,
         "display_name": display_name or username,
+        "features": features,
+        "marking_system": marking_system,
     }
 
 
