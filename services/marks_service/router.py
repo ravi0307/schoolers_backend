@@ -134,13 +134,17 @@ def get_class_marks(
     ):
         raise NotFoundError("Class not found")
 
-    # A teacher only sees (and can therefore only edit) marks for the
-    # subjects they're actually assigned to teach in this class.
+    # A teacher normally sees marks for the subjects they teach in this class.
+    # A Class Teacher may instead see the whole class read-only: subject
+    # teachers own their marks, but the coordinator needs a monitoring view.
+    # This is deliberately read-only — every write endpoint below still checks
+    # the teacher's own subject assignment before changing a mark.
     subject_ids = None
     if current_user.role == "teacher":
-        if not current_user.linked_person_id:
-            raise ForbiddenError("This teacher account isn't linked to a teacher record")
-        subject_ids = repo.get_subject_ids_for_class(db, current_user.linked_person_id, class_id)
+        actor = teacher_scope.require_teacher_actor(current_user)
+        subject_ids = repo.get_subject_ids_for_class(db, actor, class_id)
+        if not subject_ids and teacher_scope.can_monitor_class(db, actor, class_id):
+            subject_ids = None
     return repo.get_for_class(db, class_id, subject_ids, term)
 
 

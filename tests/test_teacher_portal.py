@@ -78,6 +78,7 @@ class TeacherPortalTests(unittest.TestCase):
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False, future=True)
         cls.attendance_router = _load_router("attendance")
         cls.communication_router = _load_router("communication")
+        cls.marks_router = _load_router("marks")
         cls.media_router = _load_router("media")
         cls.attendance_schemas = importlib.import_module(
             "services.attendance_service.schemas"
@@ -211,6 +212,29 @@ class TeacherPortalTests(unittest.TestCase):
     def test_unlinked_teacher_cannot_resolve_as_an_actor(self):
         with self.assertRaises(ForbiddenError):
             teacher_scope.require_teacher_actor(self.unlinked)
+
+    def test_class_teacher_reads_other_subject_marks_read_only(self):
+        # Teacher 8 teaches Science in 8-A but nothing in 8-C. Teacher 99
+        # coordinates 8-C, so they can monitor that class's marks without
+        # gaining any write access to another teacher's subject.
+        self.db.add(Mark(student_id=4, subject_id=3, term="Term 1", score=88, max_marks=100))
+        self.db.commit()
+        rows = self.marks_router.get_class_marks(
+            class_id=3, term="Term 1", school_id=None,
+            db=self.db, current_user=self.teacher99,
+        )
+        self.assertEqual([row.score for row in rows], [88])
+        other = self.marks_router.get_class_marks(
+            class_id=3, term="Term 1", school_id=None,
+            db=self.db, current_user=self.teacher8,
+        )
+        self.assertEqual(other, [])
+        with self.assertRaises(ForbiddenError):
+            self.marks_router.upsert_mark(
+                student_id=4, subject_id=3,
+                payload=self.marks_router.MarkUpsert(score=99),
+                db=self.db, current_user=self.teacher99,
+            )
 
     # ---- Attendance workflow ------------------------------------------------
     def _draft_attendance(self):
