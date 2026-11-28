@@ -101,11 +101,15 @@ def list_media(
 ) -> list[Media]:
     q = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
     if parent_visible_only:
-        # Parents must not discover media parked in a draft/private album via
-        # the generic list, even though they may call this endpoint.
+        # Parents must not discover draft/staff media, including standalone
+        # rows with no album (the album predicate only covers album members).
         q = q.outerjoin(
             GalleryAlbum, Media.album_id == GalleryAlbum.album_id
-        ).filter(_parent_visible_album_filter())
+        ).filter(
+            Media.visibility == "parents",
+            Media.publication_status == "published",
+            _parent_visible_album_filter(),
+        )
     if class_id:
         q = q.filter(Media.class_id == class_id)
     return q.order_by(Media.created_at.desc()).all()

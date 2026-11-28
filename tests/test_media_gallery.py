@@ -823,6 +823,47 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.assertIn(20, staff_ids)
                 self.assertIn(21, staff_ids)
 
+    def test_parent_list_hides_draft_and_staff_rows_without_albums(self):
+        # The album predicate cannot protect standalone rows, so the parent
+        # path must check the row's own publication state and visibility too.
+        self.session.add_all(
+            [
+                Media(
+                    media_id=30, school_id=1, title="Staff only", posted_by="X",
+                    file_url="/api/v1/media/files/staff.png", media_kind="image",
+                    visibility="staff", publication_status="published",
+                ),
+                Media(
+                    media_id=31, school_id=1, title="Unpublished", posted_by="X",
+                    file_url="/api/v1/media/files/draft.png", media_kind="image",
+                    visibility="parents", publication_status="draft",
+                ),
+                Media(
+                    media_id=32, school_id=1, title="Published", posted_by="X",
+                    file_url="/api/v1/media/files/public.png", media_kind="image",
+                    visibility="parents", publication_status="published",
+                ),
+            ]
+        )
+        self.session.commit()
+
+        parent_ids = {
+            m.media_id
+            for m in self.router.list_media(
+                class_id=None, db=self.session, school_id=1,
+                current_user=CurrentUser(user_id=3, role="parent", school_id=1),
+            )
+        }
+        self.assertEqual(parent_ids, {1, 2, 5, 32})
+
+        staff_ids = {
+            m.media_id
+            for m in self.router.list_media(
+                class_id=None, db=self.session, school_id=1, current_user=_teacher(7)
+            )
+        }
+        self.assertTrue({30, 31, 32} <= staff_ids)
+
     def test_delete_handler_soft_deletes_and_second_delete_404s(self):
         admin = _admin()
         removed = self.router.delete_media(media_id=1, db=self.session, school_id=1, current_user=admin)
