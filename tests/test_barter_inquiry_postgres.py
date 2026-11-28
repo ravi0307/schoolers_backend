@@ -9,6 +9,7 @@ repository functions on two independent PostgreSQL sessions.
 import os
 import shutil
 import threading
+import time
 import unittest
 import uuid
 from contextlib import ExitStack
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 from common.exceptions import AppError
 
-from sqlalchemy import create_engine, make_url
+from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.orm import sessionmaker
 
 from common.dependencies import CurrentUser
@@ -152,6 +153,35 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         self.db.refresh(row)
         return row.inquiry_id
 
+    def _assert_blocked_by(self, first_pid, second_pid):
+        """Confirm from a third session that Postgres blocked the second worker.
+
+        A Python-level event only proves a worker reached the lock helper; it
+        could still be paused before the database call. ``pg_blocking_pids``
+        proves the second session is actually waiting on the first session's
+        row lock before we release it.
+        """
+        import psycopg2
+
+        conn = psycopg2.connect(DSN, connect_timeout=3)
+        conn.autocommit = True
+        deadline = time.monotonic() + 10
+        try:
+            with conn.cursor() as cur:
+                while True:
+                    cur.execute("SELECT pg_blocking_pids(%s)", (second_pid,))
+                    blockers = cur.fetchone()[0] or []
+                    if first_pid in blockers:
+                        return
+                    if time.monotonic() >= deadline:
+                        self.fail(
+                            f"session {second_pid} was not blocked by "
+                            f"session {first_pid} (blockers: {blockers})"
+                        )
+                    time.sleep(0.02)
+        finally:
+            conn.close()
+
     def _run_concurrently(
         self, work, *, barrier=None, real_rate_limit=False,
         allowed_errors=(), lock_gate=None,
@@ -159,9 +189,10 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         """Run two one-shot repository calls on independent sessions.
 
         With ``lock_gate`` naming a repository lock helper, the first caller is
-        paused after acquiring that lock until the second caller is confirmed
-        blocked on it. That makes serialization assertions deterministic
-        instead of depending on thread scheduling.
+        paused after acquiring that lock until a third session confirms via
+        ``pg_blocking_pids`` that the second caller is blocked on it. That makes
+        serialization assertions deterministic instead of depending on thread
+        scheduling.
         """
         errors = []
         results = []
@@ -176,20 +207,28 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                 session.close()
 
         gates = []
-        first_acquired = second_started = second_acquired = release_first = None
+        first_acquired = second_started = release_first = None
         if lock_gate:
             original_lock = getattr(repo, lock_gate)
             first_acquired = threading.Event()
             second_started = threading.Event()
-            second_acquired = threading.Event()
             release_first = threading.Event()
             counter = {"value": 0}
             counter_lock = threading.Lock()
+            role_pids = {}
+            pid_ready = {1: threading.Event(), 2: threading.Event()}
 
             def gated(*args, **kwargs):
                 with counter_lock:
                     counter["value"] += 1
                     role = counter["value"]
+                # Identify the actual lock holders, not worker start order:
+                # either worker can reach the helper first.
+                db = args[0] if args else kwargs["db"]
+                role_pids[role] = db.execute(
+                    text("SELECT pg_backend_pid()")
+                ).scalar()
+                pid_ready[role].set()
                 if role == 2:
                     second_started.set()
                 value = original_lock(*args, **kwargs)
@@ -197,8 +236,6 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                     first_acquired.set()
                     if not release_first.wait(10):
                         raise AssertionError("first lock holder was never released")
-                elif role == 2:
-                    second_acquired.set()
                 return value
 
             gates.append(patch.object(repo, lock_gate, gated))
@@ -220,17 +257,24 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         with ExitStack() as stack:
             for gate in gates:
                 stack.enter_context(gate)
-            threads = [threading.Thread(target=target, args=(call,)) for call in work]
+            threads = [
+                threading.Thread(target=target, args=(call,)) for call in work
+            ]
             for thread in threads:
                 thread.start()
             if lock_gate:
-                self.assertTrue(first_acquired.wait(10), "first worker did not lock")
-                self.assertTrue(second_started.wait(10), "second worker did not start")
-                self.assertFalse(
-                    second_acquired.wait(0.5),
-                    "second worker bypassed the lock held by the first",
-                )
-                release_first.set()
+                try:
+                    self.assertTrue(first_acquired.wait(10), "first worker did not lock")
+                    self.assertTrue(
+                        all(pid_ready[role].wait(10) for role in (1, 2)),
+                        "worker sessions did not start",
+                    )
+                    self.assertTrue(second_started.wait(10), "second worker did not start")
+                    self._assert_blocked_by(role_pids[1], role_pids[2])
+                finally:
+                    # Always unblock the first worker, even if an assertion
+                    # above fails, so the workers cannot hang at join().
+                    release_first.set()
             for thread in threads:
                 thread.join(timeout=30)
         self.assertFalse([t for t in threads if t.is_alive()], "worker session hung")
