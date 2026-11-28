@@ -78,7 +78,11 @@ def validate_student_ids(db: Session, school_id: int, student_ids: list[int]) ->
 def create_media_with_students(
     db: Session, school_id: int, data: dict, student_ids: list[int]
 ) -> Media:
-    """Commit the media row and its child links in one transaction."""
+    """Stage the media row and its child links; the caller owns the commit.
+
+    Batch uploads must be able to commit every row together, so no repository
+    call may commit an individual item mid-batch.
+    """
     media = Media(school_id=school_id, **data)
     db.add(media)
     db.flush()
@@ -88,10 +92,7 @@ def create_media_with_students(
                 media_id=media.media_id, student_id=student_id, school_id=school_id
             )
         )
-    # Do not refresh after the commit: expire_on_commit can make that read open
-    # a new transaction, and a failure there must not look like a failed write
-    # to the upload handler (which would delete already-committed files).
-    db.commit()
+    db.flush()
     return media
 
 
@@ -134,6 +135,7 @@ def decide_gallery_upload(
             Media.school_id == school_id,
             Media.is_active.is_(True),
         )
+        .with_for_update()
         .first()
     )
     if media is None:

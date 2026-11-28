@@ -1,7 +1,11 @@
+from datetime import date
+
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 
+from common import teacher_scope
 from common.models import (
     Mark, MarkCorrection, MarkCorrectionRequest, SchoolClass, Student, Subject,
     TeacherClassSubject, ParentStudent, Examination, ExaminationSession,
@@ -164,17 +168,26 @@ def upsert_mark(
 # immediately-visible behavior and never touch this flow.
 
 
-def teacher_assigned(db: Session, staff_id: int, class_id: int, subject_id: int) -> bool:
-    """Class-level version of teacher_can_grade for session operations."""
-    return (
-        db.query(TeacherClassSubject)
-        .filter(
-            TeacherClassSubject.staff_id == staff_id,
-            TeacherClassSubject.class_id == class_id,
-            TeacherClassSubject.subject_id == subject_id,
+def teacher_assigned(
+    db: Session,
+    staff_id: int,
+    class_id: int,
+    subject_id: int,
+    *,
+    academic_year_id: int | None = None,
+    on_date: date | None = None,
+) -> bool:
+    """Class-level version of teacher_can_grade for session operations.
+
+    Assignments must still be active and in force for the session's year/date.
+    Legacy NULL-year rows remain unscoped, matching teacher_scope.
+    """
+    return bool(
+        teacher_scope.teaching_assignments(
+            db, staff_id,
+            class_id=class_id, subject_id=subject_id,
+            academic_year_id=academic_year_id, on_date=on_date,
         )
-        .first()
-        is not None
     )
 
 
@@ -490,10 +503,15 @@ def create_mark_correction_request(
     """
     if mark.examination_session_id is None:
         raise ForbiddenError("Term marks use PUT /marks/{student_id}/{subject_id}")
+    if mark.workflow_status != "published":
+        raise ConflictError("Only published marks can be corrected")
     session, exam = get_session_with_exam(db, mark.examination_session_id)
     if session is None or exam is None:
         raise NotFoundError("Examination session not found")
-    if not teacher_assigned(db, staff_id, session.class_id, session.subject_id):
+    if not teacher_assigned(
+        db, staff_id, session.class_id, session.subject_id,
+        academic_year_id=exam.year_id, on_date=session.date,
+    ):
         raise ForbiddenError("You don't teach this examination session")
 
     pending = db.query(MarkCorrectionRequest).filter(
@@ -518,7 +536,13 @@ def create_mark_correction_request(
         requested_by_staff=staff_id,
     )
     db.add(row)
-    db.commit()
+    try:
+        # The partial unique index enforces one pending request per mark even
+        # when two teachers submit concurrently.
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError("A correction request is already pending for this mark") from exc
     db.refresh(row)
     return row
 
@@ -548,10 +572,15 @@ def decide_mark_correction_request(
     user_id: int,
     decision_note: str | None,
 ) -> MarkCorrectionRequest:
-    row = db.query(MarkCorrectionRequest).filter(
-        MarkCorrectionRequest.request_id == request_id,
-        MarkCorrectionRequest.school_id == school_id,
-    ).first()
+    row = (
+        db.query(MarkCorrectionRequest)
+        .filter(
+            MarkCorrectionRequest.request_id == request_id,
+            MarkCorrectionRequest.school_id == school_id,
+        )
+        .with_for_update()
+        .first()
+    )
     if row is None:
         raise NotFoundError("Mark correction request not found")
     if row.status != "pending":
@@ -583,7 +612,9 @@ def decide_mark_correction_request(
     row.decided_by = user_id
     row.decided_at = func.now()
     row.decision_note = decision_note
-    db.commit()
+    # Stage the decision so the route can commit it together with the teacher
+    # notification; a notification failure must not leave a decided request.
+    db.flush()
     db.refresh(row)
     return row
 

@@ -133,11 +133,14 @@ def teaching_load(
 
 @router.get("/teachers/me/responsibilities")
 def my_responsibilities(
+    academic_year_id: int | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("teacher")),
 ):
     staff_id = teacher_scope.require_teacher_actor(current_user)
-    return teacher_scope.responsibilities(db, staff_id, current_user.school_id)
+    return teacher_scope.responsibilities(
+        db, staff_id, current_user.school_id, academic_year_id
+    )
 
 
 @router.get("/teachers/{teacher_id}/responsibilities")
@@ -153,7 +156,7 @@ def teacher_responsibilities(
             raise ForbiddenError("Teachers can only view their own responsibilities")
     elif not repo.get_teacher(db, school_id, teacher_id):
         raise NotFoundError("Teacher not found")
-    return teacher_scope.responsibilities(db, teacher_id, school_id)
+    return teacher_scope.responsibilities(db, teacher_id, school_id, academic_year_id)
 
 
 @router.post("/teacher-responsibilities/class", status_code=201)

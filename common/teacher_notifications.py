@@ -5,6 +5,7 @@ calls this helper in its own transaction, the same way parent notifications are
 created today. Delivery is in-app only; email/SMS integration remains with the
 existing notification services.
 """
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from common.models import TeacherNotification
@@ -47,6 +48,14 @@ def notify_teacher(
         deep_link=deep_link,
         priority=priority,
     )
-    db.add(row)
-    db.flush()
+    # A concurrent request can insert the same event key between the check
+    # above and our flush. Roll back only that insert (savepoint), so a lost
+    # race never fails the caller's successful write or leaves the outer
+    # transaction unusable. Sequential duplicates still return above.
+    try:
+        with db.begin_nested():
+            db.add(row)
+            db.flush()
+    except IntegrityError:
+        return None
     return row

@@ -37,6 +37,11 @@ CREATE INDEX IF NOT EXISTS idx_class_teacher_staff_school
 CREATE UNIQUE INDEX IF NOT EXISTS uq_active_primary_class_teacher
     ON class_teacher_assignments (class_id, academic_year_id)
     WHERE is_active AND responsibility_type = 'primary';
+-- NULLs are distinct in PostgreSQL unique indexes; yearless primary rows need
+-- their own partial uniqueness guarantee.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_primary_class_teacher_null_year
+    ON class_teacher_assignments (class_id)
+    WHERE is_active AND responsibility_type = 'primary' AND academic_year_id IS NULL;
 
 -- Backfill only from the legacy pointer. No history is invented.
 INSERT INTO class_teacher_assignments (
@@ -45,11 +50,11 @@ INSERT INTO class_teacher_assignments (
 SELECT c.school_id, c.class_teacher_staff_id, c.class_id, 'primary', TRUE
 FROM classes c
 WHERE c.class_teacher_staff_id IS NOT NULL
+  -- Any explicit record wins: replay must never re-enable a responsibility an
+  -- administrator deactivated, even if the legacy pointer is unchanged.
   AND NOT EXISTS (
       SELECT 1 FROM class_teacher_assignments a
       WHERE a.class_id = c.class_id
-        AND a.staff_id = c.class_teacher_staff_id
-        AND a.is_active
   );
 
 -- 3. Explicit teacher capabilities ---------------------------------------------
@@ -110,11 +115,14 @@ CREATE TABLE IF NOT EXISTS attendance_history (
     old_status    VARCHAR(10),
     new_status    VARCHAR(10) NOT NULL,
     changed_by    INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
-    reason        VARCHAR(255),
+    reason        VARCHAR(1000),
     created_at    TIMESTAMP DEFAULT now(),
     modified_by   INTEGER REFERENCES users(user_id) ON DELETE SET NULL,
     modified_at   TIMESTAMP DEFAULT now()
 );
+-- Widen existing installations: accepted correction reasons are up to 500
+-- characters and the approval prefix pushes the history entry past 255.
+ALTER TABLE attendance_history ALTER COLUMN reason TYPE VARCHAR(1000);
 CREATE INDEX IF NOT EXISTS idx_attendance_history_student
     ON attendance_history (student_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_attendance_history_row
@@ -167,6 +175,11 @@ CREATE INDEX IF NOT EXISTS idx_mark_correction_request_school
     ON mark_correction_requests (school_id, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_mark_correction_request_mark
     ON mark_correction_requests (mark_id);
+-- One open proposal per mark: the admin queue must never receive two pending
+-- rows that can be approved in sequence and overwrite each other.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_mark_correction_request_pending
+    ON mark_correction_requests (mark_id)
+    WHERE status = 'pending';
 
 -- 6. Teacher notification inbox -------------------------------------------------
 CREATE TABLE IF NOT EXISTS teacher_notifications (

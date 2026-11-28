@@ -2,7 +2,7 @@ from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Sequence
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from common.exceptions import NotFoundError, ForbiddenError
@@ -1149,14 +1149,27 @@ def list_teacher_notifications(
                 TeacherNotification.message.ilike(f"%{needle}%"),
             )
         )
-    rows = query.all()
-    views = [_teacher_notification_view(row) for row in rows]
-    views.sort(key=lambda item: item["created_at"] or datetime.min, reverse=sort != "oldest")
-    pagination = _pagination(page, page_size, len(views))
+    total = query.order_by(None).with_entities(func.count()).scalar() or 0
+    pagination = _pagination(page, page_size, total)
     start = (pagination["page"] - 1) * pagination["page_size"]
+    descending = sort != "oldest"
+    created_at = (
+        TeacherNotification.created_at.desc()
+        if descending else TeacherNotification.created_at.asc()
+    )
+    notification_id = (
+        TeacherNotification.notification_id.desc()
+        if descending else TeacherNotification.notification_id.asc()
+    )
+    rows = (
+        query.order_by(created_at, notification_id)
+        .offset(start)
+        .limit(pagination["page_size"])
+        .all()
+    )
     return {
         **pagination,
-        "items": views[start:start + pagination["page_size"]],
+        "items": [_teacher_notification_view(row) for row in rows],
     }
 
 

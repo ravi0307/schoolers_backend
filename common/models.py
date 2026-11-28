@@ -446,6 +446,21 @@ class ClassTeacherAssignment(AuditColumnsMixin, Base):
             sqlite_where=text("is_active AND responsibility_type = 'primary'"),
             postgresql_where=text("is_active AND responsibility_type = 'primary'"),
         ),
+        # PostgreSQL treats NULLs as distinct in a unique index, so yearless
+        # primary rows need their own partial uniqueness guarantee.
+        Index(
+            "uq_active_primary_class_teacher_null_year",
+            "class_id",
+            unique=True,
+            sqlite_where=text(
+                "is_active AND responsibility_type = 'primary'"
+                " AND academic_year_id IS NULL"
+            ),
+            postgresql_where=text(
+                "is_active AND responsibility_type = 'primary'"
+                " AND academic_year_id IS NULL"
+            ),
+        ),
     )
 
 
@@ -1101,7 +1116,8 @@ class AttendanceHistory(AuditColumnsMixin, Base):
     old_status = Column(String(10))
     new_status = Column(String(10), nullable=False)
     changed_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
-    reason = Column(String(255))
+    # A 500-character correction reason plus the approval prefix must fit.
+    reason = Column(String(1000))
     created_at = Column(DateTime, server_default=func.now())
 
     __table_args__ = (
@@ -1272,6 +1288,13 @@ class MarkCorrectionRequest(AuditColumnsMixin, Base):
         ),
         Index("idx_mark_correction_request_school", "school_id", "status", "created_at"),
         Index("idx_mark_correction_request_mark", "mark_id"),
+        Index(
+            "uq_mark_correction_request_pending",
+            "mark_id",
+            unique=True,
+            sqlite_where=text("status = 'pending'"),
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
 

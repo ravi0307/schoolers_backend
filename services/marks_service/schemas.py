@@ -148,7 +148,15 @@ class MarkCorrectionRequestCreate(BaseModel):
     score: int | None = None
     grade_label: str | None = None
     assessment_status: str = "present"
-    reason: str = Field(min_length=1)
+    # mark_corrections.reason is VARCHAR(255) and approval copies this value.
+    reason: str = Field(min_length=1, max_length=255)
+
+    @field_validator("assessment_status")
+    @classmethod
+    def _assessment_status_must_be_valid(cls, v: str) -> str:
+        if v not in {"present", "absent", "missing", "exempt"}:
+            raise ValueError("Invalid assessment status")
+        return v
 
     @field_validator("reason")
     @classmethod

@@ -1,7 +1,7 @@
 from datetime import date, time
 
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from common.models import (
@@ -9,7 +9,7 @@ from common.models import (
     ParentStudent, SchoolClass, Staff, StaffAttendance, Student,
     TeacherClassSubject,
 )
-from common.exceptions import ConflictError, ForbiddenError
+from common.exceptions import ConflictError, ForbiddenError, NotFoundError
 
 
 def mark_bulk(db: Session, class_id: int, the_date: date, entries: list[dict], marked_by: int | None) -> list[Attendance]:
@@ -191,6 +191,20 @@ def save_session_draft(
     staff_id: int,
     user_id: int,
 ) -> list[Attendance]:
+    # Serialize saves and submissions of the same sheet. A concurrent submit
+    # cannot flip the session after we decide it is still editable.
+    locked_session = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.session_id == session.session_id)
+        .with_for_update()
+        .first()
+    )
+    if locked_session is None:
+        raise NotFoundError("Attendance session not found")
+    if locked_session.workflow_status != "draft":
+        raise ConflictError("This attendance sheet is already submitted")
+    session = locked_session
+
     for entry in entries:
         existing = db.query(Attendance).filter(
             Attendance.student_id == entry["student_id"],
@@ -205,6 +219,17 @@ def save_session_draft(
                 raise ForbiddenError("This attendance row belongs to another teacher")
 
         old_status = existing.status if existing is not None else None
+        # The protected-state/ownership check is repeated inside ON CONFLICT,
+        # so a submit that commits after the check above cannot be rewritten
+        # back to draft. A skipped write is surfaced instead of being ignored.
+        write_guard = and_(
+            Attendance.workflow_status.notin_(["submitted", "locked"]),
+            or_(
+                Attendance.session_id.is_(None),
+                Attendance.session_id == session.session_id,
+            ),
+            or_(Attendance.marked_by.is_(None), Attendance.marked_by == staff_id),
+        )
         stmt = pg_insert(Attendance).values(
             student_id=entry["student_id"],
             class_id=session.class_id,
@@ -224,8 +249,22 @@ def save_session_draft(
                 "session_id": session.session_id,
                 "updated_by_user": user_id,
             },
+            where=write_guard,
         )
-        db.execute(stmt)
+        result = db.execute(stmt)
+        if result.rowcount == 0:
+            current = db.query(Attendance).filter(
+                Attendance.student_id == entry["student_id"],
+                Attendance.date == session.attendance_date,
+            ).first()
+            if current is not None and current.workflow_status in ("submitted", "locked"):
+                raise ConflictError("Submitted attendance is locked; use a correction request")
+            if current is not None and (
+                (current.workflow_status == "draft" and current.session_id != session.session_id)
+                or current.marked_by not in (None, staff_id)
+            ):
+                raise ForbiddenError("This attendance row changed owner during save")
+            raise ConflictError("Attendance row changed during save; retry")
         db.flush()
         row = db.query(Attendance).filter(
             Attendance.student_id == entry["student_id"],
@@ -237,10 +276,30 @@ def save_session_draft(
 
 
 def submit_session(db: Session, session: AttendanceSession, user_id: int) -> dict:
+    locked = (
+        db.query(AttendanceSession)
+        .filter(AttendanceSession.session_id == session.session_id)
+        .with_for_update()
+        .first()
+    )
+    if locked is None:
+        raise NotFoundError("Attendance session not found")
+    if locked.workflow_status != "draft":
+        raise ConflictError("This attendance sheet is already submitted")
+    session = locked
+
     rows = session_rows(db, session.session_id)
     for row in rows:
         if row.status == "Unmarked":
             raise ConflictError("Every student must be marked before submission")
+
+    # A submitted sheet must resolve the whole active class roster. Saving one
+    # row cannot leave the remaining students permanently Unmarked.
+    roster_ids = {student.student_id for student in students_for_class(db, session.class_id)}
+    saved_ids = {row.student_id for row in rows}
+    if roster_ids - saved_ids:
+        raise ConflictError("Every student in the class must be marked before submission")
+
     session.workflow_status = "submitted"
     session.submitted_at = func.now()
     session.submitted_by = user_id
@@ -349,10 +408,15 @@ def decide_attendance_correction_request(
     user_id: int,
     decision_note: str | None,
 ) -> AttendanceCorrectionRequest:
-    row = db.query(AttendanceCorrectionRequest).filter(
-        AttendanceCorrectionRequest.request_id == request_id,
-        AttendanceCorrectionRequest.school_id == school_id,
-    ).first()
+    row = (
+        db.query(AttendanceCorrectionRequest)
+        .filter(
+            AttendanceCorrectionRequest.request_id == request_id,
+            AttendanceCorrectionRequest.school_id == school_id,
+        )
+        .with_for_update()
+        .first()
+    )
     if row is None:
         raise NotFoundError("Attendance correction request not found")
     if row.status != "pending":

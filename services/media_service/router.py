@@ -107,6 +107,14 @@ def _validate_multipart_text(title: str | None, description: str | None) -> None
         raise AppError("Description must be 500 characters or fewer")
 
 
+def _batch_gallery_title(title: str, index: int, total: int) -> str:
+    """Add a batch suffix without exceeding Media.title's VARCHAR(150)."""
+    if total == 1:
+        return title
+    suffix = f" ({index}/{total})"
+    return f"{title[:150 - len(suffix)].rstrip()}{suffix}"
+
+
 def _require_teacher_gallery_scope(
     db: Session,
     current_user: CurrentUser,
@@ -305,14 +313,14 @@ async def upload_media(
             student_ids,
         )
     except Exception:
-        # The repository commits inside create_media_with_students and performs
-        # no post-commit reads, so reaching this block means the write itself
-        # failed. Removing the files is therefore safe.
+        # The repository only stages the row and links, so a failure here means
+        # nothing was committed. Removing the files is therefore safe.
         db.rollback()
         _delete_media_key(file_url, school_id, media_kind, school_name=school_name)
         if thumbnail_url:
             _delete_media_key(thumbnail_url, school_id, "image", school_name=school_name)
         raise
+    db.commit()
 
     # Draft/private albums stay valid upload targets, but their titles and
     # links must not be pushed to parents while gallery reads hide the item.
@@ -411,7 +419,7 @@ async def upload_gallery_batch(
                 else None
             )
             saved.append((file_url, thumbnail_url, media_kind))
-            batch_title = title if len(prepared) == 1 else f"{title} ({index}/{len(prepared)})"
+            batch_title = _batch_gallery_title(title, index, len(prepared))
             created.append(
                 repo.create_media_with_students(
                     db,
@@ -433,6 +441,24 @@ async def upload_gallery_batch(
                     student_ids,
                 )
             )
+        if current_user.role == "teacher" and created:
+            notify_teacher(
+                db,
+                school_id=school_id,
+                recipient_user_id=current_user.user_id,
+                category="gallery",
+                title="Gallery upload submitted",
+                message=(
+                    f"{len(created)} gallery item(s) were submitted for approval."
+                ),
+                source_module="media",
+                source_type="gallery_upload_batch",
+                source_event_key=f"media:upload-batch:{created[0].media_id}:submitted",
+                deep_link="/teacher/gallery",
+            )
+        # One commit for the whole batch (and its notification). Nothing here
+        # is durable yet, so a rollback cannot leave a draft without a file.
+        db.commit()
     except Exception:
         db.rollback()
         for file_url, thumbnail_url, media_kind in saved:
@@ -440,23 +466,6 @@ async def upload_gallery_batch(
             if thumbnail_url:
                 _delete_media_key(thumbnail_url, school_id, "image", school_name=school_name)
         raise
-
-    if current_user.role == "teacher" and created:
-        notify_teacher(
-            db,
-            school_id=school_id,
-            recipient_user_id=current_user.user_id,
-            category="gallery",
-            title="Gallery upload submitted",
-            message=(
-                f"{len(created)} gallery item(s) were submitted for approval."
-            ),
-            source_module="media",
-            source_type="gallery_upload_batch",
-            source_event_key=f"media:upload-batch:{created[0].media_id}:submitted",
-            deep_link="/teacher/gallery",
-        )
-        db.commit()
     return created
 
 

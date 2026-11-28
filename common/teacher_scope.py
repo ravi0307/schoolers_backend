@@ -67,6 +67,27 @@ def class_teacher_assignments(
     return [row for row in rows if _active_window(row, on_date)]
 
 
+def _has_explicit_class_teacher_assignment(
+    db: Session, staff_id: int, class_id: int
+) -> bool:
+    """Any explicit record, including inactive/expired ones.
+
+    The legacy pointer is a compatibility cache for classes that never gained
+    an explicit assignment. Once an administrator records a responsibility,
+    deactivating or expiring it must remove access — it must not resurrect the
+    legacy grant.
+    """
+    return (
+        db.query(ClassTeacherAssignment.assignment_id)
+        .filter(
+            ClassTeacherAssignment.staff_id == staff_id,
+            ClassTeacherAssignment.class_id == class_id,
+        )
+        .first()
+        is not None
+    )
+
+
 def is_class_teacher(
     db: Session,
     staff_id: int | None,
@@ -82,6 +103,8 @@ def is_class_teacher(
         academic_year_id=academic_year_id, on_date=on_date,
     ):
         return True
+    if _has_explicit_class_teacher_assignment(db, staff_id, class_id):
+        return False
     legacy = (
         db.query(SchoolClass.class_id)
         .filter(
@@ -101,6 +124,13 @@ def teaching_assignments(
     academic_year_id: int | None = None,
     on_date: date | None = None,
 ) -> list[TeacherClassSubject]:
+    """Current assignments by default, like ``class_teacher_assignments``.
+
+    An explicit ``on_date`` is an as-of-history query; omitting it must never
+    treat an expired teaching assignment as a live authorization.
+    """
+    if on_date is None:
+        on_date = date.today()
     q = db.query(TeacherClassSubject).filter(
         TeacherClassSubject.staff_id == staff_id,
         TeacherClassSubject.is_active.is_(True),
@@ -139,7 +169,10 @@ def can_monitor_class(
     if not staff_id:
         return False
     return is_class_teacher(db, staff_id, class_id, academic_year_id, on_date) or bool(
-        teaching_assignments(db, staff_id, class_id=class_id, on_date=on_date)
+        teaching_assignments(
+            db, staff_id, class_id=class_id,
+            academic_year_id=academic_year_id, on_date=on_date,
+        )
     )
 
 
@@ -159,7 +192,12 @@ def can_mark_attendance(
         return teaches_subject(
             db, staff_id, class_id, subject_id, academic_year_id, on_date
         )
-    return bool(teaching_assignments(db, staff_id, class_id=class_id, on_date=on_date))
+    return bool(
+        teaching_assignments(
+            db, staff_id, class_id=class_id,
+            academic_year_id=academic_year_id, on_date=on_date,
+        )
+    )
 
 
 def has_permission(
@@ -189,10 +227,19 @@ def require_teacher_actor(current_user) -> int:
     return current_user.linked_person_id
 
 
-def responsibilities(db: Session, staff_id: int, school_id: int | None = None) -> dict:
+def responsibilities(
+    db: Session,
+    staff_id: int,
+    school_id: int | None = None,
+    academic_year_id: int | None = None,
+) -> dict:
     """A presentation-ready responsibility snapshot for nav and profile."""
-    assignments = teaching_assignments(db, staff_id)
-    class_rows = class_teacher_assignments(db, staff_id, school_id=school_id)
+    assignments = teaching_assignments(
+        db, staff_id, academic_year_id=academic_year_id
+    )
+    class_rows = class_teacher_assignments(
+        db, staff_id, school_id=school_id, academic_year_id=academic_year_id
+    )
     legacy_classes = [
         row.class_id
         for row in db.query(SchoolClass).filter(
@@ -200,9 +247,24 @@ def responsibilities(db: Session, staff_id: int, school_id: int | None = None) -
             SchoolClass.class_teacher_staff_id == staff_id,
         ).all()
     ] if school_id is not None else []
+    # Any explicit record (even inactive or from another year) supersedes the
+    # compatibility pointer. A deactivated responsibility must not reappear as
+    # a "legacy" one in this snapshot.
+    explicit_class_ids = {
+        row.class_id
+        for row in db.query(ClassTeacherAssignment.class_id).filter(
+            ClassTeacherAssignment.staff_id == staff_id,
+            ClassTeacherAssignment.school_id == school_id,
+        ).all()
+    } if school_id is not None else set(
+        row.class_id
+        for row in db.query(ClassTeacherAssignment.class_id).filter(
+            ClassTeacherAssignment.staff_id == staff_id
+        ).all()
+    )
     legacy_classes = [
         class_id for class_id in legacy_classes
-        if not any(row.class_id == class_id for row in class_rows)
+        if class_id not in explicit_class_ids
     ]
     permissions = [
         row.permission_key

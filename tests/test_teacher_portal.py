@@ -9,12 +9,15 @@ import importlib
 import sys
 import unittest
 from datetime import date, datetime, time, timedelta
+from unittest.mock import patch
 
+from pydantic import ValidationError
 from sqlalchemy import create_engine, event
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from common.dependencies import CurrentUser
-from common.exceptions import ForbiddenError, NotFoundError
+from common.exceptions import ConflictError, ForbiddenError, NotFoundError
 from common.models import (
     AcademicYear, Base, Broadcast, ClassTeacherAssignment, Examination,
     ExaminationSession, ExaminationType, GalleryAlbum, GradeLevel, GradeScale,
@@ -495,6 +498,308 @@ class TeacherPortalTests(unittest.TestCase):
             media_repo.decide_gallery_upload(
                 self.db, 1, draft.media_id, approve=True, decided_by=103
             )
+
+    # ---- Review finding regressions -----------------------------------------
+    def test_null_year_primary_assignments_are_unique(self):
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=8, class_id=3, responsibility_type="primary"
+        ))
+        self.db.flush()
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=99, class_id=3, responsibility_type="primary"
+        ))
+        with self.assertRaises(IntegrityError):
+            self.db.flush()
+        self.db.rollback()
+
+    def test_deactivated_explicit_assignment_does_not_revive_legacy_pointer(self):
+        legacy = self.db.query(SchoolClass).filter_by(class_id=3).one()
+        legacy.class_teacher_staff_id = 7
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=7, class_id=3, is_active=False
+        ))
+        self.db.commit()
+        self.assertFalse(teacher_scope.is_class_teacher(self.db, 7, 3))
+        snapshot = teacher_scope.responsibilities(self.db, 7, 1)
+        self.assertNotIn(
+            3, [row["class_id"] for row in snapshot["class_teacher_classes"]]
+        )
+
+    def test_subject_assignment_validity_defaults_to_today(self):
+        from common.models import TeacherClassSubject
+
+        row = self.db.query(TeacherClassSubject).filter_by(
+            staff_id=7, class_id=1, subject_id=3
+        ).one()
+        row.valid_to = date.today() - timedelta(days=1)
+        self.db.commit()
+        self.assertFalse(teacher_scope.teaches_subject(self.db, 7, 1, 3))
+        self.assertTrue(
+            teacher_scope.teaches_subject(
+                self.db, 7, 1, 3, on_date=date.today() - timedelta(days=2)
+            )
+        )
+
+    def test_year_scoped_authorization_does_not_cross_years(self):
+        from common.models import TeacherClassSubject
+
+        row = self.db.query(TeacherClassSubject).filter_by(
+            staff_id=8, class_id=1, subject_id=4
+        ).one()
+        row.academic_year_id = 1
+        self.db.commit()
+        self.assertTrue(teacher_scope.can_monitor_class(self.db, 8, 1, 1))
+        self.assertFalse(teacher_scope.can_monitor_class(self.db, 8, 1, 2))
+        self.assertTrue(teacher_scope.can_mark_attendance(self.db, 8, 1, 4, 1))
+        self.assertFalse(teacher_scope.can_mark_attendance(self.db, 8, 1, 4, 2))
+
+    def test_responsibilities_honour_requested_academic_year(self):
+        self.db.add(AcademicYear(
+            year_id=2, school_id=1, name="2027-28",
+            start_date=date.today(), end_date=date.today() + timedelta(days=1),
+        ))
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=8, class_id=2, academic_year_id=2
+        ))
+        self.db.commit()
+        year_two = teacher_scope.responsibilities(self.db, 8, 1, 2)
+        self.assertEqual(
+            [row["class_id"] for row in year_two["class_teacher_classes"]], [2]
+        )
+        year_one = teacher_scope.responsibilities(self.db, 8, 1, 1)
+        self.assertEqual(year_one["class_teacher_classes"], [])
+
+    def test_lost_notification_insert_race_keeps_outer_transaction(self):
+        key = "test:race:101"
+        notify_teacher(
+            self.db, school_id=1, recipient_user_id=101,
+            category="marks", title="Existing", message="Already sent",
+            source_module="marks", source_type="test", source_event_key=key,
+        )
+        self.db.commit()
+        # A pending, unrelated change must survive the savepoint rollback that
+        # handles a duplicate insert losing the race.
+        self.db.add(TeacherPermission(
+            school_id=1, staff_id=8, permission_key="approve_leave"
+        ))
+
+        class EmptyQuery:
+            def filter(self, *_args, **_kwargs):
+                return self
+
+            def first(self):
+                return None
+
+        real_query = self.db.query
+
+        def racing_query(*args, **kwargs):
+            if args and args[0] is TeacherNotification:
+                return EmptyQuery()
+            return real_query(*args, **kwargs)
+
+        with patch.object(self.db, "query", side_effect=racing_query):
+            result = notify_teacher(
+                self.db, school_id=1, recipient_user_id=101,
+                category="marks", title="Racing", message="Duplicate event",
+                source_module="marks", source_type="test", source_event_key=key,
+            )
+        self.assertIsNone(result)
+        self.assertEqual(
+            self.db.query(TeacherNotification).filter_by(source_event_key=key).count(),
+            1,
+        )
+        self.assertEqual(
+            self.db.query(TeacherPermission).filter_by(staff_id=8).count(), 1
+        )
+
+    def test_submission_requires_full_class_roster(self):
+        session = attendance_repo.get_or_create_session(
+            self.db, school_id=1, class_id=1, subject_id=3,
+            attendance_date=date.today(), staff_id=7,
+        )
+        attendance_repo.save_session_draft(
+            self.db, session,
+            [{"student_id": 1, "status": "Present"}],
+            staff_id=7, user_id=101,
+        )
+        with self.assertRaises(ConflictError):
+            attendance_repo.submit_session(self.db, session, 101)
+
+    def test_second_attendance_decision_conflicts(self):
+        session = self._draft_attendance()
+        attendance_repo.submit_session(self.db, session, 101)
+        row = next(
+            item for item in attendance_repo.session_rows(self.db, session.session_id)
+            if item.student_id == 2
+        )
+        request = attendance_repo.create_attendance_correction_request(
+            self.db, school_id=1, attendance=row, requested_status="Present",
+            reason="Timing", user_id=101, staff_id=7,
+        )
+        approved = attendance_repo.decide_attendance_correction_request(
+            self.db, 1, request.request_id, True, 103, "Verified"
+        )
+        self.assertEqual(approved.status, "approved")
+        with self.assertRaises(ConflictError):
+            attendance_repo.decide_attendance_correction_request(
+                self.db, 1, request.request_id, False, 103, "Changed mind"
+            )
+
+    def test_history_reason_can_hold_full_correction_reason(self):
+        from common.models import AttendanceHistory
+
+        self.assertEqual(AttendanceHistory.__table__.c.reason.type.length, 1000)
+        session = self._draft_attendance()
+        attendance_repo.submit_session(self.db, session, 101)
+        row = next(
+            item for item in attendance_repo.session_rows(self.db, session.session_id)
+            if item.student_id == 2
+        )
+        reason = "R" * 500
+        request = attendance_repo.create_attendance_correction_request(
+            self.db, school_id=1, attendance=row, requested_status="Present",
+            reason=reason, user_id=101, staff_id=7,
+        )
+        attendance_repo.decide_attendance_correction_request(
+            self.db, 1, request.request_id, True, 103, "Verified"
+        )
+        history = (
+            self.db.query(AttendanceHistory)
+            .filter_by(attendance_id=row.attendance_id)
+            .order_by(AttendanceHistory.history_id.desc())
+            .first()
+        )
+        self.assertGreater(len(history.reason), 255)
+
+    def test_notification_listing_paginates_before_loading_rows(self):
+        stamp = datetime(2026, 1, 1, 9, 0)
+        for index in range(3):
+            self.db.add(TeacherNotification(
+                school_id=1, recipient_user_id=101,
+                category="marks", title=f"Notice {index}", message="Body",
+                source_module="marks", source_type="test",
+                source_event_key=f"test:page:{index}", created_at=stamp,
+            ))
+        self.db.commit()
+        page = communication_repo.list_teacher_notifications(
+            self.db, 1, 101, page=1, page_size=2
+        )
+        self.assertEqual(page["total"], 3)
+        ids = [item["notification_id"] for item in page["items"]]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids, sorted(ids, reverse=True))
+
+    def test_mark_correction_request_requires_published_mark(self):
+        mark = self._published_math_mark()
+        session, exam = marks_repo.get_session_with_exam(
+            self.db, mark.examination_session_id
+        )
+        draft = marks_repo.create_session_mark(
+            self.db, session, exam, 2, 3, {"score": 70}, 101
+        )
+        with self.assertRaises(ConflictError):
+            marks_repo.create_mark_correction_request(
+                self.db, school_id=1, mark=draft,
+                payload={"score": 75, "assessment_status": "present"},
+                reason="Too early", user_id=101, staff_id=7,
+            )
+
+    def test_inactive_teacher_assignment_cannot_request_correction(self):
+        from common.models import TeacherClassSubject
+
+        mark = self._published_math_mark()
+        assignment = self.db.query(TeacherClassSubject).filter_by(
+            staff_id=7, class_id=1, subject_id=3
+        ).one()
+        assignment.is_active = False
+        self.db.commit()
+        with self.assertRaises(ForbiddenError):
+            marks_repo.create_mark_correction_request(
+                self.db, school_id=1, mark=mark,
+                payload={"score": 90, "assessment_status": "present"},
+                reason="No longer assigned", user_id=101, staff_id=7,
+            )
+
+    def test_pending_mark_corrections_are_unique_in_database(self):
+        mark = self._published_math_mark()
+        values = dict(
+            school_id=1, mark_id=mark.mark_id, reason="Queue",
+            requested_by=101, requested_by_staff=7, status="pending",
+        )
+        self.db.add(MarkCorrectionRequest(**values))
+        self.db.flush()
+        self.db.add(MarkCorrectionRequest(**values))
+        with self.assertRaises(IntegrityError):
+            self.db.flush()
+        self.db.rollback()
+
+    def test_second_mark_decision_conflicts(self):
+        mark = self._published_math_mark()
+        request = marks_repo.create_mark_correction_request(
+            self.db, school_id=1, mark=mark,
+            payload={"score": 88, "assessment_status": "present"},
+            reason="Totalling", user_id=101, staff_id=7,
+        )
+        approved = marks_repo.decide_mark_correction_request(
+            self.db, school_id=1, request_id=request.request_id,
+            approve=True, user_id=103, decision_note="Verified",
+        )
+        self.assertEqual(approved.status, "approved")
+        with self.assertRaises(ConflictError):
+            marks_repo.decide_mark_correction_request(
+                self.db, school_id=1, request_id=request.request_id,
+                approve=False, user_id=103, decision_note="Changed mind",
+            )
+
+    def test_mark_decision_stages_until_route_commit(self):
+        mark = self._published_math_mark()
+        request = marks_repo.create_mark_correction_request(
+            self.db, school_id=1, mark=mark,
+            payload={"score": 89, "assessment_status": "present"},
+            reason="Totalling", user_id=101, staff_id=7,
+        )
+        self.db.commit()
+        # The repository must not commit before the route creates the teacher
+        # notification; otherwise a notification failure leaves the decision
+        # durable with no inbox item and a retry reports "already decided".
+        with patch.object(self.db, "commit") as commit:
+            marks_repo.decide_mark_correction_request(
+                self.db, school_id=1, request_id=request.request_id,
+                approve=True, user_id=103, decision_note="Verified",
+            )
+        commit.assert_not_called()
+        self.assertEqual(
+            self.db.query(MarkCorrectionRequest).filter_by(
+                request_id=request.request_id
+            ).one().status,
+            "approved",
+        )
+
+    def test_class_teacher_who_also_teaches_sees_whole_class(self):
+        self.db.add_all([
+            Mark(student_id=2, subject_id=3, term="Term 1", score=91, max_marks=100),
+            Mark(student_id=2, subject_id=4, term="Term 1", score=85, max_marks=100),
+        ])
+        self.db.commit()
+        rows = self.marks_router.get_class_marks(
+            class_id=1, term="Term 1", school_id=None,
+            db=self.db, current_user=self.teacher7,
+        )
+        self.assertEqual({row.subject_id for row in rows}, {3, 4})
+
+    def test_mark_correction_schema_rejects_bad_status_and_long_reason(self):
+        schema = self.marks_router.MarkCorrectionRequestCreate
+        with self.assertRaises(ValidationError):
+            schema(mark_id=1, assessment_status="absnet")
+        with self.assertRaises(ValidationError):
+            schema(mark_id=1, reason="x" * 256)
+
+    def test_batch_gallery_title_stays_within_column_limit(self):
+        title = "A" * 150
+        titled = self.media_router._batch_gallery_title(title, 1, 2)
+        self.assertLessEqual(len(titled), 150)
+        self.assertTrue(titled.endswith(" (1/2)"))
+        self.assertEqual(self.media_router._batch_gallery_title(title, 1, 1), title)
 
 
 if __name__ == "__main__":

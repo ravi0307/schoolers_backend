@@ -143,7 +143,9 @@ def get_class_marks(
     if current_user.role == "teacher":
         actor = teacher_scope.require_teacher_actor(current_user)
         subject_ids = repo.get_subject_ids_for_class(db, actor, class_id)
-        if not subject_ids and teacher_scope.can_monitor_class(db, actor, class_id):
+        # A Class Teacher gets the whole class even when also teaching a
+        # subject here; a Subject Teacher stays limited to their own subjects.
+        if teacher_scope.is_class_teacher(db, actor, class_id):
             subject_ids = None
     return repo.get_for_class(db, class_id, subject_ids, term)
 
@@ -193,8 +195,13 @@ def _session_and_exam(db: Session, school_id: int, session_id: int):
 def _require_session_grader(db: Session, current_user: CurrentUser, session) -> None:
     """Teacher assigned to the session's class+subject, or own-school admin."""
     if current_user.role == "teacher":
+        full_session, exam = repo.get_session_with_exam(db, session.session_id)
+        if full_session is None or exam is None:
+            raise NotFoundError("Examination session not found")
         if not current_user.linked_person_id or not repo.teacher_assigned(
-            db, current_user.linked_person_id, session.class_id, session.subject_id
+            db, current_user.linked_person_id,
+            full_session.class_id, full_session.subject_id,
+            academic_year_id=exam.year_id, on_date=full_session.date,
         ):
             raise ForbiddenError("You don't teach this examination session")
 
@@ -441,7 +448,9 @@ def decide_mark_correction_request(
             source_event_key=f"marks:correction:{row.request_id}:{row.status}",
             deep_link="/teacher/academics/marks",
         )
-        db.commit()
+    # The repository now only flushes so the notification and the decision
+    # commit together. Commit even when there is no teacher to notify.
+    db.commit()
     return row
 
 
