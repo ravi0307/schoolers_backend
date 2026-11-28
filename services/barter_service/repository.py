@@ -693,7 +693,9 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
             raise AppError("An exchange listing needs an expected item or preferences")
 
     if "image_ids" in data:
-        desired_ids = list(dict.fromkeys(data["image_ids"] or []))
+        # Sort once so the validation locks and _attach_images take the same
+        # row order; client-supplied order must not create a deadlock cycle.
+        desired_ids = sorted(dict.fromkeys(data["image_ids"] or []))
         if len(desired_ids) > 8:
             raise AppError("A listing can have at most 8 images")
         current_ids = {image["image_id"] for image in _images_for(db, school_id, listing_id)}
@@ -1069,7 +1071,12 @@ def _exchange_offer_listing(
 
 def create_request(db: Session, school_id: int, current_user, data: dict) -> dict:
     parent = _parent(db, school_id, current_user)
-    listing = _visible_listing(db, school_id, data["listing_id"])
+    # Lock the listing before inserting: acceptance locks the same row and
+    # re-probes requests under that lock, so a create cannot race into the
+    # gap between accept's probe and its final reservation.
+    listing = _locked_listing_row(db, school_id, data["listing_id"])
+    if not _listing_is_visible(listing):
+        raise NotFoundError("Listing is not available")
     if _owns(listing, current_user.user_id, parent.name):
         raise ForbiddenError("You cannot request your own listing")
 
@@ -1173,11 +1180,17 @@ def _deal_locks_for_request(db: Session, school_id: int, probe: BarterRequest) -
 
     Accepting two competing requests used to lock the individual request rows
     first, then wait for the same listing in opposite orders. Taking all the
-    shared rows in one canonical order removes that deadlock path.
+    shared rows in one canonical order removes that deadlock path. Request ids
+    are discovered *after* the listing locks so a request created concurrently
+    with acceptance cannot slip past the probe.
     """
     listing_ids = {probe.listing_id}
     if probe.exchange_listing_id:
         listing_ids.add(probe.exchange_listing_id)
+    locked = {
+        (BarterListing, listing_id): _locked_listing_row(db, school_id, listing_id)
+        for listing_id in sorted(listing_ids)
+    }
     request_ids = {
         row.request_id
         for row in db.query(BarterRequest.request_id)
@@ -1192,13 +1205,13 @@ def _deal_locks_for_request(db: Session, school_id: int, probe: BarterRequest) -
         .all()
     }
     request_ids.add(probe.request_id)
-    return _lock_deal_rows(
-        db,
-        school_id,
-        listing_ids=listing_ids,
-        request_ids=request_ids,
-        transaction_ids=_transaction_ids_for_requests(db, school_id, request_ids),
-    )
+    for request_id in sorted(request_ids):
+        locked[(BarterRequest, request_id)] = _locked_request_row(db, school_id, request_id)
+    for transaction_id in sorted(_transaction_ids_for_requests(db, school_id, request_ids)):
+        locked[(BarterTransaction, transaction_id)] = _locked_transaction_row(
+            db, school_id, transaction_id
+        )
+    return locked
 
 
 def _deal_has_accepted_conflict(locked: dict, row: BarterRequest, listing_ids: set[int]) -> bool:
@@ -1793,8 +1806,14 @@ def _inquiry_dict(db: Session, school_id: int, row: BarterInquiry, current_user_
     )
     other_id = row.recipient_user_id if row.sender_user_id == current_user_id else row.sender_user_id
     other_name = _display_names(db, school_id, {other_id}).get(other_id, "Parent")
+    # Stored messages are historical records: older rows can contain the
+    # whitespace-only bodies that new input now rejects. Never re-validate on
+    # read, or one legacy message would break the whole inbox.
     messages = [
-        {**message, "body": _clean_inquiry_body(message.get("body"))}
+        {
+            **message,
+            "body": message.get("body") if isinstance(message.get("body"), str) else "",
+        }
         for message in (row.messages or [])
         if isinstance(message, dict)
     ]

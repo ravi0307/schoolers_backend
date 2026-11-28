@@ -22,12 +22,13 @@ from sqlalchemy.orm import sessionmaker
 
 from common.dependencies import CurrentUser
 from common.models import (
-    Base, BarterInquiry, BarterListing, Parent, School, User,
+    Base, BarterInquiry, BarterListing, BarterRequest, Parent, School, User,
 )
 import services.barter_service.repository as repo
 
 TABLES = [
-    "schools", "users", "parents", "barter_listings", "barter_inquiries",
+    "schools", "users", "parents", "barter_listings", "barter_requests",
+    "barter_transactions", "barter_inquiries",
 ]
 SCHOOL_A = 1
 NOW = datetime(2026, 11, 28, 10, 0, 0)
@@ -263,10 +264,14 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                         raise AssertionError(
                             "second worker bypassed the lock held by the first"
                         )
+                    # pg_stat_activity truncates long queries, so text filters
+                    # cannot match a trailing FOR UPDATE reliably. Row-lock
+                    # waits are visible through wait_event_type alone; exclude
+                    # this probe's own query.
                     cur.execute(
                         "SELECT 1 FROM pg_stat_activity "
                         "WHERE state = 'active' AND wait_event_type = 'Lock' "
-                        "AND query ILIKE '%FOR UPDATE%' LIMIT 1"
+                        "AND query NOT ILIKE '%pg_stat_activity%' LIMIT 1"
                     )
                     if cur.fetchone():
                         return
@@ -363,6 +368,55 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         bodies += [m["body"] for m in self._messages(second)]
         self.assertEqual(len(bodies), repo.INQUIRY_RATE_LIMIT)
         self.assertEqual(sum(body in ("First", "Second") for body in bodies), 1)
+    def test_request_created_during_acceptance_is_not_left_pending(self):
+        """A create that races an accept must observe the reserved listing."""
+        self.db.add_all([
+            Parent(
+                parent_id=102, school_id=SCHOOL_A, name="Parent C",
+                phone="902", email="c@example.com",
+            ),
+            User(
+                user_id=12, school_id=SCHOOL_A, role="parent", username="parentc",
+                password_hash="x", linked_person_id=102, is_active=True,
+            ),
+        ])
+        self.db.commit()
+        parent_c = CurrentUser(
+            user_id=12, role="parent", school_id=SCHOOL_A, linked_person_id=102
+        )
+        request_id = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": 1, "request_type": "purchase", "offered_price": 180},
+        )["request_id"]
+
+        results, errors = self._run_concurrently(
+            [
+                lambda db: repo.respond_request(
+                    db, SCHOOL_A, self.parent_a, request_id, "accept"
+                ),
+                lambda db: repo.create_request(
+                    db, SCHOOL_A, parent_c,
+                    {"listing_id": 1, "request_type": "purchase", "offered_price": 190},
+                ),
+            ],
+            lock_gate="_locked_listing_row",
+        )
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(errors), 0)
+        self.assertEqual(sum(item["status"] == "accepted" for item in results), 1)
+        # Whichever call acquired the listing lock first, the accept's
+        # re-probe under that lock must leave no competing live request.
+        self.assertEqual(
+            self.db.query(BarterRequest)
+            .filter(
+                BarterRequest.school_id == SCHOOL_A,
+                BarterRequest.requester_user_id == 12,
+                BarterRequest.status.in_(("pending", "countered", "accepted")),
+            )
+            .count(),
+            0,
+        )
 
 
 if __name__ == "__main__":

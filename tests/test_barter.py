@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image
 from pydantic import ValidationError
@@ -177,6 +177,13 @@ class BarterTests(unittest.TestCase):
         titles = {item["title"] for item in result["items"]}
         self.assertEqual(titles, {"School A book"})
         self.assertEqual(result["total"], 1)
+
+    def test_legacy_catalogue_returns_more_than_one_page(self):
+        for listing_id in range(1, 106):
+            self._listing(listing_id, title=f"Listing {listing_id}")
+        items = repo.legacy_active_listings(self.db, SCHOOL_A, self.parent_a)
+        self.assertEqual(len(items), 105)
+        self.assertEqual(items[0]["title"], "Listing 1")
 
     def test_cross_school_listing_cannot_be_fetched_by_id(self):
         self._listing(77, school_id=SCHOOL_B, seller=12, seller_name="Parent C")
@@ -586,6 +593,25 @@ class BarterTests(unittest.TestCase):
             repo.REDACTED_TITLE,
         )
 
+    def test_legacy_whitespace_inquiry_body_does_not_break_history(self):
+        self._listing(1)
+        inquiry = repo.create_inquiry(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "Hello"}
+        )
+        row = self.db.query(BarterInquiry).filter(
+            BarterInquiry.inquiry_id == inquiry["inquiry_id"]
+        ).one()
+        messages = [dict(message) for message in row.messages]
+        messages[0]["body"] = "   "
+        row.messages = messages
+        self.db.commit()
+        # Old rows were stored before whitespace input was rejected; reads must
+        # stay tolerant even though new input is validated.
+        self.assertEqual(
+            repo.list_inquiries(self.db, SCHOOL_A, self.parent_b)[0]["messages"][0]["body"],
+            "   ",
+        )
+
     def test_report_is_school_scoped(self):
         self._listing(1)
         cross = self._listing(2, school_id=SCHOOL_B, seller=12, seller_name="Parent C")
@@ -936,6 +962,21 @@ class BarterTests(unittest.TestCase):
                 self.db, SCHOOL_A, self.parent_a, sort=sort, page_size=100
             )["items"]
             self.assertEqual([item["listing_id"] for item in items], [3, 2, 1])
+
+    def test_update_locks_new_images_in_sorted_order(self):
+        self._listing(1)
+        locked = []
+
+        def fake_attachment(db, school_id, user_id, listing_id, image_id):
+            locked.append(image_id)
+            return MagicMock(listing_id=None)
+
+        with patch.object(repo, "_image_for_attachment", side_effect=fake_attachment), \
+                patch.object(repo, "_attach_images"):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, 1, {"image_ids": [3, 1, 2]}
+            )
+        self.assertEqual(locked, [1, 2, 3])
 
     def test_update_keeps_retained_images_and_removes_only_dropped(self):
         listing = self._listing(1)
