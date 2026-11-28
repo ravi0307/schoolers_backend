@@ -86,8 +86,10 @@ def create_media_with_students(
                 media_id=media.media_id, student_id=student_id, school_id=school_id
             )
         )
+    # Do not refresh after the commit: expire_on_commit can make that read open
+    # a new transaction, and a failure there must not look like a failed write
+    # to the upload handler (which would delete already-committed files).
     db.commit()
-    db.refresh(media)
     return media
 
 
@@ -156,8 +158,10 @@ def update_media(
         media.file_url = file_url
         media.media_kind = media_kind
         media.thumbnail_url = thumbnail_url
+    # The commit is the write boundary. Any post-commit read (including
+    # SQLAlchemy's lazy refresh) belongs to the caller, outside file-cleanup
+    # paths; a failed read must not delete files behind a committed row.
     db.commit()
-    db.refresh(media)
     return media
 
 
@@ -526,7 +530,17 @@ def list_parent_albums(
         "oldest": published.asc(),
         "updated": GalleryAlbum.modified_at.desc(),
     }[sort if sort in ("newest", "oldest", "updated") else "newest"]
-    rows = query.order_by(order).offset((page - 1) * page_size).limit(page_size).all()
+    tiebreaker = (
+        GalleryAlbum.album_id.asc()
+        if sort == "oldest"
+        else GalleryAlbum.album_id.desc()
+    )
+    rows = (
+        query.order_by(order, tiebreaker)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
     return {
         "items": [_album_view(db, row) for row in rows],
         "total": total,

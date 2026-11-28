@@ -397,7 +397,13 @@ def _route_response(route: Route, db: Session) -> dict:
             RouteStopProgress.route_id == route.route_id,
         ).all()
     }
-    stops_completed = sum(1 for p in progress_rows.values() if p.is_completed)
+    # Retired stops keep their historical progress rows, but they are no longer
+    # part of the route's live stop set and must not inflate completion counts.
+    active_stop_ids = {stop.stop_id for stop in stops}
+    stops_completed = sum(
+        1 for stop_id, p in progress_rows.items()
+        if stop_id in active_stop_ids and p.is_completed
+    )
     return {
         "route_id": route.route_id,
         "school_id": route.school_id,
@@ -482,6 +488,8 @@ def _mark_stop_progress(
         trip_progress = TripStopProgress(
             trip_id=trip.trip_id,
             stop_id=stop.stop_id,
+            stop_name=stop.name,
+            stop_order=stop.stop_order,
             scheduled_time=stop.stop_time,
             arrived_at=now if arrived else None,
             pickup_completed_at=now if pickup else None,
@@ -489,6 +497,10 @@ def _mark_stop_progress(
         )
         db.add(trip_progress)
     else:
+        if trip_progress.stop_name is None:
+            trip_progress.stop_name = stop.name
+        if trip_progress.stop_order is None:
+            trip_progress.stop_order = stop.stop_order
         if trip_progress.scheduled_time is None:
             trip_progress.scheduled_time = stop.stop_time
         if arrived and trip_progress.arrived_at is None:
@@ -741,11 +753,18 @@ def complete_route(
         for s in stops
     ):
         raise AppError("Cannot complete the route: not all stops have been completed")
+    # A retired stop must not keep a student's assignment pending forever.
+    # remove_stop clears those assignments; also exclude them here so rows
+    # retired through any other path cannot block completion.
+    active_stop_ids = db.query(RouteStop.stop_id).filter(
+        RouteStop.route_id == route_id,
+        RouteStop.is_active.is_(True),
+    )
     pending_pickups = (
         db.query(RouteStudent)
         .filter(
             RouteStudent.route_id == route_id,
-            RouteStudent.pickup_stop_id.isnot(None),
+            RouteStudent.pickup_stop_id.in_(active_stop_ids),
             RouteStudent.status == "pending",
         )
         .count()
@@ -754,7 +773,7 @@ def complete_route(
         db.query(RouteStudent)
         .filter(
             RouteStudent.route_id == route_id,
-            RouteStudent.drop_stop_id.isnot(None),
+            RouteStudent.drop_stop_id.in_(active_stop_ids),
             RouteStudent.status != "dropped",
         )
         .count()
@@ -911,8 +930,12 @@ def get_route_journey_detail(
     driver_name = driver[1].name if driver else None
     driver_pilot_id = driver[0].pilot_id if driver else None
 
+    # Historical rows for retired stops stay in route_stop_progress but are
+    # not part of the live stop set used for journey completion.
+    active_stop_ids = {stop.stop_id for stop in stops}
     stops_completed = sum(
-        1 for p in progress_rows.values() if p.is_completed
+        1 for stop_id, p in progress_rows.items()
+        if stop_id in active_stop_ids and p.is_completed
     )
     total_stops = len(stops)
     progress_percent = (
@@ -1015,7 +1038,11 @@ def list_routes_with_journey(
             .all()
         )
         total = len(stops)
-        completed = sum(1 for p in prog.values() if p.is_completed)
+        active_stop_ids = {stop.stop_id for stop in stops}
+        completed = sum(
+            1 for stop_id, p in prog.items()
+            if stop_id in active_stop_ids and p.is_completed
+        )
         current_stop_name = None
         if route.current_stop_id:
             current_stop_name = (
@@ -1191,10 +1218,28 @@ def remove_stop(db: Session, stop_id: int) -> None:
 
     TripStopProgress rows for completed trips reference route_stops; a hard
     delete would cascade away their recorded arrival/pickup/drop timestamps.
+    Student assignments to the stop are cleared to mirror the former ON DELETE
+    SET NULL behavior, so retired stops cannot block route completion.
     """
     stop = db.query(RouteStop).filter(RouteStop.stop_id == stop_id).first()
     if stop:
         stop.is_active = False
+        assignments = (
+            db.query(RouteStudent)
+            .filter(
+                RouteStudent.route_id == stop.route_id,
+                or_(
+                    RouteStudent.pickup_stop_id == stop_id,
+                    RouteStudent.drop_stop_id == stop_id,
+                ),
+            )
+            .all()
+        )
+        for assignment in assignments:
+            if assignment.pickup_stop_id == stop_id:
+                assignment.pickup_stop_id = None
+            if assignment.drop_stop_id == stop_id:
+                assignment.drop_stop_id = None
         db.commit()
 
 
@@ -2348,7 +2393,13 @@ def _trip_students(db: Session, trip_id: int) -> list[dict]:
 
 
 def _trip_stop_progress(db: Session, trip_id: int, route_id: int) -> list[dict]:
-    """Only this run's stop events, with the schedule snapshotted at write time."""
+    """Only this run's stop events, with stop identity snapshotted at write time.
+
+    Name, order and schedule come from TripStopProgress so renaming, reordering
+    or retiring a RouteStop cannot rewrite a completed trip. RouteStop is only
+    joined for stop_type and to serve rows written before the snapshot columns
+    existed (their NULL snapshots fall back to the still-referenced stop).
+    """
     rows = (
         db.query(TripStopProgress, RouteStop)
         .join(RouteStop, RouteStop.stop_id == TripStopProgress.stop_id)
@@ -2356,14 +2407,21 @@ def _trip_stop_progress(db: Session, trip_id: int, route_id: int) -> list[dict]:
             TripStopProgress.trip_id == trip_id,
             RouteStop.route_id == route_id,
         )
-        .order_by(RouteStop.stop_order, RouteStop.stop_id)
+        .order_by(
+            func.coalesce(TripStopProgress.stop_order, RouteStop.stop_order),
+            RouteStop.stop_id,
+        )
         .all()
     )
     return [
         {
             "stop_id": stop.stop_id,
-            "stop_name": stop.name,
-            "stop_order": stop.stop_order,
+            "stop_name": (
+                progress.stop_name if progress.stop_name is not None else stop.name
+            ),
+            "stop_order": (
+                progress.stop_order if progress.stop_order is not None else stop.stop_order
+            ),
             "stop_type": stop.stop_type,
             "scheduled_time": progress.scheduled_time,
             "arrived_at": progress.arrived_at,

@@ -23,15 +23,23 @@ DSN = os.environ.get(
     "postgresql://ravi:ravi@localhost:5432/schoolersdb",
 )
 PSQL = shutil.which("psql") or "psql"
-PG_ENV_KEYS = (
-    "sslmode", "sslrootcert", "sslcert", "sslkey", "channel_binding",
-    "target_session_attrs", "application_name", "options",
-)
+PG_ENV_KEYS = ("sslmode", "sslrootcert", "sslcert", "sslkey", "options")
+# libpq does not derive these variable names from the DSN parameter names.
+PG_ENV_OVERRIDES = {
+    "dbname": "PGDATABASE",
+    "application_name": "PGAPPNAME",
+    "channel_binding": "PGCHANNELBINDING",
+    "target_session_attrs": "PGTARGETSESSIONATTRS",
+}
 
 
-def _psql_env() -> dict[str, str]:
+def _pg_env_name(key: str) -> str:
+    return PG_ENV_OVERRIDES.get(key, f"PG{key.upper()}")
+
+
+def _psql_env(dsn: str = DSN) -> dict[str, str]:
     """Pass connection settings through the environment, never argv/stderr."""
-    url = make_url(DSN)
+    url = make_url(dsn)
     query = dict(url.query)
     env = os.environ.copy()
     values = {
@@ -43,10 +51,10 @@ def _psql_env() -> dict[str, str]:
     }
     for key, value in values.items():
         if value is not None:
-            env[f"PG{key.upper()}"] = str(value)
-    for key in PG_ENV_KEYS:
-        if key in query:
-            env[f"PG{key.upper()}"] = str(query[key])
+            env[_pg_env_name(key)] = str(value)
+    for key in (*PG_ENV_KEYS, *PG_ENV_OVERRIDES):
+        if key != "dbname" and key in query:
+            env[_pg_env_name(key)] = str(query[key])
     return env
 
 
@@ -208,6 +216,22 @@ class BarterPostgresMigrationTests(unittest.TestCase):
                 ])
                 # The cleanup must leave a state the unique index can accept.
                 self._run(self._local(_active_index(migration)))
+
+
+class PsqlEnvTests(unittest.TestCase):
+    def test_dsn_parameters_use_libpq_environment_names(self):
+        env = _psql_env(
+            "postgresql://user:secret@localhost:5432/mydb"
+            "?application_name=barter_tests&channel_binding=prefer"
+            "&target_session_attrs=read-write&sslmode=disable"
+        )
+        self.assertEqual(env["PGDATABASE"], "mydb")
+        self.assertEqual(env["PGAPPNAME"], "barter_tests")
+        self.assertEqual(env["PGCHANNELBINDING"], "prefer")
+        self.assertEqual(env["PGTARGETSESSIONATTRS"], "read-write")
+        self.assertEqual(env["PGSSLMODE"], "disable")
+        self.assertEqual(env["PGPASSWORD"], "secret")
+        self.assertNotIn("PGDBNAME", env)
 
 
 if __name__ == "__main__":

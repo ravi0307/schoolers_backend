@@ -544,6 +544,54 @@ class ParentGalleryTests(unittest.TestCase):
                 current_user=parent_user(),
             )
 
+    def test_preview_and_download_survive_a_school_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.db.query(Media).filter(Media.media_id == 1).one()
+                filename = save_media(
+                    b"\x89PNG\r\n\x1a\n",
+                    "image/png",
+                    school_id=1,
+                    school_name="Riverside School",
+                )
+                media.file_url = f"/api/v1/media/files/{filename}"
+                self.db.commit()
+                school = self.db.query(School).filter(School.school_id == 1).one()
+                school.name = "Riverside Academy"
+                self.db.commit()
+
+                download = self.router.parent_gallery_media_download(
+                    media_id=1,
+                    db=self.db,
+                    school_id=1,
+                    current_user=parent_user(),
+                )
+                self.assertEqual(download.status_code, 200)
+                preview = self.router.serve_media_file(filename, db=self.db)
+                self.assertTrue(Path(preview.path).is_file())
+
+    def test_nested_key_cannot_cross_into_another_school_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                nested = Path(tmp) / "2-hilltop" / "images"
+                nested.mkdir(parents=True, exist_ok=True)
+                (nested / "shared.jpg").write_bytes(b"\x89PNG\r\n\x1a\n")
+                media = self.db.query(Media).filter(Media.media_id == 1).one()
+                media.file_url = "/api/v1/media/files/2-hilltop/images/shared.jpg"
+                self.db.commit()
+
+                with self.assertRaises(NotFoundError):
+                    self.router.parent_gallery_media_download(
+                        media_id=1,
+                        db=self.db,
+                        school_id=1,
+                        current_user=parent_user(),
+                    )
+                with self.assertRaises(NotFoundError):
+                    self.router.serve_media_file(
+                        "2-hilltop/images/shared.jpg", db=self.db
+                    )
+
     def test_duplicate_reports_are_prevented_and_stored(self):
         payload = self.GalleryReportCreate(
             reason="privacy", description="Please review this photo"
@@ -666,6 +714,7 @@ class ParentGalleryTests(unittest.TestCase):
         self.assertEqual(persisted.publication_status, "published")
 
     def test_hidden_albums_do_not_notify_parents(self):
+        hidden = []
         for visibility, status in (("private", "published"), ("parents", "draft")):
             with self.subTest(visibility=visibility, status=status):
                 payload = self.GalleryAlbumCreate(
@@ -673,15 +722,38 @@ class ParentGalleryTests(unittest.TestCase):
                     visibility=visibility,
                     publication_status=status,
                 )
-                self.router.create_gallery_album(
+                album = self.router.create_gallery_album(
                     payload=payload,
                     background_tasks=None,
                     db=self.db,
                     school_id=1,
                     current_user=staff_user(),
                 )
+                hidden.append((album.album_id, visibility, status))
         notifications = self.db.query(ParentNotification).all()
         self.assertEqual(notifications, [])
+
+        # A title-only edit must not silently reapply published/parents
+        # defaults or notify parents about an album they cannot see.
+        for album_id, visibility, status in hidden:
+            with self.subTest(album_id=album_id, patch="title only"):
+                self.router.update_gallery_album(
+                    album_id=album_id,
+                    payload=self.GalleryAlbumUpdate(title=f"Renamed hidden {album_id}"),
+                    background_tasks=None,
+                    db=self.db,
+                    school_id=1,
+                    current_user=staff_user(),
+                )
+                persisted = (
+                    self.db.query(GalleryAlbum)
+                    .filter(GalleryAlbum.album_id == album_id)
+                    .one()
+                )
+                self.assertEqual(persisted.title, f"Renamed hidden {album_id}")
+                self.assertEqual(persisted.visibility, visibility)
+                self.assertEqual(persisted.publication_status, status)
+        self.assertEqual(self.db.query(ParentNotification).all(), [])
 
     # -- Signed preview URLs ---------------------------------------------
 

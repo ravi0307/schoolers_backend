@@ -28,7 +28,7 @@ def generate_thumbnail(
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(data)) as source:
+            with Image.open(BytesIO(data), formats=_SUPPORTED_FORMATS) as source:
                 if source.format not in _SUPPORTED_FORMATS:
                     return None
                 # Check before EXIF transpose/RGB conversion: those allocate a

@@ -48,6 +48,7 @@ except ModuleNotFoundError:  # imported from the repository root by tests
 PAGE_SIZE_CAP = 100
 MIN_COUNTER_PRICE = Decimal("0.01")
 REDACTED_TITLE = "Unavailable listing"
+REDACTED_PRICE = "Private"
 LISTING_STATUS_DRAFT = "draft"
 LISTING_TEXT_LIMITS = {
     "title": 150,
@@ -196,6 +197,28 @@ def _images_for(db: Session, school_id: int, listing_id: int) -> list[dict]:
     return [{"image_id": row.image_id, "file_url": row.file_url} for row in rows]
 
 
+def _images_for_listings(db: Session, school_id: int, listing_ids) -> dict[int, list[dict]]:
+    """Fetch active images for a whole catalogue in one query, grouped by listing."""
+    if not listing_ids:
+        return {}
+    rows = (
+        db.query(BarterImage)
+        .filter(
+            BarterImage.school_id == school_id,
+            BarterImage.listing_id.in_(set(listing_ids)),
+            BarterImage.is_active.is_(True),
+        )
+        .order_by(BarterImage.image_id)
+        .all()
+    )
+    grouped: dict[int, list[dict]] = {}
+    for row in rows:
+        grouped.setdefault(row.listing_id, []).append(
+            {"image_id": row.image_id, "file_url": row.file_url}
+        )
+    return grouped
+
+
 def _image_for_attachment(db: Session, school_id: int, user_id: int, listing_id: int, image_id: int):
     """Lock and re-read one image before deciding it may be claimed.
 
@@ -269,18 +292,26 @@ def _valid_counter_price(amount) -> bool:
 
 
 def _validate_listing_text(data: dict, *, require_title: bool = True) -> None:
-    """Apply the database column limits to direct repository callers too."""
+    """Apply the database column limits to direct repository callers too.
+
+    Bounded strings are trimmed in place so validation and persistence use the
+    same text: padded values that fit after trimming are accepted, while
+    genuinely overlong values still fail.
+    """
+    for field in LISTING_TEXT_LIMITS:
+        if isinstance(data.get(field), str):
+            data[field] = data[field].strip()
     if require_title or "title" in data:
         if not isinstance(data.get("title"), str):
             raise AppError("Title is required")
-        title = data["title"].strip()
+        title = data["title"]
         if not 2 <= len(title) <= LISTING_TEXT_LIMITS["title"]:
             raise AppError("Title must be between 2 and 150 characters")
     for field, limit in LISTING_TEXT_LIMITS.items():
         if field == "title":
             continue
         value = data.get(field)
-        if isinstance(value, str) and len(value.strip()) > limit:
+        if isinstance(value, str) and len(value) > limit:
             raise AppError(f"{field} must be at most {limit} characters")
 
 
@@ -309,6 +340,7 @@ def _listing_dict(
     parent_name: str,
     favourite_ids: set[int] | None = None,
     school_name: str | None = None,
+    images: list[dict] | None = None,
 ) -> dict:
     is_favourite = (
         listing.listing_id in favourite_ids
@@ -347,7 +379,7 @@ def _listing_dict(
         "created_at": _iso(listing.created_at),
         "updated_at": _iso(listing.modified_at),
         "school_name": school_name if school_name is not None else _school_name(db, school_id),
-        "images": _images_for(db, school_id, listing.listing_id),
+        "images": images if images is not None else _images_for(db, school_id, listing.listing_id),
         "is_favourite": is_favourite,
         "is_own": _owns(listing, user_id, parent_name),
     }
@@ -487,8 +519,12 @@ def legacy_active_listings(db: Session, school_id: int, current_user) -> list[di
         .all()
     }
     school_name = _school_name(db, school_id)
+    images = _images_for_listings(db, school_id, [row.listing_id for row in rows])
     return [
-        _listing_dict(db, school_id, row, current_user.user_id, parent.name, favourite_ids, school_name)
+        _listing_dict(
+            db, school_id, row, current_user.user_id, parent.name, favourite_ids, school_name,
+            images=images.get(row.listing_id, []),
+        )
         for row in rows
     ]
 
@@ -519,7 +555,12 @@ def get_listing(db: Session, school_id: int, current_user, listing_id: int) -> d
         if not _listing_is_visible(listing):
             db.rollback()
             raise NotFoundError("Listing is not available")
+        # Commit expires ORM rows; build the response from the row that passed
+        # the visibility check so a later seller save cannot be reloaded into
+        # this reply after the commit.
+        payload = _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
         db.commit()
+        return payload
     return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
 
 
@@ -667,7 +708,7 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
         listing.listing_type = data["listing_type"]
     if data.get("price") is not None:
         legacy_amount = _parse_price_amount(data["price"])
-        if not _valid_price(legacy_amount):
+        if legacy_amount is None or not _valid_price(legacy_amount):
             raise AppError("Asking price must be between 0 and 9999999999.99")
         listing.price_amount = legacy_amount
         if listing.listing_type == "sale":
@@ -814,9 +855,14 @@ def _deal_lock_context_for_listing(db: Session, school_id: int, listing_id: int)
     """Lock a listing and every deal touching it in listing -> request -> order."""
     probes = _accepted_deal_probe_rows(db, school_id, listing_id)
     deal_ids = sorted({row.request_id for row in probes})
-    listing_ids = {listing_id} | {
-        row.exchange_listing_id for row in probes if row.exchange_listing_id
-    }
+    # A deal may be discovered from either side of an exchange. Lock both its
+    # target and its offered listing, otherwise cancelling from the offered
+    # side leaves the target reserved.
+    listing_ids = {listing_id}
+    for row in probes:
+        listing_ids.add(row.listing_id)
+        if row.exchange_listing_id:
+            listing_ids.add(row.exchange_listing_id)
     locked = _lock_deal_rows(
         db,
         school_id,
@@ -1417,7 +1463,7 @@ def counter_request(db: Session, school_id: int, current_user, request_id: int, 
         raise ForbiddenError("Only the listing owner can counter an offer")
     if row.status not in ("pending", "countered"):
         raise ConflictError("This request is no longer active")
-    if listing.listing_type != "sale":
+    if listing.listing_type != "sale" or row.request_type not in ("purchase", "offer"):
         raise AppError("Only sale listings can have a counter price")
     price = data.get("counter_price")
     if not _valid_counter_price(price):
@@ -1680,7 +1726,12 @@ def list_favourites(db: Session, school_id: int, current_user) -> list[dict]:
             "favourite_id": favourite.favourite_id,
             "listing_id": listing.listing_id,
             "title": REDACTED_TITLE if listing.status == LISTING_STATUS_DRAFT else listing.title,
-            "price": _display_price(listing),
+            # A draft's later price is private, like its title.
+            "price": (
+                REDACTED_PRICE
+                if listing.status == LISTING_STATUS_DRAFT
+                else _display_price(listing)
+            ),
             "listing_type": listing.listing_type or "sale",
             "status": listing.status or "active",
             "created_at": _iso(favourite.created_at),

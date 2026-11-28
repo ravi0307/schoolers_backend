@@ -347,11 +347,15 @@ class MediaStorageTests(unittest.TestCase):
 
     def test_video_content_validation_checks_real_headers(self):
         validate_media_content(mp4_bytes(), "video/mp4")
-        validate_media_content(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01webm", "video/webm")
+        # EBML header (id 1A45DFA3, size 7) containing DocType (4282, size 4).
+        validate_media_content(b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm", "video/webm")
         with self.assertRaises(ValueError):
             validate_media_content(b"plain text with ftyp inside", "video/mp4")
         with self.assertRaises(ValueError):
             validate_media_content(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01matroska", "video/webm")
+        # "webm" as a substring of an unrelated element is not a DocType.
+        with self.assertRaises(ValueError):
+            validate_media_content(b"\x1a\x45\xdf\xa3\x8b\x42\x86\x88not_webm", "video/webm")
 
     def test_save_media_stores_video_and_image(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -681,6 +685,24 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 response = self.router.serve_media_file(Path(media.file_url).name, db=self.session)
                 self.assertEqual(response.media_type, "video/quicktime")
 
+    def test_serve_finds_file_after_school_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = asyncio.run(self._upload(png_bytes(), "image/png"))
+                old_dir = self._school_dir(Path(tmp), 1, "Test School", "images")
+                old_file = old_dir / Path(media.file_url).name
+                self.assertTrue(old_file.is_file())
+
+                school = self.session.query(School).filter(School.school_id == 1).one()
+                school.name = "Renamed School"
+                self.session.commit()
+
+                response = self.router.serve_media_file(
+                    Path(media.file_url).name, db=self.session
+                )
+                self.assertEqual(response.media_type, "image/png")
+                self.assertEqual(Path(response.path), old_file)
+
     def test_upload_persists_optional_class(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
@@ -802,6 +824,155 @@ class MediaRouterHandlerTests(unittest.TestCase):
                         set_class_id=False, file=FakeUpload(b"%PDF", "application/pdf"),
                         db=self.session, school_id=1, current_user=_teacher(7),
                     ))
+
+    def test_multipart_text_limits_are_checked_before_any_file_write(self):
+        user = _teacher(7)
+        with patch.object(self.router, "save_media") as save:
+            with self.assertRaisesRegex(AppError, "150 characters"):
+                asyncio.run(self.router.upload_media(
+                    title="x" * 151,
+                    class_id=None,
+                    file=FakeUpload(png_bytes(), "image/png"),
+                    db=self.session,
+                    school_id=1,
+                    current_user=user,
+                ))
+            with self.assertRaisesRegex(AppError, "500 characters"):
+                asyncio.run(self.router.upload_media(
+                    title="Valid title",
+                    class_id=None,
+                    file=FakeUpload(png_bytes(), "image/png"),
+                    description="x" * 501,
+                    db=self.session,
+                    school_id=1,
+                    current_user=user,
+                ))
+            save.assert_not_called()
+
+        with patch.object(self.router, "save_media") as save:
+            with self.assertRaisesRegex(AppError, "500 characters"):
+                asyncio.run(self.router.update_media(
+                    media_id=2,
+                    title=None,
+                    class_id=None,
+                    set_class_id=False,
+                    file=FakeUpload(png_bytes(), "image/png"),
+                    description="x" * 501,
+                    db=self.session,
+                    school_id=1,
+                    current_user=user,
+                ))
+            save.assert_not_called()
+
+    def test_upload_does_not_treat_post_commit_refresh_as_failed_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                # The repository commits the media row itself; a later read must
+                # not be mistaken for a failed write that needs file cleanup.
+                with patch.object(
+                    self.session, "refresh", side_effect=RuntimeError("post-commit read failed")
+                ):
+                    media = asyncio.run(self._upload(png_bytes(), "image/png"))
+                sdir = self._school_dir(Path(tmp), 1, "Test School", "images")
+                self.assertTrue((sdir / Path(media.file_url).name).is_file())
+                self.assertIsNotNone(self.session.get(Media, media.media_id))
+
+    def test_failed_update_cleans_only_the_new_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                original = asyncio.run(self._upload(png_bytes(), "image/png", title="Before"))
+                old_name = Path(original.file_url).name
+                sdir = self._school_dir(Path(tmp), 1, "Test School", "images")
+                self.assertTrue((sdir / old_name).is_file())
+
+                real_save = self.router.save_media
+                saved = []
+
+                def track_save(*args, **kwargs):
+                    name = real_save(*args, **kwargs)
+                    saved.append(name)
+                    return name
+
+                with patch.object(self.router, "save_media", side_effect=track_save), \
+                        patch.object(
+                            self.router.repo,
+                            "update_media",
+                            side_effect=RuntimeError("write failed"),
+                        ):
+                    with self.assertRaises(RuntimeError):
+                        asyncio.run(self.router.update_media(
+                            media_id=original.media_id,
+                            title=None,
+                            class_id=None,
+                            set_class_id=False,
+                            file=FakeUpload(mp4_bytes(), "video/mp4"),
+                            db=self.session,
+                            school_id=1,
+                            current_user=_teacher(7),
+                        ))
+                self.assertEqual(len(saved), 1)
+                vdir = self._school_dir(Path(tmp), 1, "Test School", "videos")
+                self.assertFalse((vdir / saved[0]).exists(), "new file must be removed")
+                self.assertTrue((sdir / old_name).is_file(), "old file must be kept")
+                self.assertEqual(
+                    self.session.get(Media, original.media_id).file_url,
+                    original.file_url,
+                )
+
+    def test_update_keeps_replacement_after_post_commit_read_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                real_save = self.router.save_media
+                saved = []
+
+                def track_save(*args, **kwargs):
+                    name = real_save(*args, **kwargs)
+                    saved.append(name)
+                    return name
+
+                with patch.object(self.router, "save_media", side_effect=track_save):
+                    with patch.object(
+                        self.session,
+                        "refresh",
+                        side_effect=RuntimeError("post-commit read failed"),
+                    ):
+                        asyncio.run(self.router.update_media(
+                            media_id=2,
+                            title=None,
+                            class_id=None,
+                            set_class_id=False,
+                            file=FakeUpload(mp4_bytes(), "video/mp4"),
+                            db=self.session,
+                            school_id=1,
+                            current_user=_teacher(7),
+                        ))
+                vdir = self._school_dir(Path(tmp), 1, "Test School", "videos")
+                self.assertTrue((vdir / saved[0]).is_file())
+
+    def test_update_removes_superseded_nested_legacy_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                legacy_dir = self._school_dir(Path(tmp), 1, "Test School", "images")
+                legacy_dir.mkdir(parents=True, exist_ok=True)
+                legacy = legacy_dir / "legacy.png"
+                legacy.write_bytes(png_bytes())
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                media.file_url = "/api/v1/media/files/1-test-school/images/legacy.png"
+                media.media_kind = "image"
+                self.session.commit()
+
+                updated = asyncio.run(self.router.update_media(
+                    media_id=2,
+                    title=None,
+                    class_id=None,
+                    set_class_id=False,
+                    file=FakeUpload(mp4_bytes(), "video/mp4"),
+                    db=self.session,
+                    school_id=1,
+                    current_user=_teacher(7),
+                ))
+                self.assertFalse(legacy.exists(), "nested legacy file must be unlinked")
+                self.assertNotEqual(Path(updated.file_url).name, "legacy.png")
 
     def test_update_handler_cannot_cross_school(self):
         with self.assertRaises(NotFoundError):

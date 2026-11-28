@@ -153,6 +153,11 @@ CREATE INDEX IF NOT EXISTS idx_gallery_report_school_status ON schoolers.gallery
 
 -- One active report per parent and media item. Deleted users leave NULL
 -- reporter ids, which the partial unique index intentionally permits.
+-- Hold a table lock across cleanup and index creation so a report writer
+-- cannot insert a duplicate in the gap between the UPDATE and the index.
+BEGIN;
+LOCK TABLE schoolers.gallery_media_reports IN SHARE ROW EXCLUSIVE MODE;
+
 UPDATE schoolers.gallery_media_reports AS duplicate
    SET status = 'dismissed', reviewed_at = now()
  WHERE duplicate.status IN ('open', 'in_review')
@@ -170,3 +175,5 @@ UPDATE schoolers.gallery_media_reports AS duplicate
 CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_report_active
     ON schoolers.gallery_media_reports (school_id, media_id, reported_by)
     WHERE status IN ('open', 'in_review');
+
+COMMIT;

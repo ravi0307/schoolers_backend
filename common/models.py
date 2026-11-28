@@ -665,8 +665,8 @@ class RouteStop(AuditColumnsMixin, Base):
     stop_time = Column(String(15), nullable=False)
     stop_type = Column(String(10), nullable=False)
     stop_order = Column(Integer, nullable=False, default=1)
-    # Removed stops are retired instead of deleted: completed trips join this
-    # row for historical stop order/name and must keep that reference.
+    # Removed stops are retired instead of deleted so live timetable/route
+    # views keep their reference; completed trips carry their own snapshots.
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
 
@@ -754,6 +754,11 @@ class TripStopProgress(AuditColumnsMixin, Base):
     progress_id = Column(Integer, primary_key=True)
     trip_id = Column(Integer, ForeignKey("trips.trip_id", ondelete="CASCADE"), nullable=False)
     stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="CASCADE"), nullable=False)
+    # Snapshots of RouteStop.name/stop_order when the event was recorded.
+    # Renaming, reordering or retiring a stop must not rewrite a completed
+    # trip's reported stop history; RouteStop stays the live route/timetable view.
+    stop_name = Column(String(120), nullable=True)
+    stop_order = Column(Integer, nullable=True)
     # Snapshot of RouteStop.stop_time when the event was recorded. Later
     # timetable edits must not rewrite a completed trip's reported schedule.
     scheduled_time = Column(String(15), nullable=True)

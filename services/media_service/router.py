@@ -9,6 +9,7 @@ Legacy rows may store a nested key such as ``<school>/images/<filename>``;
 those are served by the companion path route after strict validation.
 """
 import logging
+import re
 from datetime import date
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from fastapi.params import File as FileParam, Form as FormParam, Query as QueryP
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+import common.storage as storage
 from common.config import settings
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
@@ -31,7 +33,6 @@ from common.parent_notifications import (
 )
 from common.storage import (
     ALLOWED_VIDEO_TYPES,
-    delete_stored_media,
     media_type_for_filename,
     resolve_upload_path,
     save_media,
@@ -88,6 +89,21 @@ def _media_kind_for(content_type: str) -> str:
     return "video" if content_type in ALLOWED_VIDEO_TYPES else "image"
 
 
+def _validate_multipart_text(title: str | None, description: str | None) -> None:
+    """Apply Media column limits before any bytes are written to storage.
+
+    FastAPI does not validate raw ``Form`` parameters against MediaCreate, so
+    direct multipart uploads must enforce the same limits explicitly.
+    """
+    if title is not None:
+        if not title.strip():
+            raise AppError("Title cannot be empty")
+        if len(title) > 150:
+            raise AppError("Title must be 150 characters or fewer")
+    if description is not None and len(description) > 500:
+        raise AppError("Description must be 500 characters or fewer")
+
+
 def _file_response(path: Path, filename: str) -> FileResponse:
     """Serve bytes without caching; sandbox legacy SVG on the API origin."""
     media_type = media_type_for_filename(filename)
@@ -100,6 +116,19 @@ def _file_response(path: Path, filename: str) -> FileResponse:
 # Path shapes minted by older seed/import scripts. New uploads only ever use
 # the flat form; the nested form is kept readable for backward compatibility.
 _STORAGE_CATEGORIES = {"images", "videos", "documents"}
+_SCHOOL_DIR_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def _is_school_directory(name: str, school_id: int) -> bool:
+    """Accept only a slug directory belonging to this exact school id."""
+    prefix = f"{school_id}-"
+    slug = name[len(prefix):] if name.startswith(prefix) else ""
+    return bool(slug) and bool(_SCHOOL_DIR_SLUG.fullmatch(slug))
+
+
+def _current_school_directory(school_id: int, school_name: str | None) -> str:
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", (school_name or "").strip()).strip("-").lower()
+    return f"{school_id}-{slug or 'school'}"
 
 
 def _safe_media_basename(file_path: str) -> str:
@@ -149,6 +178,7 @@ async def upload_media(
     album_id = _plain(album_id)
     class_id = _plain(class_id)
     student_ids = _plain(student_ids, [])
+    _validate_multipart_text(title, description)
 
     content_type = file.content_type or ""
     data = await file.read()
@@ -204,10 +234,13 @@ async def upload_media(
             student_ids,
         )
     except Exception:
+        # The repository commits inside create_media_with_students and performs
+        # no post-commit reads, so reaching this block means the write itself
+        # failed. Removing the files is therefore safe.
         db.rollback()
-        delete_stored_media(file_url, school_id=school_id, school_name=school_name, category=media_kind)
+        _delete_media_key(file_url, school_id, media_kind, school_name=school_name)
         if thumbnail_url:
-            delete_stored_media(thumbnail_url, school_id=school_id, school_name=school_name, category="images")
+            _delete_media_key(thumbnail_url, school_id, "image", school_name=school_name)
         raise
 
     # Draft/private albums stay valid upload targets, but their titles and
@@ -278,11 +311,17 @@ def serve_nested_media_file(
     return _serve_media_file(file_path, expires, token, db)
 
 
-def _storage_location(file_url: str, media_kind: str | None = None, thumbnail: bool = False):
+def _storage_location(
+    file_url: str,
+    media_kind: str | None = None,
+    thumbnail: bool = False,
+    school_id: int | None = None,
+):
     """Validate a stored key and resolve its category directory.
 
-    Preview, download and thumbnails all go through here so a nested legacy
-    image key cannot resolve to the videos directory (or vice versa).
+    Preview, download, thumbnails and cleanup all go through here so a nested
+    legacy image key cannot resolve to the videos directory (or vice versa),
+    and a key cannot claim another school's directory segment.
     """
     if not file_url:
         raise NotFoundError("File not found")
@@ -292,6 +331,8 @@ def _storage_location(file_url: str, media_kind: str | None = None, thumbnail: b
     if "?" in basename or "#" in basename:
         raise NotFoundError("File not found")
     parts = Path(key).parts
+    if school_id is not None and len(parts) == 3 and not _is_school_directory(parts[0], school_id):
+        raise NotFoundError("File not found")
     nested_category = parts[-2] if len(parts) > 1 else None
     expected_category = (
         "images"
@@ -303,6 +344,90 @@ def _storage_location(file_url: str, media_kind: str | None = None, thumbnail: b
     if expected_category and nested_category and nested_category != expected_category:
         raise NotFoundError("File not found")
     return basename, expected_category or nested_category or "images", parts
+
+
+def _resolve_media_path(
+    basename: str,
+    school_id: int,
+    category: str,
+    school_name: str | None = None,
+    nested_school_dir: str | None = None,
+) -> Path:
+    """Find a file without depending on the school's *current* name.
+
+    The school id is the stable owner. New files live under ``<id>-<slug>``,
+    but a master can rename a school without moving bytes; older keys must stay
+    reachable. Only directories with this school's id prefix are considered, so
+    a crafted key can never cross into another school's storage.
+    """
+    candidates = []
+    if nested_school_dir:
+        if not _is_school_directory(nested_school_dir, school_id):
+            raise NotFoundError("File not found")
+        candidates.append(storage.get_upload_dir() / nested_school_dir / category / basename)
+    if school_name is not None:
+        candidates.append(
+            storage.get_upload_dir()
+            / _current_school_directory(school_id, school_name)
+            / category
+            / basename
+        )
+    root = storage.get_upload_dir()
+    try:
+        directories = sorted(
+            (entry for entry in root.iterdir() if entry.is_dir()),
+            key=lambda entry: entry.name,
+        )
+    except OSError:
+        directories = []
+    candidates.extend(
+        directory / category / basename
+        for directory in directories
+        if _is_school_directory(directory.name, school_id)
+    )
+    for candidate in dict.fromkeys(candidates):
+        if candidate.is_file():
+            return candidate
+    # Old flat uploads live outside the per-school tree. resolve_upload_path
+    # keeps that legacy lookup in one place and validates the basename again.
+    try:
+        return resolve_upload_path(
+            basename,
+            school_id=school_id,
+            school_name=school_name,
+            category=category,
+        )
+    except FileNotFoundError:
+        raise NotFoundError("File not found") from None
+
+
+def _delete_media_key(
+    file_url: str | None,
+    school_id: int,
+    category: str | None,
+    school_name: str | None = None,
+) -> bool:
+    """Unlink a stored gallery key, including nested legacy school keys."""
+    if not file_url:
+        return False
+    basename, resolved_category, parts = _storage_location(
+        file_url, media_kind=category, school_id=school_id
+    )
+    try:
+        path = _resolve_media_path(
+            basename,
+            school_id,
+            resolved_category,
+            school_name=school_name,
+            nested_school_dir=parts[0] if len(parts) == 3 else None,
+        )
+    except (NotFoundError, FileNotFoundError):
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def _serve_media_file(file_path, expires, token, db):
@@ -325,20 +450,16 @@ def _serve_media_file(file_path, expires, token, db):
         file_url,
         media_kind=media.media_kind,
         thumbnail=media.thumbnail_url == file_url,
+        school_id=media.school_id,
     )
-    if len(parts) == 3 and not parts[0].startswith(f"{media.school_id}-"):
-        raise NotFoundError("File not found")
-
     school = db.query(School).filter(School.school_id == media.school_id).first()
-    try:
-        path = resolve_upload_path(
-            basename,
-            school_id=media.school_id,
-            school_name=school.name if school else None,
-            category=category,
-        )
-    except FileNotFoundError:
-        raise NotFoundError("File not found") from None
+    path = _resolve_media_path(
+        basename,
+        media.school_id,
+        category,
+        school_name=school.name if school else None,
+        nested_school_dir=parts[0] if len(parts) == 3 else None,
+    )
     return _file_response(path, basename)
 
 
@@ -369,8 +490,7 @@ async def update_media(
     set_album_id = _plain(set_album_id, False)
     file = _plain(file)
 
-    if title is not None and not title.strip():
-        raise AppError("Title cannot be empty")
+    _validate_multipart_text(title, description)
     if set_album_id and album_id is not None:
         repo.get_album_for_write(db, school_id, album_id)
     if not (
@@ -404,36 +524,42 @@ async def update_media(
     previous_file_url = media.file_url
     previous_thumbnail_url = media.thumbnail_url
     original_media_kind = media.media_kind  # Capture before update_media changes it
-    updated = repo.update_media(
-        db,
-        media_id,
-        media,
-        title=title,
-        class_id=class_id,
-        set_class_id=set_class_id,
-        file_url=new_file_url,
-        media_kind=media_kind,
-        description=description,
-        album_id=album_id,
-        set_album_id=set_album_id,
-        thumbnail_url=thumbnail_url,
-    )
+    try:
+        updated = repo.update_media(
+            db,
+            media_id,
+            media,
+            title=title,
+            class_id=class_id,
+            set_class_id=set_class_id,
+            file_url=new_file_url,
+            media_kind=media_kind,
+            description=description,
+            album_id=album_id,
+            set_album_id=set_album_id,
+            thumbnail_url=thumbnail_url,
+        )
+    except Exception:
+        # A failed commit leaves the row pointing at the old file, so only the
+        # newly written files may be removed. A post-commit read failure is not
+        # in this path: update_media commits and returns without reading again.
+        db.rollback()
+        if new_file_url is not None:
+            school_name = _get_school_name(db, school_id)
+            _delete_media_key(new_file_url, school_id, media_kind, school_name=school_name)
+            if thumbnail_url:
+                _delete_media_key(thumbnail_url, school_id, "image", school_name=school_name)
+        raise
     # Only unlink after the row is committed and no longer points at the old
     # file, so a failure here can never leave a dangling reference.
     if new_file_url is not None:
         school_name = _get_school_name(db, school_id)
-        delete_stored_media(
-            previous_file_url,
-            school_id=school_id,
-            school_name=school_name,
-            category=original_media_kind,
+        _delete_media_key(
+            previous_file_url, school_id, original_media_kind, school_name=school_name
         )
         if previous_thumbnail_url and previous_thumbnail_url != new_file_url:
-            delete_stored_media(
-                previous_thumbnail_url,
-                school_id=school_id,
-                school_name=school_name,
-                category="images",
+            _delete_media_key(
+                previous_thumbnail_url, school_id, "image", school_name=school_name
             )
     return updated
 
@@ -653,16 +779,19 @@ def parent_gallery_media_download(
     media = repo.parent_media_row(db, school_id, media_id)
     if not media.allow_download or not media.file_url:
         raise ForbiddenError("Download is not permitted for this media")
-    basename, category, _ = _storage_location(media.file_url, media_kind=media.media_kind)
+    basename, category, parts = _storage_location(
+        media.file_url, media_kind=media.media_kind, school_id=school_id
+    )
     school = db.query(School).filter(School.school_id == school_id).first()
     try:
-        path = resolve_upload_path(
+        path = _resolve_media_path(
             basename,
-            school_id=school_id,
+            school_id,
+            category,
             school_name=school.name if school else None,
-            category=category,
+            nested_school_dir=parts[0] if len(parts) == 3 else None,
         )
-    except FileNotFoundError:
+    except NotFoundError:
         raise NotFoundError("Media file is unavailable") from None
     # Audit the sensitive operation without logging a storage path or token.
     logger.info(

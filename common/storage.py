@@ -346,7 +346,9 @@ def _validate_raster(data: bytes, content_type: str) -> None:
                 image.verify()
             with Image.open(BytesIO(data)) as image:
                 image.load()
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ValueError(f"Image exceeds the {MAX_IMAGE_PIXELS:,}-pixel limit") from None
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
         raise ValueError("File content does not match its media type") from None
     finally:
         Image.MAX_IMAGE_PIXELS = previous_limit
@@ -389,14 +391,16 @@ def _validate_iso_media(data: bytes) -> None:
         raise invalid
     box_size = int.from_bytes(data[:4], "big")
     if box_size == 1:  # 64-bit largesize form
-        if len(data) < 20:
+        if len(data) < 24:
             raise invalid
         box_size = int.from_bytes(data[8:16], "big")
+        if box_size < 24 or box_size > len(data):
+            raise invalid
         brand = data[16:20]
     else:
+        if box_size < 16 or box_size > len(data):
+            raise invalid
         brand = data[8:12]
-    if box_size < 8 or box_size > len(data):
-        raise invalid
     if not all(
         byte == 0x20 or 48 <= byte <= 57 or 65 <= byte <= 90 or 97 <= byte <= 122
         for byte in brand
@@ -405,6 +409,54 @@ def _validate_iso_media(data: bytes) -> None:
 
 
 def _validate_webm(data: bytes) -> None:
-    """Require the EBML magic and a WebM DocType in the leading header."""
-    if len(data) < 12 or data[:4] != b"\x1a\x45\xdf\xa3" or b"webm" not in data[:64]:
-        raise ValueError("File content does not match its media type")
+    """Require a DocType element equal to ``webm`` in the bounded EBML header."""
+    invalid = ValueError("File content does not match its media type")
+    if len(data) < 4 or data[:4] != b"\x1a\x45\xdf\xa3":
+        raise invalid
+
+    def read_vint(pos: int, end: int, max_bytes: int, is_size: bool):
+        """Decode one EBML VINT; IDs are raw bytes, sizes are their integer value."""
+        if pos >= end:
+            return None
+        first = data[pos]
+        marker = 0x80
+        length = 0
+        for candidate in range(1, max_bytes + 1):
+            if first & marker:
+                length = candidate
+                break
+            marker >>= 1
+        if not length or pos + length > end:
+            return None
+        if is_size:
+            value = first & (marker - 1)
+            for byte in data[pos + 1:pos + length]:
+                value = (value << 8) | byte
+            if value == (1 << (7 * length)) - 1:  # unknown size
+                return None
+            return value, pos + length
+        return data[pos:pos + length], pos + length
+
+    header = read_vint(4, len(data), 8, is_size=True)
+    if header is None:
+        raise invalid
+    header_size, pos = header
+    end = min(pos + header_size, len(data))
+    while pos < end:
+        element = read_vint(pos, end, 4, is_size=False)
+        if element is None:
+            break
+        element_id, value_pos = element
+        payload = read_vint(value_pos, end, 8, is_size=True)
+        if payload is None:
+            break
+        size, payload_pos = payload
+        payload_end = payload_pos + size
+        if payload_end > end:
+            break
+        if element_id == b"\x42\x82":  # DocType
+            if data[payload_pos:payload_end] != b"webm":
+                raise invalid
+            return
+        pos = payload_end
+    raise invalid

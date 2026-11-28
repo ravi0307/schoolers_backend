@@ -258,6 +258,9 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         deadline = time.monotonic() + timeout
         conn = psycopg2.connect(DSN, connect_timeout=3)
         try:
+            # Without autocommit, psycopg keeps one snapshot and can miss a
+            # worker that starts blocking after the first poll.
+            conn.autocommit = True
             with conn.cursor() as cur:
                 while time.monotonic() < deadline:
                     if second_acquired.is_set():

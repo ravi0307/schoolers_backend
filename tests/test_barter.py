@@ -487,7 +487,11 @@ class BarterTests(unittest.TestCase):
         self.db.commit()
         favourite = repo.list_favourites(self.db, SCHOOL_A, self.parent_b)[0]
         self.assertEqual(favourite["title"], repo.REDACTED_TITLE)
-        self.assertEqual(favourite["price"], "₹999.00")
+        # A later draft price is private: it must not leak to a non-owner.
+        self.assertNotEqual(favourite["price"], "₹999.00")
+        self.assertEqual(favourite["price"], repo.REDACTED_PRICE)
+        repo.remove_favourite(self.db, SCHOOL_A, self.parent_b, 1)
+        self.assertEqual(repo.list_favourites(self.db, SCHOOL_A, self.parent_b), [])
 
     def test_images_must_belong_to_uploader_and_school(self):
         own = BarterImage(
@@ -1687,6 +1691,164 @@ class BarterTests(unittest.TestCase):
                 ])
             save_media.assert_not_called()
         self.assertEqual(self.db.query(BarterImage).count(), 0)
+
+    # ------------------------------------------------------------------
+    # PR #99 follow-up review regressions
+    # ------------------------------------------------------------------
+    def test_create_trims_bounded_text_before_storing(self):
+        created = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a,
+            self._payload(
+                title="  School blazer  ",
+                icon="  📚  ",
+                exchange_item="  Expected book  ",
+                pickup_location="  School gate  ",
+            ),
+        )
+        self.assertEqual(created["title"], "School blazer")
+        self.assertEqual(created["icon"], "📚")
+        self.assertEqual(created["pickup_location"], "School gate")
+
+        padded = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a, self._payload(icon="ABCDEFGHIJ  ")
+        )
+        self.assertEqual(padded["icon"], "ABCDEFGHIJ")
+        with self.assertRaisesRegex(AppError, "icon"):
+            repo.create_listing(
+                self.db, SCHOOL_A, self.parent_a, self._payload(icon="ABCDEFGHIJK  ")
+            )
+
+    def test_legacy_catalogue_fetches_all_images_in_one_query(self):
+        for listing_id in range(1, 4):
+            self._listing(listing_id)
+        self.db.add_all([
+            BarterImage(
+                school_id=SCHOOL_A, uploader_user_id=10, file_name=f"image_{i}.png",
+                file_url=f"/images/{i}", listing_id=1, is_active=True,
+            )
+            for i in (1, 2)
+        ])
+        self.db.add(BarterImage(
+            school_id=SCHOOL_A, uploader_user_id=10, file_name="image_3.png",
+            file_url="/images/3", listing_id=3, is_active=True,
+        ))
+        self.db.commit()
+
+        with patch.object(
+            repo, "_images_for", side_effect=AssertionError("per-listing image query")
+        ):
+            items = repo.legacy_active_listings(self.db, SCHOOL_A, self.parent_a)
+        self.assertEqual([item["listing_id"] for item in items], [1, 2, 3])
+        self.assertEqual(
+            [image["image_id"] for image in items[0]["images"]],
+            sorted(image["image_id"] for image in items[0]["images"]),
+        )
+        self.assertEqual(len(items[0]["images"]), 2)
+        self.assertEqual(items[1]["images"], [])
+        self.assertEqual(len(items[2]["images"]), 1)
+
+    def test_invalid_legacy_price_does_not_clear_a_sale_draft_price(self):
+        draft = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a,
+            self._payload(status="draft", price_amount=25),
+        )
+        listing_id = draft["listing_id"]
+        with self.assertRaisesRegex(AppError, "Asking price"):
+            repo.update_listing(
+                self.db, SCHOOL_A, self.parent_a, listing_id, {"price": "invalid"}
+            )
+        self.assertEqual(
+            float(self.db.query(BarterListing).filter_by(listing_id=listing_id).one().price_amount),
+            25,
+        )
+        zero = repo.update_listing(
+            self.db, SCHOOL_A, self.parent_a, listing_id, {"price": "₹0"}
+        )
+        self.assertEqual(zero["price_amount"], 0)
+        unchanged = repo.update_listing(
+            self.db, SCHOOL_A, self.parent_a, listing_id, {"description": "Notes only"}
+        )
+        self.assertEqual(unchanged["price_amount"], 0)
+
+    def test_withdrawing_offered_listing_releases_the_target(self):
+        target = self._listing(
+            1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None
+        )
+        offered = self._listing(
+            2, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None
+        )
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {
+                "listing_id": target.listing_id,
+                "request_type": "exchange",
+                "exchange_listing_id": offered.listing_id,
+            },
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+        result = repo.set_listing_status(
+            self.db, SCHOOL_A, self.parent_b, offered.listing_id, "withdrawn"
+        )
+        self.assertEqual(result["status"], "withdrawn")
+        rows = {
+            row.listing_id: row
+            for row in self.db.query(BarterListing).all()
+        }
+        self.assertEqual(rows[target.listing_id].status, "active")
+        self.assertTrue(rows[target.listing_id].is_active)
+        self.assertEqual(rows[offered.listing_id].status, "withdrawn")
+        self.assertEqual(
+            self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one().status,
+            "withdrawn",
+        )
+        self.assertEqual(self.db.query(BarterTransaction).one().status, "cancelled")
+
+    def test_withdrawal_looks_up_its_transaction_after_locking_the_request(self):
+        self._listing(1)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150}
+        )
+        repo.respond_request(self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept")
+
+        events = []
+        lock_request = repo._locked_request_row
+        transaction_ids = repo._transaction_ids_for_requests
+
+        def record_request_lock(*args, **kwargs):
+            events.append("request")
+            return lock_request(*args, **kwargs)
+
+        def record_transaction_lookup(*args, **kwargs):
+            events.append("transaction")
+            return transaction_ids(*args, **kwargs)
+
+        with patch.object(repo, "_locked_request_row", side_effect=record_request_lock):
+            with patch.object(repo, "_transaction_ids_for_requests", side_effect=record_transaction_lookup):
+                repo.respond_request(
+                    self.db, SCHOOL_A, self.parent_b, request["request_id"], "withdraw"
+                )
+        self.assertEqual(events, ["request", "transaction"])
+        self.assertEqual(self.db.query(BarterTransaction).one().status, "cancelled")
+
+    def test_monetary_counter_requires_purchase_or_offer_request(self):
+        listing = self._listing(1, listing_type="free", price_amount=None)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": listing.listing_id, "request_type": "request"},
+        )
+        # The seller retypes an old free request's item as a sale.
+        listing.listing_type = "sale"
+        listing.price = "₹50"
+        listing.price_amount = 50
+        self.db.commit()
+        with self.assertRaisesRegex(AppError, "counter price"):
+            repo.counter_request(
+                self.db, SCHOOL_A, self.parent_a, request["request_id"],
+                {"counter_price": 50},
+            )
+        row = self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one()
+        self.assertIsNone(row.counter_price)
+        self.assertEqual(row.status, "pending")
 
 
 if __name__ == "__main__":
