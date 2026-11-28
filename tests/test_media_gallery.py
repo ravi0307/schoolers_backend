@@ -451,6 +451,7 @@ class MediaRouterContractTests(unittest.TestCase):
         self.assertIn(("post", ""), routes)
         self.assertIn(("get", ""), routes)
         self.assertIn(("get", "/files/{filename}"), routes)
+        self.assertIn(("get", "/files/{file_path:path}"), routes)
         self.assertIn(("patch", "/{media_id}"), routes)
         self.assertIn(("delete", "/{media_id}"), routes)
 
@@ -785,6 +786,36 @@ class MediaRouterHandlerTests(unittest.TestCase):
     def test_serve_handler_rejects_traversal(self):
         with self.assertRaises(NotFoundError):
             self.router.serve_media_file("../.env", db=self.session)
+
+    def test_nested_legacy_file_url_is_served(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.session.query(Media).filter(Media.media_id == 1).one()
+                filename = save_media(
+                    b"\x89PNG\r\n\x1a\n",
+                    "image/png",
+                    school_id=1,
+                    school_name="Test School",
+                )
+                nested_key = f"1-test-school/images/{filename}"
+                media.file_url = f"/api/v1/media/files/{nested_key}"
+                self.session.commit()
+
+                response = self.router.serve_nested_media_file(
+                    nested_key, db=self.session
+                )
+                self.assertEqual(response.media_type, "image/png")
+                self.assertTrue(Path(response.path).is_file())
+
+    def test_nested_file_paths_are_validated(self):
+        for key in (
+            "1-test-school/images/../../.env",
+            "2-other-school/images/photo.png",
+            "1-test-school/documents/photo.png",
+            "1-test-school/images/nested/photo.png",
+        ):
+            with self.subTest(key=key), self.assertRaises(NotFoundError):
+                self.router.serve_nested_media_file(key, db=self.session)
 
     def test_kind_mapping_tracks_content_type(self):
         self.assertEqual(self.router._media_kind_for("image/png"), "image")

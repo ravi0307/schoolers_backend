@@ -5,6 +5,8 @@ Admins and teachers upload photos and short videos; parents can browse the
 gallery read-only. Files are stored through the shared storage helpers and
 served back under /media/files/{filename} so <img>/<video> tags render them
 without needing an Authorization header (mirrors the schools uploads route).
+Legacy rows may store a nested key such as ``<school>/images/<filename>``;
+those are served by the companion path route after strict validation.
 """
 import logging
 from datetime import date
@@ -82,6 +84,41 @@ def _get_school_name(db: Session, school_id: int) -> str:
 
 def _media_kind_for(content_type: str) -> str:
     return "video" if content_type in ALLOWED_VIDEO_TYPES else "image"
+
+
+# Path shapes minted by older seed/import scripts. New uploads only ever use
+# the flat form; the nested form is kept readable for backward compatibility.
+_STORAGE_CATEGORIES = {"images", "videos", "documents"}
+
+
+def _safe_media_basename(file_path: str) -> str:
+    """Return the filename component of a stored media key.
+
+    Accepts ``<filename>``, ``<category>/<filename>`` and
+    ``<school-dir>/<category>/<filename>``. Anything else — traversal,
+    absolute paths, backslashes or deeper nesting — is rejected. The school
+    directory itself is deliberately not trusted for path resolution; the
+    owning Media row supplies the school id and category instead.
+    """
+    if not file_path or "//" in file_path:
+        raise NotFoundError("File not found")
+    parts = Path(file_path).parts
+    if not parts or len(parts) > 3:
+        raise NotFoundError("File not found")
+    if any(
+        part in {"", ".", ".."}
+        or "/" in part
+        or "\\" in part
+        or part.startswith("/")
+        for part in parts
+    ):
+        raise NotFoundError("File not found")
+    if len(parts) >= 2 and parts[-2] not in _STORAGE_CATEGORIES:
+        raise NotFoundError("File not found")
+    basename = parts[-1]
+    if Path(basename).name != basename or basename in {".", ".."}:
+        raise NotFoundError("File not found")
+    return basename
 
 
 @router.post("", response_model=MediaRead, status_code=201)
@@ -194,13 +231,31 @@ def serve_media_file(
     token: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
+    return _serve_media_file(filename, expires, token, db)
+
+
+@router.get("/files/{file_path:path}")
+def serve_nested_media_file(
+    file_path: str,
+    expires: str | None = Query(default=None),
+    token: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Serve legacy storage keys such as ``<school>/images/photo.png``."""
+    return _serve_media_file(file_path, expires, token, db)
+
+
+def _serve_media_file(file_path, expires, token, db):
+    basename = _safe_media_basename(file_path)
+    parts = Path(file_path).parts
+
     # Look up the media row to get school context for school-scoped path
     # resolution. Draft, archived, private and soft-deleted rows have no
     # browser route to their bytes, even if a filename is guessed.
     media = (
         db.query(Media)
         .filter(
-            Media.file_url == f"/api/v1/media/files/{filename}",
+            Media.file_url == f"/api/v1/media/files/{file_path}",
             Media.is_active.is_(True),
             Media.publication_status == "published",
             Media.visibility == "parents",
@@ -211,6 +266,14 @@ def serve_media_file(
     token = _plain(token)
     if media and token and not verify_media_signature(token, expires or "", media.media_id, media.school_id):
         raise NotFoundError("File not found")
+
+    # A nested key only makes sense when the owning row is available: it is
+    # what ties the path to a school id and prevents guessing files by path.
+    if len(parts) > 1 and not media:
+        raise NotFoundError("File not found")
+    if len(parts) == 3 and media and not parts[0].startswith(f"{media.school_id}-"):
+        raise NotFoundError("File not found")
+
     school_id = media.school_id if media else None
     school = (
         db.query(School).filter(School.school_id == school_id).first()
@@ -218,19 +281,25 @@ def serve_media_file(
         else None
     )
     # Map media_kind ("image"/"video") to the category directory name
-    # ("images"/"videos") used when storing files.
+    # ("images"/"videos") used when storing files. Older rows may have only
+    # the nested key's category, which is validated against the allowlist by
+    # _safe_media_basename above.
     category_map = {"image": "images", "video": "videos"}
-    category = category_map.get(media.media_kind) if media else None
+    expected_category = category_map.get(media.media_kind) if media else None
+    nested_category = parts[-2] if len(parts) > 1 else None
+    if expected_category and nested_category and nested_category != expected_category:
+        raise NotFoundError("File not found")
+    category = expected_category or nested_category
     try:
         path = resolve_upload_path(
-            filename,
+            basename,
             school_id=school_id,
             school_name=school.name if school else None,
             category=category,
         )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
-    return FileResponse(path, media_type=media_type_for_filename(filename))
+    return FileResponse(path, media_type=media_type_for_filename(basename))
 
 
 @router.patch("/{media_id}", response_model=MediaRead)
