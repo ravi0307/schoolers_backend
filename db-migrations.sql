@@ -1218,8 +1218,8 @@ ON CONFLICT (trip_id, stop_id) DO NOTHING;
 -- from the still-referenced RouteStop row. Later renames/reordering do not run
 -- this again: new writes populate the snapshots directly.
 UPDATE schoolers.trip_stop_progress tsp
-   SET stop_name = rs.name,
-       stop_order = rs.stop_order
+   SET stop_name = COALESCE(tsp.stop_name, rs.name),
+       stop_order = COALESCE(tsp.stop_order, rs.stop_order)
   FROM schoolers.route_stops rs
  WHERE tsp.stop_id = rs.stop_id
    AND (tsp.stop_name IS NULL OR tsp.stop_order IS NULL);

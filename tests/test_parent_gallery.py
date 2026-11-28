@@ -115,6 +115,13 @@ class ParentGalleryTests(unittest.TestCase):
         self.db.close()
         Base.metadata.drop_all(self.engine, tables=TABLES)
 
+    def _signed(self, media, key=None):
+        """Preview query parameters bound to this media row's stored key."""
+        file_url = f"/api/v1/media/files/{key or Path(media.file_url).name}"
+        url = signed_media_url(media.media_id, media.school_id, file_url, expires_in=60)
+        query = parse_qs(urlparse(url).query)
+        return {"expires": query["expires"][0], "token": query["token"][0]}
+
     def _seed(self):
         self.db.add_all(
             [
@@ -588,7 +595,9 @@ class ParentGalleryTests(unittest.TestCase):
                     current_user=parent_user(),
                 )
                 self.assertEqual(download.status_code, 200)
-                preview = self.router.serve_media_file(filename, db=self.db)
+                preview = self.router.serve_media_file(
+                    filename, db=self.db, **self._signed(media)
+                )
                 self.assertTrue(Path(preview.path).is_file())
 
     def test_nested_key_cannot_cross_into_another_school_directory(self):
@@ -608,9 +617,10 @@ class ParentGalleryTests(unittest.TestCase):
                         school_id=1,
                         current_user=parent_user(),
                     )
+                key = "2-hilltop/images/shared.jpg"
                 with self.assertRaises(NotFoundError):
                     self.router.serve_media_file(
-                        "2-hilltop/images/shared.jpg", db=self.db
+                        key, db=self.db, **self._signed(media, key)
                     )
 
     def test_nested_download_key_cannot_use_a_foreign_flat_file(self):

@@ -111,8 +111,8 @@ BEGIN
             ADD COLUMN IF NOT EXISTS stop_order INTEGER;
 
         UPDATE schoolers.trip_stop_progress tsp
-           SET stop_name = rs.name,
-               stop_order = rs.stop_order
+           SET stop_name = COALESCE(tsp.stop_name, rs.name),
+               stop_order = COALESCE(tsp.stop_order, rs.stop_order)
           FROM schoolers.route_stops rs
          WHERE tsp.stop_id = rs.stop_id
            AND (tsp.stop_name IS NULL OR tsp.stop_order IS NULL);

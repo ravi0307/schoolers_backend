@@ -18,6 +18,9 @@ class MediaRead(BaseModel):
     posted_by: str
     icon: str | None
     file_url: str | None
+    # Short-lived signed gateway URL for <img>/<video>. `file_url` stays the
+    # stored key for management; browser previews must carry a signature.
+    preview_url: str | None = None
     media_kind: str | None
     # Exposed so the UI can decide which items the signed-in user may manage.
     # It is a user id, not staff_id: teachers manage their own uploads by

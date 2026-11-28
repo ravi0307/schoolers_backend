@@ -1415,6 +1415,18 @@ class Media(AuditColumnsMixin, Base):
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
+    @property
+    def preview_url(self) -> str | None:
+        """Signed, short-lived URL for browser previews.
+
+        The stored ``file_url`` is an internal key: /media/files requires a
+        signature, so read models derive the capability here instead of
+        exposing an unsigned, indefinitely reusable link.
+        """
+        from common.storage import signed_media_url
+
+        return signed_media_url(self.media_id, self.school_id, self.file_url)
+
     __table_args__ = (
         Index("idx_gallery_media_school_published", "school_id", "is_active", "created_at"),
         Index("idx_gallery_media_album", "album_id"),

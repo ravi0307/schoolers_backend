@@ -33,6 +33,7 @@ from common.storage import (
     save_media,
     signed_media_url,
     validate_media_content,
+    verify_media_signature,
 )
 import services.media_service.repository as repo
 from services.media_service.schemas import MediaRead
@@ -479,6 +480,10 @@ class MediaStorageTests(unittest.TestCase):
         self.assertEqual(view.file_url, "/api/v1/media/files/image_x.png")
         self.assertEqual(view.media_kind, "image")
         self.assertIsNone(view.class_id)
+        query = parse_qs(urlparse(view.preview_url).query)
+        self.assertTrue(
+            verify_media_signature(query["token"][0], query["expires"][0], 5, 1)
+        )
 
 
 class MediaRouterContractTests(unittest.TestCase):
@@ -657,6 +662,13 @@ class MediaRouterHandlerTests(unittest.TestCase):
     def tearDown(self):
         self.session.close()
 
+    def _signed(self, media, key=None):
+        """Query parameters for a valid preview of this row's stored key."""
+        file_url = f"/api/v1/media/files/{key or Path(media.file_url).name}"
+        url = signed_media_url(media.media_id, media.school_id, file_url, expires_in=60)
+        query = parse_qs(urlparse(url).query)
+        return {"expires": query["expires"][0], "token": query["token"][0]}
+
     def _upload(self, data, content_type, title="Sports day", class_id=None, role="teacher"):
         user = CurrentUser(user_id=7, role=role, school_id=1, linked_person_id=7 if role == "teacher" else 9)
         return self.router.upload_media(
@@ -688,11 +700,17 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.assertEqual(media.posted_by, "Mr. Tripathi")
                 self.assertTrue(media.file_url.startswith("/api/v1/media/files/image_gallery_"))
                 self.assertTrue(media.file_url.endswith(".png"))
+                # Pillow 13 requires a sequence for Image.open(formats=...);
+                # a valid image must still get a generated thumbnail.
+                self.assertTrue(media.thumbnail_url)
+                self.assertTrue(media.thumbnail_url.endswith("_thumb.jpg"))
                 # File stored in school-scoped directory (school_id=1, name="Test School" -> slug "test-school")
                 sdir = self._school_dir(Path(tmp), 1, self._school_name(1), "images")
                 self.assertTrue((sdir / Path(media.file_url).name).is_file())
 
-                response = self.router.serve_media_file(Path(media.file_url).name, db=self.session)
+                response = self.router.serve_media_file(
+                    Path(media.file_url).name, db=self.session, **self._signed(media)
+                )
                 self.assertEqual(response.media_type, "image/png")
                 self.assertTrue(Path(response.path).is_file())
 
@@ -702,7 +720,9 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 media = asyncio.run(self._upload(mp4_bytes(), "video/quicktime", title="Assembly clip"))
                 self.assertEqual(media.media_kind, "video")
                 self.assertTrue(media.file_url.endswith(".mov"))
-                response = self.router.serve_media_file(Path(media.file_url).name, db=self.session)
+                response = self.router.serve_media_file(
+                    Path(media.file_url).name, db=self.session, **self._signed(media)
+                )
                 self.assertEqual(response.media_type, "video/quicktime")
 
     def test_serve_finds_file_after_school_rename(self):
@@ -718,7 +738,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.session.commit()
 
                 response = self.router.serve_media_file(
-                    Path(media.file_url).name, db=self.session
+                    Path(media.file_url).name, db=self.session, **self._signed(media)
                 )
                 self.assertEqual(response.media_type, "image/png")
                 self.assertEqual(Path(response.path), old_file)
@@ -1110,6 +1130,49 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 with self.assertRaises(NotFoundError):
                     self.router.serve_media_file(**kwargs)
 
+    def test_preview_requires_a_complete_matching_signature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = asyncio.run(self._upload(png_bytes(), "image/png"))
+                filename = Path(media.file_url).name
+                signed = self._signed(media)
+                other = self.session.query(Media).filter(Media.media_id == 2).one()
+                forged = signed_media_url(
+                    other.media_id, other.school_id, media.file_url, expires_in=60
+                )
+                forged_query = parse_qs(urlparse(forged).query)
+
+                for kwargs in (
+                    {},
+                    {"token": signed["token"]},
+                    {"expires": signed["expires"]},
+                    {"token": forged_query["token"][0], "expires": forged_query["expires"][0]},
+                ):
+                    with self.subTest(kwargs=sorted(kwargs)), self.assertRaises(NotFoundError):
+                        self.router.serve_media_file(filename, db=self.session, **kwargs)
+
+                response = self.router.serve_media_file(
+                    filename, db=self.session, **signed
+                )
+                self.assertEqual(response.media_type, "image/png")
+
+    def test_update_survives_invalid_cross_school_cleanup_key(self):
+        """Best-effort cleanup of an old key cannot fail a committed PATCH."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                old_url = "/api/v1/media/files/2-other-school/images/foreign.png"
+                media.file_url = old_url
+                media.media_kind = "image"
+                self.session.commit()
+
+                updated = asyncio.run(self.router.update_media(
+                    media_id=2, title=None, class_id=None, set_class_id=False,
+                    file=FakeUpload(mp4_bytes(), "video/mp4"),
+                    db=self.session, school_id=1, current_user=_teacher(7),
+                ))
+                self.assertNotEqual(updated.file_url, old_url)
+
     def test_nested_legacy_file_url_is_served(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
@@ -1125,7 +1188,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.session.commit()
 
                 response = self.router.serve_nested_media_file(
-                    nested_key, db=self.session
+                    nested_key, db=self.session, **self._signed(media, nested_key)
                 )
                 self.assertEqual(response.media_type, "image/png")
                 self.assertTrue(Path(response.path).is_file())
@@ -1147,9 +1210,11 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 other.file_url = f"/api/v1/media/files/{category_key}"
                 self.session.commit()
 
-                for key in (nested_key, category_key):
+                for key, owner in ((nested_key, media), (category_key, other)):
                     with self.subTest(key=key), self.assertRaises(NotFoundError):
-                        self.router.serve_nested_media_file(key, db=self.session)
+                        self.router.serve_nested_media_file(
+                            key, db=self.session, **self._signed(owner, key)
+                        )
 
                 # Cleanup follows the same rule: replacing the nested item must
                 # not unlink a flat file that only shares its basename.
@@ -1203,11 +1268,21 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 school_images.mkdir(parents=True, exist_ok=True)
                 (school_images / "valid.png").write_bytes(png_bytes())
 
-                for key in keys[:-1]:
+                for index, key in enumerate(keys[:-1]):
+                    owner = self.session.query(Media).filter(
+                        Media.media_id == 100 + index
+                    ).one()
                     with self.subTest(key=key), self.assertRaises(NotFoundError):
-                        self.router.serve_nested_media_file(key, db=self.session)
+                        self.router.serve_nested_media_file(
+                            key, db=self.session, **self._signed(owner, key)
+                        )
 
-                control = self.router.serve_nested_media_file(keys[-1], db=self.session)
+                control_owner = self.session.query(Media).filter(
+                    Media.media_id == 100 + len(keys) - 1
+                ).one()
+                control = self.router.serve_nested_media_file(
+                    keys[-1], db=self.session, **self._signed(control_owner, keys[-1])
+                )
                 self.assertEqual(control.media_type, "image/png")
                 self.assertTrue(Path(control.path).is_file())
 

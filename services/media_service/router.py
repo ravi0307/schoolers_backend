@@ -3,8 +3,9 @@ Schoolers Media Service — the school photo/video gallery.
 
 Admins and teachers upload photos and short videos; parents can browse the
 gallery read-only. Files are stored through the shared storage helpers and
-served back under /media/files/{filename} so <img>/<video> tags render them
-without needing an Authorization header (mirrors the schools uploads route).
+served back under /media/files/{filename} with a short-lived signature, so
+<img>/<video> tags can render them without an Authorization header while an
+unsigned stored key alone cannot fetch the bytes.
 Legacy rows may store a nested key such as ``<school>/images/<filename>``;
 those are served by the companion path route after strict validation.
 """
@@ -421,10 +422,13 @@ def _delete_media_key(
     """Unlink a stored gallery key, including nested legacy school keys."""
     if not file_url:
         return False
-    basename, resolved_category, parts = _storage_location(
-        file_url, media_kind=category, school_id=school_id
-    )
     try:
+        # Best-effort cleanup must never turn a committed replacement into a
+        # 404: an old key can name another school's directory, and validation
+        # belongs inside the same boundary as path resolution.
+        basename, resolved_category, parts = _storage_location(
+            file_url, media_kind=category, school_id=school_id
+        )
         path = _resolve_media_path(
             basename,
             school_id,
@@ -453,8 +457,13 @@ def _serve_media_file(file_path, expires, token, db):
     media = repo.visible_media_for_file(db, file_url)
     if not media:
         raise NotFoundError("File not found")
-    if token and not verify_media_signature(
-        token, expires or "", media.media_id, media.school_id
+    # A stored key is not a capability on its own: every preview needs a
+    # complete, unexpired signature bound to the owning row. Missing either
+    # parameter is indistinguishable from a forged one.
+    if (
+        not token
+        or not expires
+        or not verify_media_signature(token, expires, media.media_id, media.school_id)
     ):
         raise NotFoundError("File not found")
 
