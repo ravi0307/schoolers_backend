@@ -311,6 +311,35 @@ class TeacherDashboardTests(unittest.TestCase):
         self.assertEqual(item["total"], 2)
         self.assertEqual(item["missing"], 1)
 
+    def test_draft_progress_uses_active_roster_for_marked_count(self):
+        session = AttendanceSession(
+            school_id=1, class_id=1, subject_id=3,
+            attendance_date=self.today, scope_key="subject:3",
+            responsible_staff_id=7, workflow_status="draft",
+        )
+        self.db.add(session)
+        self.db.flush()
+        self.db.add_all([
+            Attendance(student_id=1, class_id=1, date=self.today,
+                       status="Present", workflow_status="draft",
+                       marked_by=7, session_id=session.session_id),
+            Attendance(student_id=2, class_id=1, date=self.today,
+                       status="Unmarked", workflow_status="draft",
+                       marked_by=7, session_id=session.session_id),
+        ])
+        student1 = self.db.query(Student).filter(Student.student_id == 1).one()
+        student1.is_active = False
+        self.db.commit()
+        snap = self._load()
+        item = next(
+            row for row in snap["pending_attendance"]["items"]
+            if row["class_id"] == 1 and row["subject_id"] == 3
+        )
+        self.assertEqual(item["workflow_status"], "draft")
+        self.assertEqual(item["marked"], 0)
+        self.assertEqual(item["total"], 1)
+        self.assertEqual(item["missing"], 1)
+
     def test_today_counts_use_active_roster_and_distinct_students_on_leave(self):
         self.db.add_all([
             Attendance(student_id=1, class_id=1, date=self.today,

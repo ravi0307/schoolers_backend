@@ -2149,9 +2149,14 @@ def _pending_attendance(
                 continue
             marked = (
                 db.query(func.count(Attendance.attendance_id))
+                .select_from(Attendance)
+                .join(Student, Student.student_id == Attendance.student_id)
                 .filter(
                     Attendance.session_id == session.session_id,
                     Attendance.status.in_(("Present", "Absent")),
+                    Attendance.class_id == class_id,
+                    Student.class_id == class_id,
+                    Student.is_active.is_(True),
                 )
                 .scalar()
             ) or 0
