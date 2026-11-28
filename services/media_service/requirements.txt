@@ -6,3 +6,4 @@ python-jose[cryptography]
 passlib[bcrypt]
 python-multipart
 pydantic-settings
+Pillow>=10.0

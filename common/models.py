@@ -1390,8 +1390,133 @@ class Media(AuditColumnsMixin, Base):
     # either "image" or "video" (NULL for legacy text-only album rows).
     file_url = Column(String(255))
     media_kind = Column(String(10))
+    # Redesigned parent gallery metadata. Nullable defaults keep every legacy
+    # row readable: NULL publication/visibility means published for parents.
+    description = Column(String(500))
+    thumbnail_url = Column(String(255))
+    duration_seconds = Column(Integer)
+    album_id = Column(Integer, ForeignKey("gallery_albums.album_id", ondelete="SET NULL"))
+    visibility = Column(String(20), nullable=False, default="parents", server_default="parents")
+    publication_status = Column(
+        String(20), nullable=False, default="published", server_default="published"
+    )
+    allow_download = Column(Boolean, nullable=False, default=True, server_default="true")
+    published_at = Column(DateTime, server_default=func.now())
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("idx_gallery_media_school_published", "school_id", "is_active", "created_at"),
+        Index("idx_gallery_media_album", "album_id"),
+        CheckConstraint(
+            "visibility IN ('parents', 'private', 'staff')",
+            name="ck_gallery_media_visibility",
+        ),
+        CheckConstraint(
+            "publication_status IN ('published', 'draft', 'archived')",
+            name="ck_gallery_media_publication",
+        ),
+    )
+
+
+class GalleryCategory(AuditColumnsMixin, Base):
+    """A school-managed gallery category, never a hardcoded frontend list."""
+
+    __tablename__ = "gallery_categories"
+
+    category_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    name = Column(String(80), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "name", name="uq_gallery_category_school_name"),
+        Index("idx_gallery_category_school", "school_id", "is_active"),
+    )
+
+
+class GalleryAlbum(AuditColumnsMixin, Base):
+    """A real album record; replaces the old client-side title grouping."""
+
+    __tablename__ = "gallery_albums"
+
+    album_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(150), nullable=False)
+    description = Column(String(500))
+    # cover_media_id is intentionally not an FK: media points back to albums,
+    # and a cycle would break create_all on the SQLite test schema.
+    cover_media_id = Column(Integer)
+    category_id = Column(
+        Integer, ForeignKey("gallery_categories.category_id", ondelete="SET NULL")
+    )
+    event_date = Column(Date)
+    academic_year_id = Column(Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"))
+    visibility = Column(String(20), nullable=False, default="parents", server_default="parents")
+    publication_status = Column(
+        String(20), nullable=False, default="published", server_default="published"
+    )
+    created_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    published_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=func.now())
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("idx_gallery_album_school_published", "school_id", "is_active", "event_date"),
+        CheckConstraint(
+            "visibility IN ('parents', 'private', 'staff')",
+            name="ck_gallery_album_visibility",
+        ),
+        CheckConstraint(
+            "publication_status IN ('published', 'draft', 'archived')",
+            name="ck_gallery_album_publication",
+        ),
+    )
+
+
+class GalleryMediaStudent(AuditColumnsMixin, Base):
+    """Explicit, school-verified student appearance — never inferred from names."""
+
+    __tablename__ = "gallery_media_students"
+
+    id = Column(Integer, primary_key=True)
+    media_id = Column(Integer, ForeignKey("media.media_id", ondelete="CASCADE"), nullable=False)
+    student_id = Column(Integer, ForeignKey("students.student_id", ondelete="CASCADE"), nullable=False)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("media_id", "student_id", name="uq_gallery_media_student"),
+        Index("idx_gallery_media_student_school", "school_id", "student_id"),
+    )
+
+
+class GalleryMediaReport(AuditColumnsMixin, Base):
+    """Parent report queue for school administrators; parents cannot moderate."""
+
+    __tablename__ = "gallery_media_reports"
+
+    report_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    media_id = Column(Integer, ForeignKey("media.media_id", ondelete="CASCADE"), nullable=False)
+    # ON DELETE SET NULL requires a nullable column: deleting a user must not
+    # cascade away a report that staff still need to review.
+    reported_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    reason = Column(String(40), nullable=False)
+    description = Column(String(1000))
+    status = Column(String(20), nullable=False, default="open", server_default="open")
+    reviewed_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    reviewed_at = Column(DateTime)
+    resolution = Column(String(500))
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_gallery_report_school_status", "school_id", "status", "created_at"),
+        CheckConstraint(
+            "status IN ('open', 'in_review', 'resolved', 'dismissed')",
+            name="ck_gallery_report_status",
+        ),
+    )
 
 
 class BarterListing(AuditColumnsMixin, Base):

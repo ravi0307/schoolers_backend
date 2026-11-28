@@ -11,7 +11,10 @@ Existing uploads that were stored flat under the previous media root remain
 accessible through :func:`resolve_upload_path` (backward-compatible fallback).
 """
 
+import hashlib
+import hmac
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -251,3 +254,54 @@ def delete_stored_media(file_url: str | None, school_id: int | None = None, scho
 
 def media_type_for_filename(filename: str) -> str | None:
     return EXTENSION_TO_MEDIA_TYPE.get(Path(filename).suffix.lower())
+
+
+# ---------------------------------------------------------------------------
+# Secure delivery helpers for the parent gallery
+# ---------------------------------------------------------------------------
+
+
+def _media_signature(media_id: int, school_id: int, expires_at: int) -> str:
+    payload = f"{media_id}:{school_id}:{expires_at}".encode("utf-8")
+    return hmac.new(settings.JWT_SECRET_KEY.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def signed_media_url(media_id: int, school_id: int, file_url: str | None, expires_in: int = 3600) -> str | None:
+    """Turn an internal API path into a short-lived, per-media signed URL.
+
+    Storage paths and bucket names are never returned; the browser only sees
+    the gateway path plus a token bound to this media id and school.
+    """
+    if not file_url:
+        return None
+    expires_at = int(time.time()) + expires_in
+    separator = "&" if "?" in file_url else "?"
+    return (
+        f"{file_url}{separator}expires={expires_at}"
+        f"&token={_media_signature(media_id, school_id, expires_at)}"
+    )
+
+
+def verify_media_signature(token: str, expires: str, media_id: int, school_id: int) -> bool:
+    try:
+        expires_at = int(expires)
+    except (TypeError, ValueError):
+        return False
+    if expires_at < int(time.time()):
+        return False
+    expected = _media_signature(media_id, school_id, expires_at)
+    return hmac.compare_digest(token or "", expected)
+
+
+def validate_media_content(data: bytes, content_type: str) -> None:
+    """Reject files whose bytes contradict their declared media type.
+
+    The allowlist still governs the extension; this adds a cheap content check
+    so an HTML/SVG/PDF payload cannot masquerade as a gallery photo or video.
+    """
+    if content_type == "image/svg+xml" or content_type not in ALLOWED_MEDIA_TYPES:
+        raise ValueError("Unsupported media content type")
+    if data[:5].lstrip().startswith((b"<!DOC", b"<html", b"<?xml", b"<svg")):
+        raise ValueError("File content does not match its media type")
+    if data[:4] == b"%PDF":
+        raise ValueError("File content does not match its media type")

@@ -95,6 +95,10 @@ def update_media(
     set_class_id: bool = False,
     file_url: str | None = None,
     media_kind: str | None = None,
+    description: str | None = None,
+    album_id: int | None = None,
+    set_album_id: bool = False,
+    thumbnail_url: str | None = None,
 ) -> Media:
     """Apply an approved edit to a gallery row.
 
@@ -104,11 +108,16 @@ def update_media(
     """
     if title is not None:
         media.title = title
+    if description is not None:
+        media.description = description
     if set_class_id:
         media.class_id = class_id
+    if set_album_id:
+        media.album_id = album_id
     if file_url is not None:
         media.file_url = file_url
         media.media_kind = media_kind
+        media.thumbnail_url = thumbnail_url
     db.commit()
     db.refresh(media)
     return media
@@ -120,3 +129,530 @@ def delete_media(db: Session, school_id: int, media_id: int, current_user: Curre
     db.commit()
     db.refresh(media)
     return media
+
+
+# ---------------------------------------------------------------------------
+# Parent gallery
+#
+# Every query below starts from the school id resolved by require_school_scope
+# (never a client parameter) and only returns rows published for parents.
+# ---------------------------------------------------------------------------
+
+from datetime import date, datetime, time, timedelta  # noqa: E402
+
+from sqlalchemy import and_, case, func, or_  # noqa: E402
+
+from common.models import (  # noqa: E402
+    AcademicYear,
+    GalleryAlbum,
+    GalleryCategory,
+    GalleryMediaReport,
+    GalleryMediaStudent,
+    Parent,
+    ParentStudent,
+    Student,
+)
+from common.exceptions import AppError  # noqa: E402
+from common.storage import signed_media_url  # noqa: E402
+
+
+def authorized_student_ids(db: Session, school_id: int, current_user: CurrentUser) -> list[int]:
+    """Student ids this parent is explicitly linked to in their own school."""
+    if current_user.role != "parent" or not current_user.linked_person_id:
+        return []
+    rows = (
+        db.query(ParentStudent.student_id)
+        .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+        .join(Student, Student.student_id == ParentStudent.student_id)
+        .filter(
+            Parent.school_id == school_id,
+            Parent.parent_id == current_user.linked_person_id,
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+        )
+        .all()
+    )
+    return [row[0] for row in rows]
+
+
+def require_child(db: Session, school_id: int, current_user: CurrentUser, student_id: int) -> int:
+    """Verify a child before using student_id as a filter, never trust it."""
+    if student_id not in authorized_student_ids(db, school_id, current_user):
+        raise NotFoundError("Student not found")
+    return student_id
+
+
+def _visible_media_query(db: Session, school_id: int):
+    return (
+        db.query(
+            Media,
+            GalleryAlbum.title.label("album_title"),
+            GalleryAlbum.event_date.label("album_event_date"),
+            GalleryCategory.name.label("category_name"),
+        )
+        .filter(
+            Media.school_id == school_id,
+            Media.is_active.is_(True),
+            Media.publication_status == "published",
+            Media.visibility == "parents",
+        )
+        .outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id)
+        .outerjoin(GalleryCategory, GalleryAlbum.category_id == GalleryCategory.category_id)
+        .filter(
+            or_(
+                Media.album_id.is_(None),
+                and_(
+                    GalleryAlbum.is_active.is_(True),
+                    GalleryAlbum.publication_status == "published",
+                    GalleryAlbum.visibility == "parents",
+                ),
+            )
+        )
+    )
+
+
+def parent_media_row(db: Session, school_id: int, media_id: int) -> Media:
+    row = _visible_media_query(db, school_id).filter(Media.media_id == media_id).first()
+    if not row:
+        raise NotFoundError("Media not found")
+    return row.Media
+
+
+def _media_view(row, child_activity_count: int = 0) -> dict:
+    media = row.Media
+    return {
+        "media_id": media.media_id,
+        "title": media.title,
+        "description": media.description,
+        "media_kind": media.media_kind,
+        "preview_url": signed_media_url(media.media_id, media.school_id, media.file_url),
+        "thumbnail_url": signed_media_url(media.media_id, media.school_id, media.thumbnail_url),
+        "album_id": media.album_id,
+        "album_title": row.album_title,
+        "category_name": row.category_name,
+        "event_date": row.album_event_date,
+        "published_at": media.published_at or media.created_at,
+        "duration_seconds": media.duration_seconds,
+        "allow_download": bool(media.allow_download),
+        "child_activity_count": child_activity_count,
+    }
+
+
+def list_parent_media(
+    db: Session,
+    school_id: int,
+    *,
+    search: str | None = None,
+    media_type: str | None = None,
+    album_id: int | None = None,
+    class_id: int | None = None,
+    category_id: int | None = None,
+    academic_year_id: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    child_id: int | None = None,
+    sort: str = "newest",
+    page: int = 1,
+    page_size: int = 12,
+) -> dict:
+    query = _visible_media_query(db, school_id)
+    if search:
+        needle = f"%{search.strip().lower()}%"
+        query = query.filter(
+            or_(func.lower(Media.title).like(needle), func.lower(Media.description).like(needle))
+        )
+    if media_type in ("image", "video"):
+        query = query.filter(Media.media_kind == media_type)
+    if album_id is not None:
+        query = query.filter(Media.album_id == album_id)
+    if class_id is not None:
+        query = query.filter(Media.class_id == class_id)
+    if category_id is not None:
+        query = query.filter(GalleryAlbum.category_id == category_id)
+    if academic_year_id is not None:
+        query = query.filter(GalleryAlbum.academic_year_id == academic_year_id)
+    if date_from:
+        query = query.filter(Media.created_at >= datetime.combine(date_from, time.min))
+    if date_to:
+        query = query.filter(Media.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
+    if child_id is not None:
+        query = query.join(
+            GalleryMediaStudent, GalleryMediaStudent.media_id == Media.media_id
+        ).filter(GalleryMediaStudent.student_id == child_id)
+
+    total = query.count()
+    order = {
+        "newest": func.coalesce(Media.published_at, Media.created_at).desc(),
+        "oldest": func.coalesce(Media.published_at, Media.created_at).asc(),
+        "updated": Media.modified_at.desc(),
+    }[sort if sort in ("newest", "oldest", "updated") else "newest"]
+    rows = query.order_by(order, Media.media_id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    return {
+        "items": [_media_view(row) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+    }
+
+
+def parent_media_view(db: Session, school_id: int, media_id: int) -> dict:
+    row = _visible_media_query(db, school_id).filter(Media.media_id == media_id).first()
+    if not row:
+        raise NotFoundError("Media not found")
+    return _media_view(row)
+
+
+def get_album_for_write(db: Session, school_id: int, album_id: int) -> GalleryAlbum:
+    album = (
+        db.query(GalleryAlbum)
+        .filter(GalleryAlbum.album_id == album_id, GalleryAlbum.school_id == school_id, GalleryAlbum.is_active.is_(True))
+        .first()
+    )
+    if not album:
+        raise NotFoundError("Album not found")
+    return album
+
+
+def album_view_for_write(db: Session, school_id: int, album_id: int) -> dict:
+    album = get_album_for_write(db, school_id, album_id)
+    category_name = None
+    if album.category_id:
+        category_name = (
+            db.query(GalleryCategory.name)
+            .filter(
+                GalleryCategory.category_id == album.category_id,
+                GalleryCategory.school_id == school_id,
+            )
+            .scalar()
+        )
+    row = type("AlbumRow", (), {"GalleryAlbum": album, "category_name": category_name})()
+    return _album_view(db, row)
+
+
+def parent_album_row(db: Session, school_id: int, album_id: int) -> GalleryAlbum:
+    album = (
+        db.query(GalleryAlbum)
+        .filter(
+            GalleryAlbum.album_id == album_id,
+            GalleryAlbum.school_id == school_id,
+            GalleryAlbum.is_active.is_(True),
+            GalleryAlbum.publication_status == "published",
+            GalleryAlbum.visibility == "parents",
+        )
+        .first()
+    )
+    if not album:
+        raise NotFoundError("Album not found")
+    return album
+
+
+def parent_album_view(db: Session, school_id: int, album_id: int) -> dict:
+    row = (
+        db.query(GalleryAlbum, GalleryCategory.name.label("category_name"))
+        .outerjoin(GalleryCategory, GalleryAlbum.category_id == GalleryCategory.category_id)
+        .filter(
+            GalleryAlbum.album_id == album_id,
+            GalleryAlbum.school_id == school_id,
+            GalleryAlbum.is_active.is_(True),
+            GalleryAlbum.publication_status == "published",
+            GalleryAlbum.visibility == "parents",
+        )
+        .first()
+    )
+    if not row:
+        raise NotFoundError("Album not found")
+    return _album_view(db, row)
+
+
+def _album_view(db: Session, row) -> dict:
+    album = row.GalleryAlbum
+    counts = (
+        db.query(
+            func.count(Media.media_id).label("total"),
+            func.sum(case((Media.media_kind == "image", 1), else_=0)).label("photos"),
+            func.sum(case((Media.media_kind == "video", 1), else_=0)).label("videos"),
+        )
+        .filter(
+            Media.album_id == album.album_id,
+            Media.is_active.is_(True),
+            Media.publication_status == "published",
+            Media.visibility == "parents",
+        )
+        .one()
+    )
+    cover = None
+    if album.cover_media_id:
+        # A cover must clear the same parent-visibility gates as gallery media;
+        # a stale or private cover id must never mint a preview token.
+        cover_row = (
+            db.query(Media)
+            .filter(
+                Media.media_id == album.cover_media_id,
+                Media.school_id == album.school_id,
+                Media.is_active.is_(True),
+                Media.publication_status == "published",
+                Media.visibility == "parents",
+            )
+            .first()
+        )
+        if cover_row:
+            cover = signed_media_url(cover_row.media_id, cover_row.school_id, cover_row.file_url)
+    return {
+        "album_id": album.album_id,
+        "title": album.title,
+        "description": album.description,
+        "category_id": album.category_id,
+        "category_name": row.category_name,
+        "cover_url": cover,
+        "event_date": album.event_date,
+        "published_at": album.published_at or album.created_at,
+        "photo_count": int(counts.photos or 0),
+        "video_count": int(counts.videos or 0),
+        "media_count": int(counts.total or 0),
+    }
+
+
+def list_parent_albums(
+    db: Session,
+    school_id: int,
+    *,
+    search: str | None = None,
+    category_id: int | None = None,
+    academic_year_id: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    sort: str = "newest",
+    page: int = 1,
+    page_size: int = 12,
+) -> dict:
+    query = (
+        db.query(GalleryAlbum, GalleryCategory.name.label("category_name"))
+        .outerjoin(GalleryCategory, GalleryAlbum.category_id == GalleryCategory.category_id)
+        .filter(
+            GalleryAlbum.school_id == school_id,
+            GalleryAlbum.is_active.is_(True),
+            GalleryAlbum.publication_status == "published",
+            GalleryAlbum.visibility == "parents",
+        )
+    )
+    if search:
+        needle = f"%{search.strip().lower()}%"
+        query = query.filter(
+            or_(func.lower(GalleryAlbum.title).like(needle), func.lower(GalleryAlbum.description).like(needle))
+        )
+    if category_id is not None:
+        query = query.filter(GalleryAlbum.category_id == category_id)
+    if academic_year_id is not None:
+        query = query.filter(GalleryAlbum.academic_year_id == academic_year_id)
+    if date_from:
+        query = query.filter(GalleryAlbum.event_date >= date_from)
+    if date_to:
+        query = query.filter(GalleryAlbum.event_date <= date_to)
+
+    total = query.count()
+    order = {
+        "newest": GalleryAlbum.published_at.desc(),
+        "oldest": GalleryAlbum.published_at.asc(),
+        "updated": GalleryAlbum.modified_at.desc(),
+    }[sort if sort in ("newest", "oldest", "updated") else "newest"]
+    rows = query.order_by(order).offset((page - 1) * page_size).limit(page_size).all()
+    return {
+        "items": [_album_view(db, row) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+    }
+
+
+def parent_gallery_summary(db: Session, school_id: int) -> dict:
+    visible = _visible_media_query(db, school_id).with_entities(Media)
+    items = visible.all()
+    week_ago = datetime.utcnow() - timedelta(days=7)
+    return {
+        "total_photos": sum(1 for row in items if row.media_kind == "image"),
+        "total_videos": sum(1 for row in items if row.media_kind == "video"),
+        "total_albums": (
+            db.query(func.count(GalleryAlbum.album_id))
+            .filter(
+                GalleryAlbum.school_id == school_id,
+                GalleryAlbum.is_active.is_(True),
+                GalleryAlbum.publication_status == "published",
+                GalleryAlbum.visibility == "parents",
+            )
+            .scalar()
+            or 0
+        ),
+        "recently_added": sum(
+            1
+            for row in items
+            if (row.published_at or row.created_at) and (row.published_at or row.created_at) >= week_ago
+        ),
+    }
+
+
+def list_parent_academic_years(db: Session, school_id: int) -> list[dict]:
+    """Years that actually have something published for parents.
+
+    The generic academics endpoint is feature-gated and can be disabled for a
+    school; a gallery filter should still work whenever the gallery does.
+    """
+    album_years = db.query(GalleryAlbum.academic_year_id).filter(
+        GalleryAlbum.school_id == school_id,
+        GalleryAlbum.is_active.is_(True),
+        GalleryAlbum.publication_status == "published",
+        GalleryAlbum.visibility == "parents",
+        GalleryAlbum.academic_year_id.isnot(None),
+    )
+    rows = (
+        db.query(AcademicYear)
+        .filter(
+            AcademicYear.school_id == school_id,
+            AcademicYear.is_active.is_(True),
+            or_(AcademicYear.year_id.in_(album_years), AcademicYear.is_founding.is_(True)),
+        )
+        .order_by(AcademicYear.start_date.desc())
+        .all()
+    )
+    return [{"year_id": row.year_id, "name": row.name} for row in rows]
+
+
+def list_parent_categories(db: Session, school_id: int) -> list[dict]:
+    rows = (
+        db.query(GalleryCategory)
+        .filter(GalleryCategory.school_id == school_id, GalleryCategory.is_active.is_(True))
+        .order_by(GalleryCategory.name.asc())
+        .all()
+    )
+    return [{"category_id": row.category_id, "name": row.name} for row in rows]
+
+
+def list_parent_activities(db: Session, school_id: int, student_id: int, page: int, page_size: int) -> dict:
+    result = list_parent_media(db, school_id, child_id=student_id, page=page, page_size=page_size)
+    items = []
+    for view in result["items"]:
+        album = None
+        if view["album_id"]:
+            album_row = parent_album_row(db, school_id, view["album_id"])
+            album = _album_view(
+                db,
+                type("AlbumRow", (), {"GalleryAlbum": album_row, "category_name": None})(),
+            )
+        items.append(
+            {
+                "media": view,
+                "album": album,
+                "student_id": student_id,
+                "event_date": view.get("event_date"),
+            }
+        )
+    return {**result, "items": items}
+
+
+def create_gallery_report(
+    db: Session,
+    school_id: int,
+    media_id: int,
+    user_id: int,
+    reason: str,
+    description: str | None,
+) -> tuple[GalleryMediaReport, bool]:
+    parent_media_row(db, school_id, media_id)
+    existing = (
+        db.query(GalleryMediaReport)
+        .filter(
+            GalleryMediaReport.school_id == school_id,
+            GalleryMediaReport.media_id == media_id,
+            GalleryMediaReport.reported_by == user_id,
+            GalleryMediaReport.status.in_(("open", "in_review")),
+        )
+        .first()
+    )
+    if existing:
+        return existing, False
+    report = GalleryMediaReport(
+        school_id=school_id,
+        media_id=media_id,
+        reported_by=user_id,
+        reason=reason,
+        description=description,
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return report, True
+
+
+def _validate_school_category(db: Session, school_id: int, category_id: int | None) -> None:
+    if category_id is None:
+        return
+    exists = (
+        db.query(GalleryCategory.category_id)
+        .filter(GalleryCategory.category_id == category_id, GalleryCategory.school_id == school_id)
+        .first()
+    )
+    if not exists:
+        raise AppError("Category not found")
+
+
+def create_gallery_album(db: Session, school_id: int, data: dict, current_user: CurrentUser) -> GalleryAlbum:
+    _validate_school_category(db, school_id, data.get("category_id"))
+    album = GalleryAlbum(school_id=school_id, created_by=current_user.user_id, **data)
+    if album.publication_status == "published" and not album.published_at:
+        album.published_at = datetime.utcnow()
+    db.add(album)
+    db.commit()
+    db.refresh(album)
+    return album
+
+
+def update_gallery_album(db: Session, school_id: int, album_id: int, data: dict) -> GalleryAlbum:
+    # Draft/private albums are valid write targets; parent_album_row would hide
+    # them and make it impossible to publish a draft through the API.
+    album = get_album_for_write(db, school_id, album_id)
+    _validate_school_category(db, school_id, data.get("category_id"))
+    for key, value in data.items():
+        setattr(album, key, value)
+    if album.publication_status == "published" and not album.published_at:
+        album.published_at = datetime.utcnow()
+    db.commit()
+    db.refresh(album)
+    return album
+
+
+def create_gallery_category(db: Session, school_id: int, name: str) -> GalleryCategory:
+    category = GalleryCategory(school_id=school_id, name=name.strip())
+    db.add(category)
+    db.commit()
+    db.refresh(category)
+    return category
+
+
+def set_media_students(db: Session, school_id: int, media_id: int, student_ids: list[int]) -> None:
+    """Store only explicit, school-verified student associations."""
+    media = db.query(Media).filter(Media.media_id == media_id, Media.school_id == school_id).first()
+    if not media:
+        raise NotFoundError("Media not found")
+    unique_ids = sorted(set(student_ids))
+    if unique_ids:
+        found = {
+            row[0]
+            for row in db.query(Student.student_id)
+            .filter(
+                Student.school_id == school_id,
+                Student.is_active.is_(True),
+                Student.student_id.in_(unique_ids),
+            )
+            .all()
+        }
+        if found != set(unique_ids):
+            raise AppError("Student association is not valid for this school")
+    db.query(GalleryMediaStudent).filter(GalleryMediaStudent.media_id == media_id).delete(
+        synchronize_session=False
+    )
+    for student_id in unique_ids:
+        db.add(
+            GalleryMediaStudent(media_id=media_id, student_id=student_id, school_id=school_id)
+        )
+    db.commit()
