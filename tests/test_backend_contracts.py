@@ -3,6 +3,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_ROOT = ROOT / "services"
@@ -486,6 +488,13 @@ class BackendContractTests(unittest.TestCase):
             "vehicle_number TO vehicle",
             "cancelled_reason TO cancellation_reason",
             "schoolers.trip_students",
+            "schoolers.trip_stop_progress",
+            "CONSTRAINT trip_stop_progress_trip_stop_unique UNIQUE (trip_id, stop_id)",
+            "scheduled_start VARCHAR(15)",
+            "scheduled_end VARCHAR(15)",
+            "is_rider BOOLEAN NOT NULL DEFAULT true",
+            "scheduled_stop_id INTEGER",
+            "scheduled_time VARCHAR(15)",
         )
         for fragment in required_fragments:
             with self.subTest(fragment=fragment):
@@ -518,6 +527,158 @@ class BackendContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, consolidated)
                 self.assertIn(fragment, standalone)
+
+    def test_barter_marketplace_tables_are_in_both_migration_files(self):
+        """The parent barter marketplace must exist in fresh and repaired DBs."""
+        consolidated = (ROOT / "db-migrations.sql").read_text(encoding="utf-8")
+        standalone = (ROOT / "db-migration-parent-barter.sql").read_text(encoding="utf-8")
+        required_fragments = (
+            "ADD COLUMN IF NOT EXISTS seller_user_id INTEGER",
+            "ADD COLUMN IF NOT EXISTS status VARCHAR(12) NOT NULL DEFAULT 'active'",
+            "ALTER TABLE schoolers.barter_listings ADD PRIMARY KEY (listing_id)",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_requests",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_transactions",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_favourites",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_images",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_inquiries",
+            "CREATE TABLE IF NOT EXISTS schoolers.barter_reports",
+            "barter_favourites_user_listing_unique UNIQUE (user_id, listing_id)",
+            "idx_barter_requests_one_accepted",
+            "idx_barter_requests_one_accepted_offer",
+            "'/api/v1/barter/images/' || image_id::text",
+        )
+        for fragment in required_fragments:
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, consolidated)
+                self.assertIn(fragment, standalone)
+        for migration in (consolidated, standalone):
+            # INTEGER SERIAL is invalid Postgres and silently broke fresh runs.
+            self.assertNotIn("INTEGER SERIAL", migration)
+
+        router = (ROOT / "services" / "barter_service" / "router.py").read_text(encoding="utf-8")
+        self.assertIn('require_role("parent")', router)
+        self.assertIn("require_school_scope", router)
+        for route in (
+            '"/listings"', '"/my-listings"', '"/summary"', '"/requests"',
+            '"/transactions"', '"/favourites"', '"/images"', '"/inquiries"',
+            '"/reports"',
+        ):
+            self.assertIn(route, router)
+
+        # Uploaded photos must survive a container rebuild: the barter service
+        # owns a named volume mounted at the same path it stores files under.
+        compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        self.assertIn("barter_media:/srv/barter-media", compose)
+        self.assertIn("UPLOAD_LOCAL_PATH: /srv/barter-media", compose)
+        compose_config = yaml.safe_load(compose)
+        self.assertIn("barter_media", compose_config.get("volumes", {}))
+
+    def test_barter_review_hardening_contract(self):
+        """Second review round: schema, migration, router and scope guards.
+
+        These are cheap source-level checks for defects that unit tests against
+        SQLite cannot see (Postgres constraints, HTTP response headers, and
+        FastAPI response-model fields).
+        """
+        models = (ROOT / "common" / "models.py").read_text(encoding="utf-8")
+        tree = ast.parse(models)
+        set_null_columns = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
+                continue
+            if getattr(node.value.func, "id", None) != "Column":
+                continue
+            segment = ast.get_source_segment(models, node.value) or ""
+            if "SET NULL" in segment:
+                set_null_columns.append(segment)
+        self.assertTrue(set_null_columns)
+        for segment in set_null_columns:
+            self.assertNotIn("nullable=False", segment)
+        self.assertIn("idx_barter_requests_one_active", models)
+
+        for path in ("db-migration-parent-barter.sql", "db-migrations.sql"):
+            migration = (ROOT / path).read_text(encoding="utf-8")
+            for fragment in (
+                "WITH cleaned_prices AS (",
+                "amount_text ~ '^[0-9]+(\\.[0-9]{1,2})?$'",
+                "THEN amount_text::numeric",
+                "valid_prices.amount <= 9999999999.99",
+                "ALTER COLUMN requester_user_id DROP NOT NULL",
+                "ALTER COLUMN buyer_id DROP NOT NULL",
+                "ALTER COLUMN reporter_user_id DROP NOT NULL",
+                "idx_barter_requests_one_active",
+                "status IN ('pending', 'countered', 'accepted')",
+                "keeper.status = 'accepted'",
+                "OR keeper.request_id > duplicate.request_id",
+            ):
+                with self.subTest(migration=path, fragment=fragment):
+                    self.assertIn(fragment, migration)
+
+        schemas = (ROOT / "services" / "barter_service" / "schemas.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("def _parse_price_amount", schemas)
+        self.assertIn("_PRICE_PREFIX_RE", schemas)
+        self.assertIn("_reject_explicit_nulls", schemas)
+        favourite = schemas.split("class FavouriteRead", 1)[1]
+        for field in ("seller_name:", "is_own:", "images:"):
+            self.assertIn(field, favourite)
+
+        router = (ROOT / "services" / "barter_service" / "router.py").read_text(
+            encoding="utf-8"
+        )
+        for route in ("/categories", "/conditions", "/listing-types", "/request-types"):
+            handler = router.split(f'@router.get("{route}")', 1)[1].split("@router", 1)[0]
+            self.assertIn("= PARENT", handler, f"{route} must require a parent token")
+        for header in ('"Cache-Control": "no-store"', '"X-Content-Type-Options": "nosniff"'):
+            self.assertIn(header, router)
+        self.assertIn("sandbox", router)
+
+        communication = (ROOT / "db-migration-parent-communication.sql").read_text(
+            encoding="utf-8"
+        )
+        migrations = (ROOT / "db-migrations.sql").read_text(encoding="utf-8")
+        for sql in (communication, migrations):
+            self.assertIn("'announcement', 'events')", sql)
+            self.assertIn("DROP CONSTRAINT parent_notifications_category_check", sql)
+        self.assertIn("'announcement', 'events')", models)
+
+        repository = (ROOT / "services" / "communication_service" / "repository.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("if student_id is not None", repository)
+        self.assertNotIn(") if student_id else None", repository)
+
+    def test_barter_third_round_review_contract(self):
+        """Price range, counteroffer acceptance and verified-seller guards."""
+        schemas = (ROOT / "services" / "barter_service" / "schemas.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('MAX_PRICE_AMOUNT = Decimal("9999999999.99")', schemas)
+        self.assertIn("def _price_in_range", schemas)
+
+        repository = (ROOT / "services" / "barter_service" / "repository.py").read_text(
+            encoding="utf-8"
+        )
+        owner_fn = repository.split("def _owner_user_id(", 1)[1].split("\ndef ", 1)[0]
+        self.assertNotIn("Parent.name == listing.listed_by", owner_fn)
+        self.assertIn("Listing owner is not verified", owner_fn)
+
+        accept = repository.split('if action == "accept":', 1)[1].split("elif action in", 1)[0]
+        self.assertIn('row.status == "countered"', accept)
+        self.assertIn("Only the requester can accept a counteroffer", accept)
+        self.assertIn("Only the listing owner can accept a pending request", accept)
+
+        rate = repository.split("def _check_inquiry_rate(", 1)[1].split("\ndef ", 1)[0]
+        self.assertNotIn("_lock(", rate)
+        self.assertIn("Callers lock the sender", rate)
+        reply = repository.split("def reply_inquiry(", 1)[1].split("\ndef ", 1)[0]
+        self.assertLess(
+            reply.index("_lock_inquiry_sender"), reply.index("_inquiry_row(")
+        )
+        images = repository.split("def save_images(", 1)[1].split("\ndef ", 1)[0]
+        self.assertEqual(images.count("db.commit()"), 1)
+        self.assertEqual(images.count("db.flush()"), 1)
 
     def test_academic_calendar_endpoints_and_migration_contract(self):
         """Phase 1: years/periods/events are school-scoped with admin writes."""

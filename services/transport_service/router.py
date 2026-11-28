@@ -7,7 +7,7 @@ from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.enums import TripDirection, TripStatus
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import RouteStop, Trip
+from common.models import RouteStop, Student, Trip, TripStudent
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 import repository as repo
 from schemas import (
@@ -15,7 +15,8 @@ from schemas import (
     PilotCreate, PilotUpdate, PilotRead,
     RouteCreate, RouteUpdate, RouteRead, StopCreate, StopUpdate, StopRead,
     RouteStudentRead, RouteStudentAssign, RouteStudentStatusUpdate, ParentPickDropRead,
-    AdminTripDetailRead, AdminTripHistoryPageRead, AdminTripRead, ParentTripRead, TripSummaryRead,
+    AdminTripDetailRead, AdminTripHistoryPageRead, AdminTripRead, ParentTripDetailRead,
+    ParentTripRead, TripSummaryRead,
     PilotTripDetailRead,
     VehicleMonitorTripRead,
     TripCancel, TripCreate, TripReopen, TripStudentRead, TripStudentUpdate,
@@ -545,7 +546,7 @@ def update_pickup_drop_status(
         source_event_key=(
             f"transport:{route_id}:{student_id}:{payload.status}:{date.today().isoformat()}"
         ),
-        deep_link="/parent/transport",
+        deep_link="/parent/vehicle-status",
     )
     if created:
         db.commit()
@@ -697,18 +698,54 @@ def parent_child_trips(
     student_id: int,
     from_date: date | None = None,
     to_date: date | None = None,
+    include_active: bool = False,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent")),
 ):
-    """Parent view of one of their own children's completed trips. Only the
-    requested child's rows are returned; siblings and non-completed trips are
-    filtered in SQL, and a student the parent does not own is refused."""
+    """Parent view of one of their own children's trips. Only the requested
+    child's rows are returned; siblings are filtered in SQL, and a student the
+    parent does not own is refused.
+
+    Completed-only is the default (existing clients depend on it). The
+    Transport History screen passes `include_active=true` to also see In
+    Progress and Cancelled journeys that the school has genuinely recorded.
+    """
     _require_own_school(school_id, current_user)
     _validate_date_range(from_date, to_date)
     return repo.list_child_completed_trips(
-        db, school_id, current_user.linked_person_id, student_id, from_date, to_date
+        db,
+        school_id,
+        current_user.linked_person_id,
+        student_id,
+        from_date,
+        to_date,
+        include_active=include_active,
     )
+
+
+@trips_router.get("/children/{student_id}/{trip_id}", response_model=ParentTripDetailRead)
+def parent_child_trip_detail(
+    student_id: int,
+    trip_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("parent")),
+):
+    """One trip's detail for exactly one of the caller's own children. The
+    child relationship and school are re-validated server-side; a trip outside
+    that relationship is a 404."""
+    _require_own_school(school_id, current_user)
+    detail = repo.get_parent_trip_detail(
+        db,
+        school_id,
+        current_user.linked_person_id,
+        student_id,
+        trip_id,
+    )
+    if detail is None:
+        raise NotFoundError("Trip not found")
+    return detail
 
 
 @trips_router.get("/{trip_id}", response_model=AdminTripDetailRead)
@@ -757,17 +794,88 @@ def start_trip(
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
 
+def _notify_trip_lifecycle(
+    db: Session,
+    trip: Trip,
+    *,
+    title: str,
+    event_label: str,
+    source_type: str,
+    background_tasks: BackgroundTasks | None = None,
+    reason: str | None = None,
+) -> list:
+    """Tell every affected family about a whole-journey event through the
+    existing parent-notification infrastructure. One notification per student,
+    deduplicated by the trip/student/event key on the notification row.
+
+    Rows are created but not committed: the caller commits them together with
+    the trip status change so a notification failure cannot leave an alert-less
+    completed or cancelled trip behind.
+
+    Only children snapshotted as riders of this trip's own leg are notified.
+    The school check is a second boundary for legacy rows created before that
+    snapshot existed: a school admin's trip never writes into another school's
+    parent inbox.
+    """
+    student_ids = [
+        row[0]
+        for row in (
+            db.query(TripStudent.student_id)
+            .join(Student, Student.student_id == TripStudent.student_id)
+            .filter(
+                TripStudent.trip_id == trip.trip_id,
+                TripStudent.is_rider.is_(True),
+                Student.school_id == trip.school_id,
+            )
+            .all()
+        )
+    ]
+    message = f"{trip.direction.capitalize()} trip on {trip.trip_date.isoformat()}: {event_label}."
+    if reason:
+        message = f"{message} Reason: {reason}."
+    created = []
+    for student_id in student_ids:
+        created.extend(
+            notify_parents_for_student(
+                db,
+                student_id,
+                category="transport",
+                title=title,
+                message=message,
+                source_module="transport",
+                source_type=source_type,
+                source_event_key=f"trip:{trip.trip_id}:{student_id}:{source_type}",
+                deep_link="/parent/trips",
+            )
+        )
+    return created
+
+
 @trips_router.post("/{trip_id}/complete", response_model=AdminTripDetailRead)
 def complete_trip(
     trip_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+    background_tasks: BackgroundTasks = None,
 ):
     """in_progress -> completed; records ended_at (server time). Pending
     TripStudent outcomes are left pending - finalization stays explicit."""
     _require_own_school(school_id, current_user)
-    trip = repo.transition_trip(db, school_id, trip_id, current_user, "completed")
+    trip = repo.transition_trip(
+        db, school_id, trip_id, current_user, "completed", commit=False
+    )
+    created = _notify_trip_lifecycle(
+        db,
+        trip,
+        title="Journey completed",
+        event_label="journey completed",
+        source_type="trip_completed",
+    )
+    db.commit()
+    db.refresh(trip)
+    if created:
+        schedule_deliveries(background_tasks, created)
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
 
@@ -778,14 +886,27 @@ def cancel_trip(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin", "pilot")),
+    background_tasks: BackgroundTasks = None,
 ):
     """Cancel a scheduled or in-progress trip; records cancelled_at/by/reason.
     The actor is the authenticated user, never client-supplied."""
     _require_own_school(school_id, current_user)
     trip = repo.transition_trip(
         db, school_id, trip_id, current_user, "cancelled",
+        reason=payload.cancellation_reason, commit=False,
+    )
+    created = _notify_trip_lifecycle(
+        db,
+        trip,
+        title="Journey cancelled",
+        event_label="journey cancelled",
+        source_type="trip_cancelled",
         reason=payload.cancellation_reason,
     )
+    db.commit()
+    db.refresh(trip)
+    if created:
+        schedule_deliveries(background_tasks, created)
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
 
@@ -852,7 +973,7 @@ def update_trip_student(
                 source_event_key=(
                     f"trip:{trip_id}:{student_id}:boarding:{payload.boarding_status}"
                 ),
-                deep_link="/parent/transport",
+                deep_link="/parent/trips",
             )
         )
     if payload.drop_status in drop_labels:
@@ -872,7 +993,7 @@ def update_trip_student(
                 source_event_key=(
                     f"trip:{trip_id}:{student_id}:drop:{payload.drop_status}"
                 ),
-                deep_link="/parent/transport",
+                deep_link="/parent/trips",
             )
         )
     if created:

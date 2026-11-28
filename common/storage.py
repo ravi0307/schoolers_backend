@@ -11,8 +11,15 @@ Existing uploads that were stored flat under the previous media root remain
 accessible through :func:`resolve_upload_path` (backward-compatible fallback).
 """
 
+import hashlib
+import hmac
+import os
 import re
+import tempfile
+import time
+import warnings
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 
 from common.config import settings
@@ -49,6 +56,10 @@ EXTENSION_TO_MEDIA_TYPE.update({ext: mime for mime, ext in ALLOWED_VIDEO_TYPES.i
 CATEGORY_IMAGES = "images"
 CATEGORY_DOCUMENTS = "documents"
 CATEGORY_VIDEOS = "videos"
+
+# A compressed image can be small on disk and huge after decoding. Keep the
+# same budget for thumbnail generation and upload validation.
+MAX_IMAGE_PIXELS = 40_000_000
 
 
 def _slugify(name: str) -> str:
@@ -88,6 +99,27 @@ def get_category_dir(school_id: int, school_name: str, category: str) -> Path:
     return category_dir
 
 
+def _write_atomically(path: Path, data: bytes) -> None:
+    """Write bytes via a temporary file so a partial write leaves no final file."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=".upload-", suffix=path.suffix, delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+
 def save_image(
     file_bytes: bytes,
     content_type: str,
@@ -109,7 +141,7 @@ def save_image(
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     filename = f"image_{timestamp}{extension}"
     path = get_category_dir(school_id, school_name, CATEGORY_IMAGES) / filename
-    path.write_bytes(file_bytes)
+    _write_atomically(path, file_bytes)
     return filename
 
 
@@ -136,7 +168,7 @@ def save_document(
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     filename = f"doc_{timestamp}{extension}"
     path = get_category_dir(school_id, school_name, CATEGORY_DOCUMENTS) / filename
-    path.write_bytes(file_bytes)
+    _write_atomically(path, file_bytes)
     return filename
 
 
@@ -166,7 +198,7 @@ def save_media(
         safe_prefix = "gallery"
     filename = f"{kind}_{safe_prefix}_{timestamp}{extension}"
     path = get_category_dir(school_id, school_name, CATEGORY_IMAGES if kind == "image" else CATEGORY_VIDEOS) / filename
-    path.write_bytes(file_bytes)
+    _write_atomically(path, file_bytes)
     return filename
 
 
@@ -218,30 +250,21 @@ def delete_stored_media(file_url: str | None, school_id: int | None = None, scho
     missing or unremovable file must not fail the request and leave the caller
     thinking the edit failed. Returns whether a file was actually removed.
     """
-    import sys
-    print(f"DEBUG delete_stored_media: file_url={file_url}, school_id={school_id}, school_name={school_name}, category={category}", file=sys.stderr)
     if not file_url:
-        print("DEBUG delete_stored_media: no file_url, returning False", file=sys.stderr)
         return False
     prefix = "/api/v1/media/files/"
     if not file_url.startswith(prefix):
-        print(f"DEBUG delete_stored_media: file_url doesn't start with prefix", file=sys.stderr)
         return False
     filename = file_url[len(prefix):]
-    print(f"DEBUG delete_stored_media: filename={filename}", file=sys.stderr)
     # Map media_kind ("image"/"video") to the category directory name
     # ("images"/"videos") used when storing files. Already-plural category
     # names pass through unchanged.
     category_map = {"image": "images", "video": "videos"}
-    print(f"DEBUG delete_stored_media: category_map={category_map}, input category={category}", file=sys.stderr)
     category = category_map.get(category, category) if category else None
-    print(f"DEBUG delete_stored_media: mapped category={category}", file=sys.stderr)
     try:
         path = resolve_upload_path(filename, school_id=school_id, school_name=school_name, category=category)
     except FileNotFoundError:
-        print(f"DEBUG delete_stored_media: FileNotFoundError for {filename}", file=sys.stderr)
         return False
-    print(f"DEBUG delete_stored_media: resolved path={path}, exists={path.is_file()}", file=sys.stderr)
     try:
         path.unlink()
     except OSError:
@@ -251,3 +274,220 @@ def delete_stored_media(file_url: str | None, school_id: int | None = None, scho
 
 def media_type_for_filename(filename: str) -> str | None:
     return EXTENSION_TO_MEDIA_TYPE.get(Path(filename).suffix.lower())
+
+
+# ---------------------------------------------------------------------------
+# Secure delivery helpers for the parent gallery
+# ---------------------------------------------------------------------------
+
+
+def _media_signature(media_id: int, school_id: int, expires_at: int) -> str:
+    payload = f"{media_id}:{school_id}:{expires_at}".encode("utf-8")
+    return hmac.new(settings.JWT_SECRET_KEY.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def signed_media_url(media_id: int, school_id: int, file_url: str | None, expires_in: int = 3600) -> str | None:
+    """Turn an internal API path into a short-lived, per-media signed URL.
+
+    Storage paths and bucket names are never returned; the browser only sees
+    the gateway path plus a token bound to this media id and school.
+    """
+    if not file_url:
+        return None
+    expires_at = int(time.time()) + expires_in
+    separator = "&" if "?" in file_url else "?"
+    return (
+        f"{file_url}{separator}expires={expires_at}"
+        f"&token={_media_signature(media_id, school_id, expires_at)}"
+    )
+
+
+def verify_media_signature(token: str, expires: str, media_id: int, school_id: int) -> bool:
+    if (
+        not isinstance(token, str)
+        or not token.isascii()
+        or not token
+        or not isinstance(expires, str)
+        or not expires.isascii()
+        or not expires.isdigit()
+        or len(expires) > 20
+    ):
+        return False
+    expires_at = int(expires)
+    if expires_at < int(time.time()):
+        return False
+    expected = _media_signature(media_id, school_id, expires_at)
+    return hmac.compare_digest(token, expected)
+
+
+def _validate_raster(data: bytes, content_type: str) -> None:
+    """Decode the bytes with Pillow and require the declared raster format."""
+    try:
+        from PIL import Image, UnidentifiedImageError
+    except ImportError:  # pragma: no cover - Pillow is a service dependency
+        return
+
+    expected_format = {
+        "image/jpeg": "JPEG",
+        "image/png": "PNG",
+        "image/gif": "GIF",
+        "image/webp": "WEBP",
+    }[content_type]
+    previous_limit = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as image:
+                if image.format != expected_format:
+                    raise ValueError("File content does not match its media type")
+                if image.width <= 0 or image.height <= 0:
+                    raise ValueError("File content does not match its media type")
+                image.verify()
+            with Image.open(BytesIO(data)) as image:
+                image.load()
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise ValueError(f"Image exceeds the {MAX_IMAGE_PIXELS:,}-pixel limit") from None
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
+        raise ValueError("File content does not match its media type") from None
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_limit
+
+
+def validate_media_content(data: bytes, content_type: str) -> None:
+    """Reject files whose bytes contradict their declared media type.
+
+    The allowlist governs the extension; this adds a content check so HTML,
+    SVG, PDF, or plain text cannot masquerade as a gallery photo or video, and
+    so raster payloads are actually decoded before they are published.
+    """
+    if content_type not in ALLOWED_MEDIA_TYPES:
+        raise ValueError("Unsupported media content type")
+    if data[:5].lstrip().startswith((b"<!DOC", b"<html", b"<?xml", b"<svg")) or data[:4] == b"%PDF":
+        raise ValueError("File content does not match its media type")
+
+    if content_type in {
+        "image/jpeg", "image/png", "image/gif", "image/webp",
+    }:
+        _validate_raster(data, content_type)
+        return
+
+    # SVG is intentionally not accepted for new gallery uploads: inline SVG can
+    # execute script when opened directly. Existing SVG files remain servable
+    # with a sandbox CSP by the media router.
+    if content_type == "image/svg+xml":
+        raise ValueError("Unsupported media content type")
+
+    if content_type == "video/mp4":
+        _validate_iso_media(data)
+    elif content_type == "video/quicktime":
+        _validate_quicktime_media(data)
+    elif content_type == "video/webm":
+        _validate_webm(data)
+
+
+def _validate_iso_media(data: bytes) -> None:
+    """Require a plausible ISO-BMFF ftyp box, not just four matching bytes."""
+    invalid = ValueError("File content does not match its media type")
+    if len(data) < 16 or data[4:8] != b"ftyp":
+        raise invalid
+    box_size = int.from_bytes(data[:4], "big")
+    if box_size == 1:  # 64-bit largesize form
+        if len(data) < 24:
+            raise invalid
+        box_size = int.from_bytes(data[8:16], "big")
+        if box_size < 24 or box_size > len(data):
+            raise invalid
+        brand = data[16:20]
+    else:
+        if box_size < 16 or box_size > len(data):
+            raise invalid
+        brand = data[8:12]
+    if not all(
+        byte == 0x20 or 48 <= byte <= 57 or 65 <= byte <= 90 or 97 <= byte <= 122
+        for byte in brand
+    ):
+        raise invalid
+
+
+# QuickTime files need not carry an ftyp atom; a movie may start with moov or
+# mdat instead. These are the top-level atoms that legitimately open a MOV.
+_QUICKTIME_TOP_LEVEL_ATOMS = {b"moov", b"mdat", b"wide", b"free", b"skip"}
+
+
+def _validate_quicktime_media(data: bytes) -> None:
+    """Accept a QuickTime movie with or without a leading ftyp atom."""
+    invalid = ValueError("File content does not match its media type")
+    # An ftyp-branded MOV still gets the strict ISO-BMFF brand check.
+    if data[4:8] == b"ftyp":
+        _validate_iso_media(data)
+        return
+    if len(data) < 8 or data[4:8] not in _QUICKTIME_TOP_LEVEL_ATOMS:
+        raise invalid
+    box_size = int.from_bytes(data[:4], "big")
+    if box_size == 1:  # 64-bit largesize form
+        if len(data) < 16:
+            raise invalid
+        box_size = int.from_bytes(data[8:16], "big")
+        min_size = 16
+    elif box_size == 0:  # atom extends to the end of the file
+        box_size = len(data)
+        min_size = 8
+    else:
+        min_size = 8
+    if box_size < min_size or box_size > len(data):
+        raise invalid
+
+
+def _validate_webm(data: bytes) -> None:
+    """Require a DocType element equal to ``webm`` in the bounded EBML header."""
+    invalid = ValueError("File content does not match its media type")
+    if len(data) < 4 or data[:4] != b"\x1a\x45\xdf\xa3":
+        raise invalid
+
+    def read_vint(pos: int, end: int, max_bytes: int, is_size: bool):
+        """Decode one EBML VINT; IDs are raw bytes, sizes are their integer value."""
+        if pos >= end:
+            return None
+        first = data[pos]
+        marker = 0x80
+        length = 0
+        for candidate in range(1, max_bytes + 1):
+            if first & marker:
+                length = candidate
+                break
+            marker >>= 1
+        if not length or pos + length > end:
+            return None
+        if is_size:
+            value = first & (marker - 1)
+            for byte in data[pos + 1:pos + length]:
+                value = (value << 8) | byte
+            if value == (1 << (7 * length)) - 1:  # unknown size
+                return None
+            return value, pos + length
+        return data[pos:pos + length], pos + length
+
+    header = read_vint(4, len(data), 8, is_size=True)
+    if header is None:
+        raise invalid
+    header_size, pos = header
+    end = min(pos + header_size, len(data))
+    while pos < end:
+        element = read_vint(pos, end, 4, is_size=False)
+        if element is None:
+            break
+        element_id, value_pos = element
+        payload = read_vint(value_pos, end, 8, is_size=True)
+        if payload is None:
+            break
+        size, payload_pos = payload
+        payload_end = payload_pos + size
+        if payload_end > end:
+            break
+        if element_id == b"\x42\x82":  # DocType
+            if data[payload_pos:payload_end] != b"webm":
+                raise invalid
+            return
+        pos = payload_end
+    raise invalid

@@ -5,7 +5,7 @@ version: "3.9"
 # exposed to the host, on the port the frontend already expects (8000).
 
 x-service-defaults: &service_defaults
-  environment:
+  environment: &default_environment
     DATABASE_URL: "postgresql+psycopg2://ravi:schoolers_dev_pw@db:5432/schoolersdb?options=-csearch_path%3Dschoolers"
   restart: unless-stopped
 
@@ -82,6 +82,13 @@ services:
   barter_service:
     <<: *service_defaults
     build: { context: ., dockerfile: services/barter_service/Dockerfile }
+    # Listing photos are database references plus bytes on disk. Keep the
+    # bytes on a named volume so rebuilding the container cannot erase them.
+    environment:
+      <<: *default_environment
+      UPLOAD_LOCAL_PATH: /srv/barter-media
+    volumes:
+      - barter_media:/srv/barter-media
 
   activities_service:
     <<: *service_defaults
@@ -110,3 +117,6 @@ services:
   support_service:
     <<: *service_defaults
     build: { context: ., dockerfile: services/support_service/Dockerfile }
+
+volumes:
+  barter_media:

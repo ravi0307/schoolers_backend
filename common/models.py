@@ -665,6 +665,9 @@ class RouteStop(AuditColumnsMixin, Base):
     stop_time = Column(String(15), nullable=False)
     stop_type = Column(String(10), nullable=False)
     stop_order = Column(Integer, nullable=False, default=1)
+    # Removed stops are retired instead of deleted so live timetable/route
+    # views keep their reference; completed trips carry their own snapshots.
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
 
 class RouteStudent(AuditColumnsMixin, Base):
@@ -737,6 +740,39 @@ class RouteStopProgress(AuditColumnsMixin, Base):
     )
 
 
+class TripStopProgress(AuditColumnsMixin, Base):
+    """Stop-wise completion for one trip run.
+
+    `route_stop_progress` is the live, one-row-per-(route, stop) view used by
+    the driver screens. It cannot represent two runs of the same route on the
+    same day. Trip history needs its own trip-scoped rows so a completed run
+    keeps the pilot's arrival/pickup/drop timestamps after the route restarts.
+    """
+
+    __tablename__ = "trip_stop_progress"
+
+    progress_id = Column(Integer, primary_key=True)
+    trip_id = Column(Integer, ForeignKey("trips.trip_id", ondelete="CASCADE"), nullable=False)
+    stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="CASCADE"), nullable=False)
+    # Snapshots of RouteStop.name/stop_order when the event was recorded.
+    # Renaming, reordering or retiring a stop must not rewrite a completed
+    # trip's reported stop history; RouteStop stays the live route/timetable view.
+    stop_name = Column(String(120), nullable=True)
+    stop_order = Column(Integer, nullable=True)
+    # Snapshot of RouteStop.stop_time when the event was recorded. Later
+    # timetable edits must not rewrite a completed trip's reported schedule.
+    scheduled_time = Column(String(15), nullable=True)
+    arrived_at = Column(DateTime, nullable=True)
+    pickup_completed_at = Column(DateTime, nullable=True)
+    drop_completed_at = Column(DateTime, nullable=True)
+    is_completed = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("trip_id", "stop_id"),
+    )
+
+
 # ============================================================================
 # 4b. TRANSPORT / ROUTES - HISTORICAL TRIP DATA
 # ============================================================================
@@ -792,6 +828,10 @@ class Trip(AuditColumnsMixin, Base):
     pilot_id = Column(Integer, ForeignKey("pilots.pilot_id", ondelete="SET NULL"))
     driver_name = Column(String(100))  # snapshot of the driver's staff name at creation
     vehicle = Column(String(60), nullable=False)  # snapshot of Route.vehicle at creation
+    # Snapshot of the leg's first/last stored stop_time. Parent history reads
+    # these instead of the live timetable so later edits cannot rewrite a past run.
+    scheduled_start = Column(String(15), nullable=True)
+    scheduled_end = Column(String(15), nullable=True)
     status = Column(String(15), nullable=False, default="scheduled")
     started_at = Column(DateTime)
     ended_at = Column(DateTime)
@@ -857,6 +897,13 @@ class TripStudent(AuditColumnsMixin, Base):
     drop_status = Column(String(20), nullable=False, default="pending")  # pending | dropped | drop_not_recorded
     drop_at = Column(DateTime)
     drop_stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="SET NULL"))
+    # Snapshots taken when the trip is created. is_rider records whether this
+    # child actually rides this leg (a child assigned only to the other leg is
+    # silently excluded from lifecycle alerts). scheduled_time is the stop time
+    # in force for this child at creation, so timetable edits cannot rewrite it.
+    is_rider = Column(Boolean, nullable=False, default=True, server_default="true")
+    scheduled_stop_id = Column(Integer, ForeignKey("route_stops.stop_id", ondelete="SET NULL"))
+    scheduled_time = Column(String(15), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
     trip = relationship("Trip", back_populates="students")
@@ -1230,7 +1277,7 @@ class ParentNotification(AuditColumnsMixin, Base):
         Index("idx_parent_notifications_unread", "recipient_user_id", "read_at"),
         CheckConstraint(
             "category IN ('attendance', 'transport', 'academics', 'leave', "
-            "'gallery', 'fees', 'general', 'announcement')",
+            "'gallery', 'fees', 'general', 'announcement', 'events')",
             name="parent_notifications_category_check",
         ),
         CheckConstraint(
@@ -1351,21 +1398,366 @@ class Media(AuditColumnsMixin, Base):
     # either "image" or "video" (NULL for legacy text-only album rows).
     file_url = Column(String(255))
     media_kind = Column(String(10))
+    # Redesigned parent gallery metadata. Nullable defaults keep every legacy
+    # row readable: NULL publication/visibility means published for parents.
+    description = Column(String(500))
+    thumbnail_url = Column(String(255))
+    duration_seconds = Column(Integer)
+    album_id = Column(Integer, ForeignKey("gallery_albums.album_id", ondelete="SET NULL"))
+    visibility = Column(String(20), nullable=False, default="parents", server_default="parents")
+    publication_status = Column(
+        String(20), nullable=False, default="published", server_default="published"
+    )
+    allow_download = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Only set when the row actually becomes parent-visible. Legacy rows fall
+    # back to created_at for display and sorting.
+    published_at = Column(DateTime)
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
+    @property
+    def preview_url(self) -> str | None:
+        """Signed, short-lived URL for browser previews.
+
+        The stored ``file_url`` is an internal key: /media/files requires a
+        signature, so read models derive the capability here instead of
+        exposing an unsigned, indefinitely reusable link.
+        """
+        from common.storage import signed_media_url
+
+        return signed_media_url(self.media_id, self.school_id, self.file_url)
+
+    __table_args__ = (
+        Index("idx_gallery_media_school_published", "school_id", "is_active", "created_at"),
+        Index("idx_gallery_media_album", "album_id"),
+        CheckConstraint(
+            "visibility IN ('parents', 'private', 'staff')",
+            name="ck_gallery_media_visibility",
+        ),
+        CheckConstraint(
+            "publication_status IN ('published', 'draft', 'archived')",
+            name="ck_gallery_media_publication",
+        ),
+    )
+
+
+class GalleryCategory(AuditColumnsMixin, Base):
+    """A school-managed gallery category, never a hardcoded frontend list."""
+
+    __tablename__ = "gallery_categories"
+
+    category_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    name = Column(String(80), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "name", name="uq_gallery_category_school_name"),
+        Index("idx_gallery_category_school", "school_id", "is_active"),
+    )
+
+
+class GalleryAlbum(AuditColumnsMixin, Base):
+    """A real album record; replaces the old client-side title grouping."""
+
+    __tablename__ = "gallery_albums"
+
+    album_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    title = Column(String(150), nullable=False)
+    description = Column(String(500))
+    # cover_media_id is intentionally not an FK: media points back to albums,
+    # and a cycle would break create_all on the SQLite test schema.
+    cover_media_id = Column(Integer)
+    category_id = Column(
+        Integer, ForeignKey("gallery_categories.category_id", ondelete="SET NULL")
+    )
+    event_date = Column(Date)
+    academic_year_id = Column(Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"))
+    visibility = Column(String(20), nullable=False, default="parents", server_default="parents")
+    publication_status = Column(
+        String(20), nullable=False, default="published", server_default="published"
+    )
+    created_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    published_at = Column(DateTime)
+    created_at = Column(DateTime, server_default=func.now())
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("idx_gallery_album_school_published", "school_id", "is_active", "event_date"),
+        CheckConstraint(
+            "visibility IN ('parents', 'private', 'staff')",
+            name="ck_gallery_album_visibility",
+        ),
+        CheckConstraint(
+            "publication_status IN ('published', 'draft', 'archived')",
+            name="ck_gallery_album_publication",
+        ),
+    )
+
+
+class GalleryMediaStudent(AuditColumnsMixin, Base):
+    """Explicit, school-verified student appearance — never inferred from names."""
+
+    __tablename__ = "gallery_media_students"
+
+    id = Column(Integer, primary_key=True)
+    media_id = Column(Integer, ForeignKey("media.media_id", ondelete="CASCADE"), nullable=False)
+    student_id = Column(Integer, ForeignKey("students.student_id", ondelete="CASCADE"), nullable=False)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("media_id", "student_id", name="uq_gallery_media_student"),
+        Index("idx_gallery_media_student_school", "school_id", "student_id"),
+    )
+
+
+class GalleryMediaReport(AuditColumnsMixin, Base):
+    """Parent report queue for school administrators; parents cannot moderate."""
+
+    __tablename__ = "gallery_media_reports"
+
+    report_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    media_id = Column(Integer, ForeignKey("media.media_id", ondelete="CASCADE"), nullable=False)
+    # ON DELETE SET NULL requires a nullable column: deleting a user must not
+    # cascade away a report that staff still need to review.
+    reported_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    reason = Column(String(40), nullable=False)
+    description = Column(String(1000))
+    status = Column(String(20), nullable=False, default="open", server_default="open")
+    reviewed_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    reviewed_at = Column(DateTime)
+    resolution = Column(String(500))
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_gallery_report_school_status", "school_id", "status", "created_at"),
+        Index(
+            "idx_gallery_report_active",
+            "school_id", "media_id", "reported_by",
+            unique=True,
+            sqlite_where=text("status IN ('open', 'in_review')"),
+            postgresql_where=text("status IN ('open', 'in_review')"),
+        ),
+        CheckConstraint(
+            "status IN ('open', 'in_review', 'resolved', 'dismissed')",
+            name="ck_gallery_report_status",
+        ),
+    )
+
 
 class BarterListing(AuditColumnsMixin, Base):
+    """A school-scoped marketplace listing.
+
+    `price` stays as the original display string for backwards compatibility
+    with seeded listings; `price_amount` is the numeric value used for range
+    filters and sorting. `is_active` is kept in sync with `status` so old
+    callers that only know the flag keep working.
+    """
     __tablename__ = "barter_listings"
 
     listing_id = Column(Integer, primary_key=True)
     school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    # Identity is derived from the authenticated parent, never from the form.
+    seller_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     title = Column(String(150), nullable=False)
     price = Column(String(20), nullable=False)
     icon = Column(String(10))
     listed_by = Column(String(100), nullable=False)
+    description = Column(Text)
+    category = Column(String(40))
+    listing_type = Column(String(10), nullable=False, default="sale", server_default="sale")
+    condition = Column(String(20))
+    price_amount = Column(Numeric(12, 2))
+    negotiable = Column(Boolean, nullable=False, default=False, server_default="false")
+    exchange_item = Column(String(150))
+    exchange_preferences = Column(Text)
+    pickup_location = Column(String(120))
+    availability_notes = Column(Text)
+    status = Column(String(12), nullable=False, default="active", server_default="active")
+    expires_at = Column(DateTime)
+    views = Column(Integer, nullable=False, default=0, server_default="0")
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        CheckConstraint(
+            "listing_type IN ('sale', 'exchange', 'free')",
+            name="barter_listings_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('draft', 'active', 'reserved', 'completed', 'withdrawn', 'expired')",
+            name="barter_listings_status_check",
+        ),
+        Index("ix_barter_listings_school_status", "school_id", "status"),
+    )
+
+
+class BarterRequest(AuditColumnsMixin, Base):
+    """An offer, purchase request or exchange proposal on a listing."""
+
+    __tablename__ = "barter_requests"
+
+    request_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    # Participant FKs are nullable to match ON DELETE SET NULL: history is
+    # retained after a user is removed, and application checks still require a
+    # verified participant on every write.
+    requester_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    owner_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    request_type = Column(String(12), nullable=False, default="purchase", server_default="purchase")
+    offered_price = Column(Numeric(12, 2))
+    exchange_listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
+    message = Column(Text)
+    counter_price = Column(Numeric(12, 2))
+    # Incremented on each counter-offer so acceptance can be bound to the
+    # revision the requester reviewed, even under a concurrent re-counter.
+    revision = Column(Integer, nullable=False, default=0, server_default="0")
+    status = Column(String(12), nullable=False, default="pending", server_default="pending")
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "request_type IN ('purchase', 'offer', 'exchange', 'request')",
+            name="barter_requests_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'rejected', 'countered', 'withdrawn', 'completed')",
+            name="barter_requests_status_check",
+        ),
+        Index("ix_barter_requests_school_listing", "school_id", "listing_id"),
+        Index("ix_barter_requests_school_requester", "school_id", "requester_user_id"),
+        # One live request per buyer/listing, including pending and countered
+        # offers. The partial index lets terminal requests remain as history.
+        Index(
+            "idx_barter_requests_one_active",
+            "school_id", "listing_id", "requester_user_id",
+            unique=True,
+            sqlite_where=text("status IN ('pending', 'countered', 'accepted')"),
+            postgresql_where=text("status IN ('pending', 'countered', 'accepted')"),
+        ),
+        Index(
+            "idx_barter_requests_one_accepted",
+            "listing_id",
+            unique=True,
+            sqlite_where=text("status = 'accepted'"),
+            postgresql_where=text("status = 'accepted'"),
+        ),
+        Index(
+            "idx_barter_requests_one_accepted_offer",
+            "exchange_listing_id",
+            unique=True,
+            sqlite_where=text("status = 'accepted' AND exchange_listing_id IS NOT NULL"),
+            postgresql_where=text("status = 'accepted' AND exchange_listing_id IS NOT NULL"),
+        ),
+    )
+
+
+class BarterTransaction(AuditColumnsMixin, Base):
+    """Historical record of a completed or in-progress barter deal."""
+
+    __tablename__ = "barter_transactions"
+
+    transaction_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="SET NULL"))
+    request_id = Column(Integer, ForeignKey("barter_requests.request_id", ondelete="SET NULL"))
+    seller_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    buyer_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    transaction_type = Column(String(12), nullable=False)
+    final_price = Column(Numeric(12, 2))
+    status = Column(String(12), nullable=False, default="pending", server_default="pending")
+    seller_confirmed_at = Column(DateTime)
+    buyer_confirmed_at = Column(DateTime)
+    completed_at = Column(DateTime)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "transaction_type IN ('sale', 'exchange', 'free')",
+            name="barter_transactions_type_check",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'completed', 'cancelled')",
+            name="barter_transactions_status_check",
+        ),
+        Index("ix_barter_transactions_school", "school_id", "created_at"),
+    )
+
+
+class BarterFavourite(AuditColumnsMixin, Base):
+    __tablename__ = "barter_favourites"
+
+    favourite_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "listing_id", name="barter_favourites_user_listing_unique"),
+        Index("ix_barter_favourites_school_user", "school_id", "user_id"),
+    )
+
+
+class BarterImage(AuditColumnsMixin, Base):
+    """Reference to a file in the shared storage, scoped to a school.
+
+    Listing images are attached only after the uploader and the school have
+    been re-checked, and serving goes through an authenticated barter endpoint.
+    """
+    __tablename__ = "barter_images"
+
+    image_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"))
+    uploader_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    file_url = Column(String(255), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    created_at = Column(DateTime, server_default=func.now())
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("ix_barter_images_school_listing", "school_id", "listing_id"),
+    )
+
+
+class BarterInquiry(AuditColumnsMixin, Base):
+    """A listing-specific conversation between two parents in one school."""
+
+    __tablename__ = "barter_inquiries"
+
+    inquiry_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    sender_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    recipient_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    status = Column(String(10), nullable=False, default="open", server_default="open")
+    messages = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint("status IN ('open', 'closed')", name="barter_inquiries_status_check"),
+        Index("ix_barter_inquiries_school", "school_id", "updated_at"),
+    )
+
+
+class BarterReport(AuditColumnsMixin, Base):
+    __tablename__ = "barter_reports"
+
+    report_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    listing_id = Column(Integer, ForeignKey("barter_listings.listing_id", ondelete="CASCADE"), nullable=False)
+    reporter_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    reason = Column(String(40), nullable=False)
+    details = Column(Text)
+    status = Column(String(12), nullable=False, default="open", server_default="open")
+    created_at = Column(DateTime, server_default=func.now())
 
 
 class Activity(AuditColumnsMixin, Base):

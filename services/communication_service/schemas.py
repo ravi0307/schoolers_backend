@@ -11,8 +11,9 @@ CommunicationPriority = Literal["normal", "important", "urgent"]
 PublicationStatus = Literal["draft", "published", "expired", "archived"]
 ParentNotificationCategory = Literal[
     "attendance", "transport", "academics", "leave", "gallery", "fees",
-    "general", "announcement",
+    "general", "announcement", "events",
 ]
+ReadStatus = Literal["read", "unread"] | None
 DeliveryChannel = Literal["in_app", "email", "sms", "push"]
 
 

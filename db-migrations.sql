@@ -937,6 +937,8 @@ CREATE TABLE IF NOT EXISTS schoolers.trips (
     pilot_id INTEGER REFERENCES schoolers.pilots(pilot_id) ON DELETE SET NULL,
     driver_name VARCHAR(100),
     vehicle VARCHAR(60) NOT NULL,
+    scheduled_start VARCHAR(15),
+    scheduled_end VARCHAR(15),
     status VARCHAR(15) NOT NULL DEFAULT 'scheduled',
     started_at TIMESTAMP,
     ended_at TIMESTAMP,
@@ -961,7 +963,9 @@ ALTER TABLE schoolers.trips
     ADD COLUMN IF NOT EXISTS cancelled_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS reopened_at TIMESTAMP,
     ADD COLUMN IF NOT EXISTS reopened_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    ADD COLUMN IF NOT EXISTS reopen_reason VARCHAR(255);
+    ADD COLUMN IF NOT EXISTS reopen_reason VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS scheduled_start VARCHAR(15),
+    ADD COLUMN IF NOT EXISTS scheduled_end VARCHAR(15);
 
 ALTER TABLE schoolers.trips
     ALTER COLUMN cancellation_reason TYPE VARCHAR(255);
@@ -976,6 +980,14 @@ SET driver_name = s.name
 FROM schoolers.pilots p
 JOIN schoolers.staff s ON s.staff_id = p.staff_id
 WHERE t.pilot_id = p.pilot_id AND t.driver_name IS NULL;
+
+-- Legacy trip snapshots are seeded once and then pinned behind a marker. A
+-- null time is a legitimate snapshot value, so it must never be used as the
+-- "not migrated yet" signal on later reruns.
+CREATE TABLE IF NOT EXISTS schoolers.trip_history_backfill_markers (
+    marker TEXT PRIMARY KEY,
+    applied_at TIMESTAMP NOT NULL DEFAULT now()
+);
 
 ALTER TABLE schoolers.trips
     ALTER COLUMN vehicle SET NOT NULL;
@@ -1005,6 +1017,9 @@ CREATE TABLE IF NOT EXISTS schoolers.trip_students (
     drop_status VARCHAR(10) NOT NULL DEFAULT 'pending',
     drop_at TIMESTAMP,
     drop_stop_id INTEGER REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
+    is_rider BOOLEAN NOT NULL DEFAULT true,
+    scheduled_stop_id INTEGER REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
+    scheduled_time VARCHAR(15),
     created_at TIMESTAMP NOT NULL DEFAULT now(),
     modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP NOT NULL DEFAULT now(),
@@ -1018,6 +1033,91 @@ ALTER TABLE schoolers.trip_students
     ALTER COLUMN boarding_status TYPE VARCHAR(20),
     ALTER COLUMN drop_status TYPE VARCHAR(20);
 
+ALTER TABLE schoolers.trip_students
+    ADD COLUMN IF NOT EXISTS is_rider BOOLEAN NOT NULL DEFAULT true,
+    ADD COLUMN IF NOT EXISTS scheduled_stop_id INTEGER
+        REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS scheduled_time VARCHAR(15);
+
+-- Best-effort, one-time backfill for legacy trip schedule and participation
+-- snapshots. The trip's own route is part of every join: a later assignment
+-- on another route must never rewrite an older trip's snapshot. A null time
+-- stays null when no matching assignment exists.
+--
+-- PostgreSQL does not allow the UPDATE target (`ts`) to be referenced from a
+-- JOIN ... ON inside the FROM clause, so each column is filled with its own
+-- correlated subquery instead of a joined FROM row.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM schoolers.trip_history_backfill_markers
+         WHERE marker = 'trip_history_snapshot_v1'
+    ) THEN
+        -- Snapshot the trip schedule in the same guarded block as
+        -- participation, so the marker cannot commit without either backfill.
+        UPDATE schoolers.trips t
+        SET scheduled_start = (
+                SELECT rs.stop_time
+                FROM schoolers.route_stops rs
+                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+                  AND rs.stop_time IS NOT NULL
+                ORDER BY rs.stop_order, rs.stop_id
+                LIMIT 1
+            ),
+            scheduled_end = (
+                SELECT rs.stop_time
+                FROM schoolers.route_stops rs
+                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+                  AND rs.stop_time IS NOT NULL
+                ORDER BY rs.stop_order DESC, rs.stop_id DESC
+                LIMIT 1
+            )
+        WHERE t.scheduled_start IS NULL AND t.scheduled_end IS NULL;
+
+        UPDATE schoolers.trip_students ts
+        SET is_rider = COALESCE((
+                SELECT CASE
+                    WHEN rs.student_id IS NULL THEN false
+                    WHEN t.direction = 'pickup' AND rs.pickup_stop_id IS NOT NULL THEN true
+                    WHEN t.direction = 'drop' AND rs.drop_stop_id IS NOT NULL THEN true
+                    ELSE false
+                END
+                FROM schoolers.trips t
+                LEFT JOIN schoolers.route_students rs
+                    ON rs.student_id = ts.student_id AND rs.route_id = t.route_id
+                WHERE t.trip_id = ts.trip_id
+            ), false),
+            scheduled_stop_id = (
+                SELECT CASE
+                    WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+                    ELSE rs.drop_stop_id
+                END
+                FROM schoolers.trips t
+                LEFT JOIN schoolers.route_students rs
+                    ON rs.student_id = ts.student_id AND rs.route_id = t.route_id
+                WHERE t.trip_id = ts.trip_id
+            ),
+            scheduled_time = (
+                SELECT stop_row.stop_time
+                FROM schoolers.trips t
+                LEFT JOIN schoolers.route_students rs
+                    ON rs.student_id = ts.student_id AND rs.route_id = t.route_id
+                LEFT JOIN schoolers.route_stops stop_row
+                    ON stop_row.stop_id = CASE
+                        WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+                        ELSE rs.drop_stop_id
+                    END
+                   AND stop_row.route_id = t.route_id
+                WHERE t.trip_id = ts.trip_id
+            )
+        WHERE ts.scheduled_time IS NULL;
+
+        INSERT INTO schoolers.trip_history_backfill_markers (marker)
+        VALUES ('trip_history_snapshot_v1')
+        ON CONFLICT DO NOTHING;
+    END IF;
+END $$;
+
 -- One scheduled run per (route, date, leg). Prevents a pilot accidentally
 -- starting two pickup trips for the same route on the same day; a cancelled
 -- run is reopened in place, so this does not block recovery.
@@ -1027,6 +1127,107 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_trips_route_date_direction
 -- A student participates at most once per trip; upserts update the same row.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_trip_students_trip_student
     ON schoolers.trip_students (trip_id, student_id);
+
+-- ----------------------------------------------------------------------------
+-- Trip-scoped stop progress. The live route_stop_progress table is keyed by
+-- (route_id, stop_id) and is reset on every route restart; it cannot retain
+-- one run's arrival timestamps after the next run starts. Parent/admin trip
+-- history therefore reads these per-trip rows, written by the same pilot
+-- actions that update the live view. The timetable is snapshotted here too so
+-- a later stop-time edit cannot rewrite a completed run.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.trip_stop_progress (
+    progress_id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    trip_id INTEGER NOT NULL REFERENCES schoolers.trips(trip_id) ON DELETE CASCADE,
+    stop_id INTEGER NOT NULL REFERENCES schoolers.route_stops(stop_id) ON DELETE CASCADE,
+    stop_name VARCHAR(120),
+    stop_order INTEGER,
+    scheduled_time VARCHAR(15),
+    arrived_at TIMESTAMP,
+    pickup_completed_at TIMESTAMP,
+    drop_completed_at TIMESTAMP,
+    is_completed BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT trip_stop_progress_trip_stop_unique UNIQUE (trip_id, stop_id)
+);
+
+CREATE INDEX IF NOT EXISTS trip_stop_progress_trip_idx
+    ON schoolers.trip_stop_progress (trip_id);
+
+-- Existing deployments gain the immutable stop identity columns without
+-- losing rows written before name/order were snapshotted at write time.
+ALTER TABLE schoolers.trip_stop_progress
+    ADD COLUMN IF NOT EXISTS stop_name VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS stop_order INTEGER;
+
+-- The live progress table is normally created by the route-journey migration.
+-- Define it here too so a fresh install that runs only this consolidated file
+-- can execute the copy below; IF NOT EXISTS preserves an existing table and
+-- its live rows.
+CREATE TABLE IF NOT EXISTS schoolers.route_stop_progress (
+    progress_id        SERIAL PRIMARY KEY,
+    route_id           INTEGER NOT NULL REFERENCES schoolers.routes(route_id) ON DELETE CASCADE,
+    stop_id            INTEGER NOT NULL REFERENCES schoolers.route_stops(stop_id) ON DELETE CASCADE,
+    trip_id            INTEGER REFERENCES schoolers.trips(trip_id) ON DELETE SET NULL,
+    arrived_at         TIMESTAMP,
+    pickup_completed_at TIMESTAMP,
+    drop_completed_at   TIMESTAMP,
+    is_completed       BOOLEAN NOT NULL DEFAULT false,
+    modified_by        INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at        TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT route_stop_progress_route_stop_unique
+        UNIQUE (route_id, stop_id)
+);
+
+CREATE INDEX IF NOT EXISTS route_stop_progress_route_idx
+    ON schoolers.route_stop_progress (route_id);
+
+-- Completed trips recorded before this table existed still have their live
+-- progress rows. Copy them once, keyed by (trip_id, stop_id), without touching
+-- rows already written by the trip-scoped pilot actions.
+INSERT INTO schoolers.trip_stop_progress (
+    trip_id, stop_id, stop_name, stop_order, scheduled_time,
+    arrived_at, pickup_completed_at, drop_completed_at,
+    is_completed, created_at, modified_by, modified_at
+)
+SELECT
+    rsp.trip_id,
+    rsp.stop_id,
+    rs.name,
+    rs.stop_order,
+    rs.stop_time,
+    rsp.arrived_at,
+    rsp.pickup_completed_at,
+    rsp.drop_completed_at,
+    rsp.is_completed,
+    COALESCE(rsp.modified_at, now()),
+    rsp.modified_by,
+    COALESCE(rsp.modified_at, now())
+FROM schoolers.route_stop_progress rsp
+JOIN schoolers.trips t
+    ON t.trip_id = rsp.trip_id AND t.route_id = rsp.route_id
+JOIN schoolers.route_stops rs
+    ON rs.stop_id = rsp.stop_id
+WHERE rsp.trip_id IS NOT NULL
+ON CONFLICT (trip_id, stop_id) DO NOTHING;
+
+-- Rows written before the snapshot columns existed (including conflicts the
+-- INSERT above deliberately skipped) keep their history by taking the values
+-- from the still-referenced RouteStop row. Later renames/reordering do not run
+-- this again: new writes populate the snapshots directly.
+UPDATE schoolers.trip_stop_progress tsp
+   SET stop_name = COALESCE(tsp.stop_name, rs.name),
+       stop_order = COALESCE(tsp.stop_order, rs.stop_order)
+  FROM schoolers.route_stops rs
+ WHERE tsp.stop_id = rs.stop_id
+   AND (tsp.stop_name IS NULL OR tsp.stop_order IS NULL);
+
+-- Removed stops are retired, not deleted: RouteStop stays the live
+-- timetable/route view while completed trips carry their own stop snapshots.
+ALTER TABLE schoolers.route_stops
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
 
 -- ============================================================================
 -- STUDENT ROLL NUMBERS: auto-generated, school-scoped, unique
@@ -1211,7 +1412,7 @@ CREATE TABLE IF NOT EXISTS schoolers.parent_notifications (
         UNIQUE (school_id, recipient_user_id, source_type, source_event_key),
     CONSTRAINT parent_notifications_category_check
         CHECK (category IN ('attendance', 'transport', 'academics', 'leave',
-                            'gallery', 'fees', 'general', 'announcement')),
+                            'gallery', 'fees', 'general', 'announcement', 'events')),
     CONSTRAINT parent_notifications_priority_check
         CHECK (priority IN ('normal', 'important', 'urgent'))
 );
@@ -1222,6 +1423,25 @@ CREATE INDEX IF NOT EXISTS idx_parent_notifications_unread
     ON schoolers.parent_notifications (recipient_user_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_parent_notifications_source
     ON schoolers.parent_notifications (school_id, source_type, source_event_key);
+
+-- Editing CREATE TABLE does not change databases that already have the old
+-- check constraint. Rebuild it idempotently so "events" notifications can be
+-- stored after this migration on both fresh and existing databases.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'schoolers.parent_notifications'::regclass
+          AND conname = 'parent_notifications_category_check'
+    ) THEN
+        ALTER TABLE schoolers.parent_notifications
+            DROP CONSTRAINT parent_notifications_category_check;
+    END IF;
+    ALTER TABLE schoolers.parent_notifications
+        ADD CONSTRAINT parent_notifications_category_check
+        CHECK (category IN ('attendance', 'transport', 'academics', 'leave',
+                            'gallery', 'fees', 'general', 'announcement', 'events'));
+END $$;
 
 -- 3. Delivery tracking (independent of read/unread)
 CREATE TABLE IF NOT EXISTS schoolers.parent_notification_deliveries (
@@ -1303,3 +1523,498 @@ CREATE TABLE IF NOT EXISTS schoolers.broadcast_attachments (
 
 CREATE INDEX IF NOT EXISTS idx_broadcast_attachments_broadcast
     ON schoolers.broadcast_attachments (broadcast_id, is_active);
+
+-- ---------------------------------------------------------------------------
+-- Parent Portal Barter marketplace (mirrors db-migration-parent-barter.sql).
+-- ---------------------------------------------------------------------------
+
+-- Parent Portal Barter marketplace.
+--
+-- Extends the original single-table barter feature with listing metadata,
+-- requests/offers, transaction history, favourites, images, inquiries and
+-- reports. Every marketplace row carries school_id; the API derives that id
+-- from the authenticated parent and never accepts it from a client.
+--
+-- Every statement is idempotent, so this file is safe to run more than once.
+-- Mirrors the matching block at the end of db-migrations.sql.
+
+-- ---------------------------------------------------------------------------
+-- 1. Extend the existing listing table
+-- ---------------------------------------------------------------------------
+ALTER TABLE IF EXISTS schoolers.barter_listings
+    ADD COLUMN IF NOT EXISTS seller_user_id INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    ADD COLUMN IF NOT EXISTS description TEXT,
+    ADD COLUMN IF NOT EXISTS category VARCHAR(40),
+    ADD COLUMN IF NOT EXISTS listing_type VARCHAR(10) NOT NULL DEFAULT 'sale',
+    ADD COLUMN IF NOT EXISTS condition VARCHAR(20),
+    ADD COLUMN IF NOT EXISTS price_amount NUMERIC(12, 2),
+    ADD COLUMN IF NOT EXISTS negotiable BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS exchange_item VARCHAR(150),
+    ADD COLUMN IF NOT EXISTS exchange_preferences TEXT,
+    ADD COLUMN IF NOT EXISTS pickup_location VARCHAR(120),
+    ADD COLUMN IF NOT EXISTS availability_notes TEXT,
+    ADD COLUMN IF NOT EXISTS status VARCHAR(12) NOT NULL DEFAULT 'active',
+    ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP,
+    ADD COLUMN IF NOT EXISTS views INTEGER NOT NULL DEFAULT 0;
+
+-- Listings created before status existed were all active.
+UPDATE schoolers.barter_listings
+   SET status = 'active'
+ WHERE status IS NULL;
+
+-- Derive a sortable price from the legacy display string. Currency prefixes
+-- are removed separately so "Rs. 1,200.00" becomes 1200.00 (not .1200.00),
+-- and only validated numeric amounts are cast.
+WITH cleaned_prices AS (
+    SELECT listing_id,
+           regexp_replace(
+               regexp_replace(
+                   regexp_replace(btrim(price), '^(₹|Rs\.?|INR|\$)[[:space:]]*', '', 'i'),
+                   ',', '', 'g'
+               ),
+               '[[:space:]]', '', 'g'
+           ) AS amount_text
+      FROM schoolers.barter_listings
+     WHERE price_amount IS NULL
+       AND price IS NOT NULL
+), valid_prices AS (
+    SELECT listing_id,
+           -- Guard the cast inside CASE. PostgreSQL may fold this CTE into the
+           -- outer query and move the cast before the regex filter, so without
+           -- the CASE a legacy value such as 'Free' could abort the backfill.
+           CASE
+               WHEN amount_text ~ '^[0-9]+(\.[0-9]{1,2})?$'
+               THEN amount_text::numeric
+           END AS amount
+      FROM cleaned_prices
+)
+UPDATE schoolers.barter_listings AS listing
+   SET price_amount = valid_prices.amount
+  FROM valid_prices
+ WHERE listing.listing_id = valid_prices.listing_id
+   -- NUMERIC(12, 2) holds at most ten integer digits. Larger legacy values
+   -- stay unset instead of aborting the whole backfill with an overflow.
+   AND valid_prices.amount <= 9999999999.99;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'barter_listings_type_check') THEN
+        ALTER TABLE schoolers.barter_listings
+            ADD CONSTRAINT barter_listings_type_check
+            CHECK (listing_type IN ('sale', 'exchange', 'free'));
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'barter_listings_status_check') THEN
+        ALTER TABLE schoolers.barter_listings
+            ADD CONSTRAINT barter_listings_status_check
+            CHECK (status IN ('draft', 'active', 'reserved', 'completed', 'withdrawn', 'expired'));
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_barter_listings_school_status
+    ON schoolers.barter_listings (school_id, status);
+
+-- The legacy dump did not always declare listing_id as a primary key; child
+-- tables cannot reference it until a unique key exists.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'schoolers.barter_listings'::regclass AND contype = 'p'
+    ) THEN
+        ALTER TABLE schoolers.barter_listings ADD PRIMARY KEY (listing_id);
+    END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------
+-- 2. Requests / offers / exchange proposals
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.barter_requests (
+    request_id          SERIAL PRIMARY KEY,
+    school_id           INTEGER NOT NULL
+        REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    listing_id          INTEGER NOT NULL
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
+    requester_user_id   INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    owner_user_id       INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    request_type        VARCHAR(12) NOT NULL DEFAULT 'purchase',
+    offered_price       NUMERIC(12, 2),
+    exchange_listing_id INTEGER
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE SET NULL,
+    message             TEXT,
+    counter_price       NUMERIC(12, 2),
+    revision            INTEGER NOT NULL DEFAULT 0,
+    status              VARCHAR(12) NOT NULL DEFAULT 'pending',
+    created_at          TIMESTAMP NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by         INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at         TIMESTAMP DEFAULT now(),
+    CONSTRAINT barter_requests_type_check
+        CHECK (request_type IN ('purchase', 'offer', 'exchange', 'request')),
+    CONSTRAINT barter_requests_status_check
+        CHECK (status IN ('pending', 'accepted', 'rejected', 'countered', 'withdrawn', 'completed'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_barter_requests_school_listing
+    ON schoolers.barter_requests (school_id, listing_id);
+CREATE INDEX IF NOT EXISTS idx_barter_requests_school_requester
+    ON schoolers.barter_requests (school_id, requester_user_id);
+
+-- ---------------------------------------------------------------------------
+-- 3. Transaction history (retained after listings become unavailable)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.barter_transactions (
+    transaction_id       SERIAL PRIMARY KEY,
+    school_id            INTEGER NOT NULL
+        REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    listing_id           INTEGER
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE SET NULL,
+    request_id           INTEGER
+        REFERENCES schoolers.barter_requests(request_id) ON DELETE SET NULL,
+    seller_id            INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    buyer_id             INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    transaction_type     VARCHAR(12) NOT NULL,
+    final_price          NUMERIC(12, 2),
+    status               VARCHAR(12) NOT NULL DEFAULT 'pending',
+    seller_confirmed_at  TIMESTAMP,
+    buyer_confirmed_at   TIMESTAMP,
+    completed_at         TIMESTAMP,
+    created_at           TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by          INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at          TIMESTAMP DEFAULT now(),
+    CONSTRAINT barter_transactions_type_check
+        CHECK (transaction_type IN ('sale', 'exchange', 'free')),
+    CONSTRAINT barter_transactions_status_check
+        CHECK (status IN ('pending', 'completed', 'cancelled'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_barter_transactions_school
+    ON schoolers.barter_transactions (school_id, created_at);
+
+-- ---------------------------------------------------------------------------
+-- 4. Favourites (one per parent and listing)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.barter_favourites (
+    favourite_id SERIAL PRIMARY KEY,
+    school_id    INTEGER NOT NULL
+        REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    user_id      INTEGER NOT NULL
+        REFERENCES schoolers.users(user_id) ON DELETE CASCADE,
+    listing_id   INTEGER NOT NULL
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
+    created_at   TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by  INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at  TIMESTAMP DEFAULT now(),
+    CONSTRAINT barter_favourites_user_listing_unique UNIQUE (user_id, listing_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_barter_favourites_school_user
+    ON schoolers.barter_favourites (school_id, user_id);
+
+-- ---------------------------------------------------------------------------
+-- 5. Listing image references (file bytes live in the shared upload storage)
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.barter_images (
+    image_id         SERIAL PRIMARY KEY,
+    school_id        INTEGER NOT NULL
+        REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    listing_id       INTEGER
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
+    uploader_user_id INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    file_url         VARCHAR(255) NOT NULL,
+    file_name        VARCHAR(255) NOT NULL,
+    created_at       TIMESTAMP NOT NULL DEFAULT now(),
+    is_active        BOOLEAN NOT NULL DEFAULT TRUE,
+    modified_by      INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at      TIMESTAMP DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_barter_images_school_listing
+    ON schoolers.barter_images (school_id, listing_id);
+
+-- Earlier uploads stored a filename in file_url although serve_image accepts
+-- only numeric image ids. Repair those rows in place; the condition is false
+-- once every row already points at its own id.
+UPDATE schoolers.barter_images
+    SET file_url = '/api/v1/barter/images/' || image_id::text
+    WHERE file_url IS DISTINCT FROM '/api/v1/barter/images/' || image_id::text;
+
+-- ---------------------------------------------------------------------------
+-- 6. Listing-specific parent inquiries and moderation reports
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schoolers.barter_inquiries (
+    inquiry_id        SERIAL PRIMARY KEY,
+    school_id         INTEGER NOT NULL
+        REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    listing_id        INTEGER NOT NULL
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
+    sender_user_id    INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    recipient_user_id INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    status            VARCHAR(10) NOT NULL DEFAULT 'open',
+    messages          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at        TIMESTAMP NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by       INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at       TIMESTAMP DEFAULT now(),
+    CONSTRAINT barter_inquiries_status_check CHECK (status IN ('open', 'closed'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_barter_inquiries_school
+    ON schoolers.barter_inquiries (school_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS schoolers.barter_reports (
+    report_id        SERIAL PRIMARY KEY,
+    school_id        INTEGER NOT NULL
+        REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    listing_id       INTEGER NOT NULL
+        REFERENCES schoolers.barter_listings(listing_id) ON DELETE CASCADE,
+    reporter_user_id INTEGER
+        REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    reason           VARCHAR(40) NOT NULL,
+    details          TEXT,
+    status           VARCHAR(12) NOT NULL DEFAULT 'open',
+    created_at       TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by      INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at      TIMESTAMP DEFAULT now()
+);
+
+-- Databases provisioned before these participant columns were made nullable
+-- would reject ON DELETE SET NULL. Keep the history rows and let the
+-- application, not NOT NULL, enforce live participant checks.
+ALTER TABLE schoolers.barter_requests
+    ALTER COLUMN requester_user_id DROP NOT NULL,
+    ALTER COLUMN owner_user_id DROP NOT NULL;
+ALTER TABLE schoolers.barter_transactions
+    ALTER COLUMN seller_id DROP NOT NULL,
+    ALTER COLUMN buyer_id DROP NOT NULL;
+ALTER TABLE schoolers.barter_inquiries
+    ALTER COLUMN sender_user_id DROP NOT NULL,
+    ALTER COLUMN recipient_user_id DROP NOT NULL;
+ALTER TABLE schoolers.barter_reports
+    ALTER COLUMN reporter_user_id DROP NOT NULL;
+
+-- A counteroffer revision token lets a buyer bind acceptance to the terms
+-- they reviewed. Existing rows start at 0.
+ALTER TABLE schoolers.barter_requests
+    ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 0;
+
+-- A listing can have at most one accepted request. Enforced by the database
+-- so concurrent accepts cannot both win a race.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted
+    ON schoolers.barter_requests (listing_id) WHERE status = 'accepted';
+
+-- The offered side of an exchange must not be promised in two deals either.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted_offer
+    ON schoolers.barter_requests (exchange_listing_id)
+    WHERE status = 'accepted' AND exchange_listing_id IS NOT NULL;
+
+-- One active request per buyer and listing, including pending and countered
+-- rows. An accepted row always wins, even when a pending duplicate has a
+-- higher id; otherwise keep the newest row and reject the rest so an existing
+-- database can install the unique index without losing records.
+UPDATE schoolers.barter_requests AS duplicate
+   SET status = 'rejected', updated_at = now()
+ WHERE duplicate.status IN ('pending', 'countered')
+   AND duplicate.requester_user_id IS NOT NULL
+   AND EXISTS (
+       SELECT 1
+         FROM schoolers.barter_requests AS keeper
+        WHERE keeper.school_id = duplicate.school_id
+          AND keeper.listing_id = duplicate.listing_id
+          AND keeper.requester_user_id = duplicate.requester_user_id
+          AND keeper.status IN ('pending', 'countered', 'accepted')
+          AND (
+              keeper.status = 'accepted'
+              OR keeper.request_id > duplicate.request_id
+          )
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_active
+    ON schoolers.barter_requests (school_id, listing_id, requester_user_id)
+    WHERE status IN ('pending', 'countered', 'accepted');
+
+-- Parent Gallery redesign: real albums, school-managed categories, explicit
+-- child associations and a parent report queue. Safe to re-run on both fresh
+-- and already-provisioned schoolers databases.
+
+CREATE TABLE IF NOT EXISTS schoolers.gallery_categories (
+    category_id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    name VARCHAR(80) NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT uq_gallery_category_school_name UNIQUE (school_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS schoolers.gallery_albums (
+    album_id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    title VARCHAR(150) NOT NULL,
+    description VARCHAR(500),
+    cover_media_id INTEGER,
+    category_id INTEGER REFERENCES schoolers.gallery_categories(category_id) ON DELETE SET NULL,
+    event_date DATE,
+    academic_year_id INTEGER REFERENCES schoolers.academic_years(year_id) ON DELETE SET NULL,
+    visibility VARCHAR(20) NOT NULL DEFAULT 'parents',
+    publication_status VARCHAR(20) NOT NULL DEFAULT 'published',
+    created_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    published_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT now(),
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT ck_gallery_album_visibility CHECK (visibility IN ('parents', 'private', 'staff')),
+    CONSTRAINT ck_gallery_album_publication CHECK (publication_status IN ('published', 'draft', 'archived'))
+);
+
+ALTER TABLE schoolers.gallery_albums ALTER COLUMN published_at DROP DEFAULT;
+UPDATE schoolers.gallery_albums
+   SET published_at = created_at
+ WHERE published_at IS NULL AND publication_status = 'published';
+
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS description VARCHAR(500);
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS thumbnail_url VARCHAR(255);
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS duration_seconds INTEGER;
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS album_id INTEGER;
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS visibility VARCHAR(20) NOT NULL DEFAULT 'parents';
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS publication_status VARCHAR(20) NOT NULL DEFAULT 'published';
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS allow_download BOOLEAN NOT NULL DEFAULT true;
+-- Existing rows must keep their real age; the repository falls back to
+-- created_at and only stamps a publication date on an explicit publish.
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+ALTER TABLE schoolers.media ALTER COLUMN published_at DROP DEFAULT;
+UPDATE schoolers.media
+   SET published_at = created_at
+ WHERE published_at IS NULL AND publication_status = 'published';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'media_album_fk'
+    ) THEN
+        ALTER TABLE schoolers.media
+            ADD CONSTRAINT media_album_fk FOREIGN KEY (album_id)
+            REFERENCES schoolers.gallery_albums(album_id) ON DELETE SET NULL;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'ck_gallery_media_visibility'
+    ) THEN
+        ALTER TABLE schoolers.media
+            ADD CONSTRAINT ck_gallery_media_visibility
+            CHECK (visibility IN ('parents', 'private', 'staff'));
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'ck_gallery_media_publication'
+    ) THEN
+        ALTER TABLE schoolers.media
+            ADD CONSTRAINT ck_gallery_media_publication
+            CHECK (publication_status IN ('published', 'draft', 'archived'));
+    END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS schoolers.gallery_media_students (
+    id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    media_id INTEGER NOT NULL REFERENCES schoolers.media(media_id) ON DELETE CASCADE,
+    student_id INTEGER NOT NULL REFERENCES schoolers.students(student_id) ON DELETE CASCADE,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    created_at TIMESTAMP DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT uq_gallery_media_student UNIQUE (media_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS schoolers.gallery_media_reports (
+    report_id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    media_id INTEGER NOT NULL REFERENCES schoolers.media(media_id) ON DELETE CASCADE,
+    reported_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    reason VARCHAR(40) NOT NULL,
+    description VARCHAR(1000),
+    status VARCHAR(20) NOT NULL DEFAULT 'open',
+    reviewed_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    reviewed_at TIMESTAMP,
+    resolution VARCHAR(500),
+    created_at TIMESTAMP DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT ck_gallery_report_status CHECK (status IN ('open', 'in_review', 'resolved', 'dismissed'))
+);
+
+-- Older versions stored audit user ids without the ORM's ON DELETE SET NULL
+-- foreign key. Repair both the columns and any already-provisioned tables.
+DO $$
+DECLARE
+    item RECORD;
+BEGIN
+    FOR item IN
+        SELECT table_name, constraint_name FROM (VALUES
+            ('gallery_categories', 'gallery_categories_modified_by_fkey'),
+            ('gallery_albums', 'gallery_albums_modified_by_fkey'),
+            ('gallery_media_students', 'gallery_media_students_modified_by_fkey'),
+            ('gallery_media_reports', 'gallery_media_reports_modified_by_fkey')
+        ) AS t(table_name, constraint_name)
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+             WHERE conrelid = ('schoolers.' || item.table_name)::regclass
+               AND conname = item.constraint_name
+        ) THEN
+            EXECUTE format(
+                'UPDATE schoolers.%I AS g SET modified_by = NULL '
+                'WHERE g.modified_by IS NOT NULL AND NOT EXISTS '
+                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = g.modified_by)',
+                item.table_name
+            );
+            EXECUTE format(
+                'ALTER TABLE schoolers.%I ADD CONSTRAINT %I '
+                'FOREIGN KEY (modified_by) REFERENCES schoolers.users(user_id) '
+                'ON DELETE SET NULL',
+                item.table_name, item.constraint_name
+            );
+        END IF;
+    END LOOP;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_gallery_category_school ON schoolers.gallery_categories (school_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_gallery_album_school_published ON schoolers.gallery_albums (school_id, is_active, event_date);
+CREATE INDEX IF NOT EXISTS idx_gallery_media_school_published ON schoolers.media (school_id, is_active, created_at);
+CREATE INDEX IF NOT EXISTS idx_gallery_media_album ON schoolers.media (album_id);
+CREATE INDEX IF NOT EXISTS idx_gallery_media_student_school ON schoolers.gallery_media_students (school_id, student_id);
+CREATE INDEX IF NOT EXISTS idx_gallery_report_school_status ON schoolers.gallery_media_reports (school_id, status, created_at);
+
+-- One active report per parent and media item. Deleted users leave NULL
+-- reporter ids, which the partial unique index intentionally permits.
+-- Hold a table lock across cleanup and index creation so a report writer
+-- cannot insert a duplicate in the gap between the UPDATE and the index.
+BEGIN;
+LOCK TABLE schoolers.gallery_media_reports IN SHARE ROW EXCLUSIVE MODE;
+
+UPDATE schoolers.gallery_media_reports AS duplicate
+   SET status = 'dismissed', reviewed_at = now()
+ WHERE duplicate.status IN ('open', 'in_review')
+   AND duplicate.reported_by IS NOT NULL
+   AND EXISTS (
+       SELECT 1
+         FROM schoolers.gallery_media_reports AS keeper
+        WHERE keeper.school_id = duplicate.school_id
+          AND keeper.media_id = duplicate.media_id
+          AND keeper.reported_by = duplicate.reported_by
+          AND keeper.status IN ('open', 'in_review')
+          AND keeper.report_id > duplicate.report_id
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_report_active
+    ON schoolers.gallery_media_reports (school_id, media_id, reported_by)
+    WHERE status IN ('open', 'in_review');
+
+COMMIT;
