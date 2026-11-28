@@ -1054,28 +1054,43 @@ ALTER TABLE schoolers.trip_students
 
 -- Best-effort backfill for trips created before participation was snapshotted.
 -- New trips set these fields at creation from the route's own assignment.
+--
+-- PostgreSQL does not allow the UPDATE target (`ts`) to be referenced from a
+-- JOIN ... ON inside the FROM clause, so each column is filled with its own
+-- correlated subquery instead of a joined FROM row.
 UPDATE schoolers.trip_students ts
-SET is_rider = (
-        CASE
+SET is_rider = COALESCE((
+        SELECT CASE
             WHEN rs.student_id IS NULL THEN false
             WHEN t.direction = 'pickup' AND rs.pickup_stop_id IS NOT NULL THEN true
             WHEN t.direction = 'drop' AND rs.drop_stop_id IS NOT NULL THEN true
             ELSE false
         END
+        FROM schoolers.trips t
+        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
+        WHERE t.trip_id = ts.trip_id
+    ), false),
+    scheduled_stop_id = (
+        SELECT CASE
+            WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+            ELSE rs.drop_stop_id
+        END
+        FROM schoolers.trips t
+        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
+        WHERE t.trip_id = ts.trip_id
     ),
-    scheduled_stop_id = CASE
-        WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
-        ELSE rs.drop_stop_id
-    END,
-    scheduled_time = stop_row.stop_time
-FROM schoolers.trips t
-LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-LEFT JOIN schoolers.route_stops stop_row
-    ON stop_row.stop_id = CASE
-        WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
-        ELSE rs.drop_stop_id
-    END
-WHERE ts.trip_id = t.trip_id AND ts.scheduled_time IS NULL;
+    scheduled_time = (
+        SELECT stop_row.stop_time
+        FROM schoolers.trips t
+        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
+        LEFT JOIN schoolers.route_stops stop_row
+            ON stop_row.stop_id = CASE
+                WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+                ELSE rs.drop_stop_id
+            END
+        WHERE t.trip_id = ts.trip_id
+    )
+WHERE ts.scheduled_time IS NULL;
 
 -- One scheduled run per (route, date, leg). Prevents a pilot accidentally
 -- starting two pickup trips for the same route on the same day; a cancelled
