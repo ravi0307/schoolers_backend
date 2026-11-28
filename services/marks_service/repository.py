@@ -3,11 +3,11 @@ from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from common.models import (
-    Mark, MarkCorrection, SchoolClass, Student, Subject, TeacherClassSubject,
-    ParentStudent, Examination, ExaminationSession, AcademicPeriod, GradeLevel,
-    StudentSubject, ClassEnrollment,
+    Mark, MarkCorrection, MarkCorrectionRequest, SchoolClass, Student, Subject,
+    TeacherClassSubject, ParentStudent, Examination, ExaminationSession,
+    AcademicPeriod, GradeLevel, StudentSubject, ClassEnrollment,
 )
-from common.exceptions import AppError, ConflictError, NotFoundError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 
 
 def get_for_student(
@@ -431,11 +431,10 @@ def unwithhold_marks(db: Session, mark_ids: list[int]):
     return {"unwithheld": len(rows)}
 
 
-def correct_mark(
+def _apply_mark_correction(
     db: Session, mark, payload: dict, reason: str, user_id: int | None
 ):
-    """The only way a published mark changes: append a correction row with
-    both sides, then move the mark. The original stays auditable here."""
+    """Validate and stage a published-mark change without committing."""
     if mark.workflow_status != "published":
         raise ConflictError("Only published marks use the correction flow")
     session, exam = get_session_with_exam(db, mark.examination_session_id)
@@ -458,9 +457,135 @@ def correct_mark(
         setattr(mark, k, v)
     if "term" in payload and payload["term"]:
         mark.term = payload["term"]
+    return mark, correction
+
+
+def correct_mark(
+    db: Session, mark, payload: dict, reason: str, user_id: int | None
+):
+    """The only way a published mark changes: append a correction row with
+    both sides, then move the mark. The original stays auditable here."""
+    mark, correction = _apply_mark_correction(db, mark, payload, reason, user_id)
     db.commit()
     db.refresh(mark)
     return mark, correction
+
+
+# ---- Teacher-requested / admin-approved mark corrections ---------------------
+def create_mark_correction_request(
+    db: Session,
+    *,
+    school_id: int,
+    mark,
+    payload: dict,
+    reason: str,
+    user_id: int,
+    staff_id: int,
+) -> MarkCorrectionRequest:
+    """Stage a teacher's proposed correction without touching the mark.
+
+    Assignment is checked against the examination session's class + subject,
+    so a Class Teacher who only coordinates the class cannot request (or
+    indirectly approve) changes to another Subject Teacher's marks.
+    """
+    if mark.examination_session_id is None:
+        raise ForbiddenError("Term marks use PUT /marks/{student_id}/{subject_id}")
+    session, exam = get_session_with_exam(db, mark.examination_session_id)
+    if session is None or exam is None:
+        raise NotFoundError("Examination session not found")
+    if not teacher_assigned(db, staff_id, session.class_id, session.subject_id):
+        raise ForbiddenError("You don't teach this examination session")
+
+    pending = db.query(MarkCorrectionRequest).filter(
+        MarkCorrectionRequest.school_id == school_id,
+        MarkCorrectionRequest.mark_id == mark.mark_id,
+        MarkCorrectionRequest.status == "pending",
+    ).first()
+    if pending is not None:
+        raise ConflictError("A correction request is already pending for this mark")
+
+    # Validate the proposed values against the same session rules the eventual
+    # write uses, so an invalid request never reaches an admin's queue.
+    cols = validate_session_payload(db, session, exam, payload)
+    row = MarkCorrectionRequest(
+        school_id=school_id,
+        mark_id=mark.mark_id,
+        requested_score=cols.get("score"),
+        requested_grade_level_id=cols.get("grade_level_id"),
+        requested_assessment_status=cols.get("assessment_status"),
+        reason=reason,
+        requested_by=user_id,
+        requested_by_staff=staff_id,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_mark_correction_requests(
+    db: Session,
+    school_id: int,
+    status: str | None = None,
+    requested_by: int | None = None,
+) -> list[MarkCorrectionRequest]:
+    q = db.query(MarkCorrectionRequest).filter(
+        MarkCorrectionRequest.school_id == school_id
+    )
+    if status is not None:
+        q = q.filter(MarkCorrectionRequest.status == status)
+    if requested_by is not None:
+        q = q.filter(MarkCorrectionRequest.requested_by == requested_by)
+    return q.order_by(MarkCorrectionRequest.created_at.desc()).all()
+
+
+def decide_mark_correction_request(
+    db: Session,
+    *,
+    school_id: int,
+    request_id: int,
+    approve: bool,
+    user_id: int,
+    decision_note: str | None,
+) -> MarkCorrectionRequest:
+    row = db.query(MarkCorrectionRequest).filter(
+        MarkCorrectionRequest.request_id == request_id,
+        MarkCorrectionRequest.school_id == school_id,
+    ).first()
+    if row is None:
+        raise NotFoundError("Mark correction request not found")
+    if row.status != "pending":
+        raise ConflictError("This correction request was already decided")
+
+    if approve:
+        mark = db.query(Mark).filter(
+            Mark.mark_id == row.mark_id,
+        ).join(Student, Student.student_id == Mark.student_id).filter(
+            Student.school_id == school_id
+        ).first()
+        if mark is None:
+            raise NotFoundError("Mark not found")
+        payload = {
+            "assessment_status": row.requested_assessment_status or "present"
+        }
+        if row.requested_score is not None:
+            payload["score"] = row.requested_score
+        if row.requested_grade_level_id is not None:
+            label = db.query(GradeLevel.label).filter(
+                GradeLevel.level_id == row.requested_grade_level_id
+            ).scalar()
+            if label is None:
+                raise NotFoundError("Grade level not found")
+            payload["grade_label"] = label
+        _apply_mark_correction(db, mark, payload, row.reason, user_id)
+
+    row.status = "approved" if approve else "rejected"
+    row.decided_by = user_id
+    row.decided_at = func.now()
+    row.decision_note = decision_note
+    db.commit()
+    db.refresh(row)
+    return row
 
 
 def list_corrections(db: Session, mark_id: int) -> list[dict]:

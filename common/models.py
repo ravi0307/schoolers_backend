@@ -380,6 +380,8 @@ class TeacherClassSubject(AuditColumnsMixin, Base):
 
     staff_id points at the unified staff table; teacher_id is a read-only alias
     kept so existing clients keep working after the teachers/pilots merge.
+    Academic-year and effective-date columns let a responsibility be scoped to
+    a year without inventing history for rows created before they existed.
     """
 
     __tablename__ = "teacher_class_subjects"
@@ -389,12 +391,84 @@ class TeacherClassSubject(AuditColumnsMixin, Base):
     class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="CASCADE"), nullable=False)
     subject_id = Column(Integer, ForeignKey("subjects.subject_id", ondelete="CASCADE"), nullable=False)
     is_class_teacher = Column(Boolean, nullable=False, default=False)
+    academic_year_id = Column(
+        Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"), nullable=True
+    )
+    valid_from = Column(Date, nullable=True)
+    valid_to = Column(Date, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
-    __table_args__ = (UniqueConstraint("staff_id", "class_id", "subject_id"),)
+    __table_args__ = (
+        UniqueConstraint("staff_id", "class_id", "subject_id"),
+        Index("idx_teacher_load_staff_year", "staff_id", "academic_year_id", "is_active"),
+        Index("idx_teacher_load_class_subject", "class_id", "subject_id", "is_active"),
+    )
 
     @property
     def teacher_id(self) -> int:
         return self.staff_id
+
+
+class ClassTeacherAssignment(AuditColumnsMixin, Base):
+    """A first-class class-teacher responsibility, independent of role.
+
+    ``classes.class_teacher_staff_id`` stays as a compatibility/display cache.
+    Authorization resolves responsibility from this table first and falls back
+    to the legacy pointer only when no explicit assignment exists.
+    """
+
+    __tablename__ = "class_teacher_assignments"
+
+    assignment_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    staff_id = Column(Integer, ForeignKey("staff.staff_id", ondelete="CASCADE"), nullable=False)
+    class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="CASCADE"), nullable=False)
+    academic_year_id = Column(
+        Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"), nullable=True
+    )
+    responsibility_type = Column(
+        String(20), nullable=False, default="primary", server_default="primary"
+    )
+    valid_from = Column(Date, nullable=True)
+    valid_to = Column(Date, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        CheckConstraint(
+            "responsibility_type IN ('primary', 'assistant', 'substitute')",
+            name="ck_class_teacher_assignment_type",
+        ),
+        Index("idx_class_teacher_staff_school", "staff_id", "school_id", "is_active"),
+        Index(
+            "uq_active_primary_class_teacher",
+            "class_id", "academic_year_id",
+            unique=True,
+            sqlite_where=text("is_active AND responsibility_type = 'primary'"),
+            postgresql_where=text("is_active AND responsibility_type = 'primary'"),
+        ),
+    )
+
+
+class TeacherPermission(AuditColumnsMixin, Base):
+    """An explicitly granted school-level teacher capability."""
+
+    __tablename__ = "teacher_permissions"
+
+    permission_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    staff_id = Column(Integer, ForeignKey("staff.staff_id", ondelete="CASCADE"), nullable=False)
+    permission_key = Column(String(40), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    granted_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    granted_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "staff_id", "permission_key", name="uq_teacher_permission"),
+        CheckConstraint(
+            "permission_key IN ('school_broadcast', 'approve_leave', 'manage_timetable')",
+            name="ck_teacher_permission_key",
+        ),
+    )
 
 
 class Staff(AuditColumnsMixin, Base):
@@ -961,8 +1035,107 @@ class Attendance(AuditColumnsMixin, Base):
     date = Column(Date, nullable=False)
     status = Column(String(10), nullable=False)
     marked_by = Column(Integer, ForeignKey("staff.staff_id", ondelete="SET NULL"))
+    # Historical rows are explicitly 'legacy'. Never backfill a submitted
+    # state or an owner we cannot prove from the old data.
+    workflow_status = Column(
+        String(20), nullable=False, default="legacy", server_default="legacy"
+    )
+    session_id = Column(Integer, ForeignKey("attendance_sessions.session_id", ondelete="SET NULL"))
+    updated_by_user = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
-    __table_args__ = (UniqueConstraint("student_id", "date"),)
+    __table_args__ = (
+        UniqueConstraint("student_id", "date"),
+        CheckConstraint(
+            "workflow_status IN ('legacy', 'draft', 'submitted', 'locked')",
+            name="ck_attendance_workflow_status",
+        ),
+        CheckConstraint(
+            "status IN ('Present', 'Absent', 'Unmarked')",
+            name="ck_attendance_status",
+        ),
+        Index("idx_attendance_class_date", "class_id", "date", "workflow_status"),
+        Index("idx_attendance_session", "session_id"),
+    )
+
+
+class AttendanceSession(AuditColumnsMixin, Base):
+    """One teacher's attendance sheet for a class/date and optional subject."""
+
+    __tablename__ = "attendance_sessions"
+
+    session_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="CASCADE"), nullable=False)
+    subject_id = Column(Integer, ForeignKey("subjects.subject_id", ondelete="SET NULL"))
+    attendance_date = Column(Date, nullable=False)
+    scope_key = Column(String(20), nullable=False, default="class", server_default="class")
+    responsible_staff_id = Column(Integer, ForeignKey("staff.staff_id", ondelete="SET NULL"))
+    workflow_status = Column(
+        String(20), nullable=False, default="draft", server_default="draft"
+    )
+    submitted_at = Column(DateTime)
+    submitted_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    locked_at = Column(DateTime)
+    locked_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "class_id", "attendance_date", "scope_key"),
+        CheckConstraint(
+            "workflow_status IN ('draft', 'submitted', 'locked')",
+            name="ck_attendance_session_status",
+        ),
+    )
+
+
+class AttendanceHistory(AuditColumnsMixin, Base):
+    """Append-only status transitions for attendance rows."""
+
+    __tablename__ = "attendance_history"
+
+    history_id = Column(Integer, primary_key=True)
+    attendance_id = Column(Integer, ForeignKey("attendance.attendance_id", ondelete="CASCADE"), nullable=False)
+    student_id = Column(Integer, ForeignKey("students.student_id", ondelete="CASCADE"), nullable=False)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    old_status = Column(String(10))
+    new_status = Column(String(10), nullable=False)
+    changed_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    reason = Column(String(255))
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_attendance_history_student", "student_id", "created_at"),
+        Index("idx_attendance_history_row", "attendance_id"),
+    )
+
+
+class AttendanceCorrectionRequest(AuditColumnsMixin, Base):
+    """Teacher-requested, admin-approved change to locked attendance."""
+
+    __tablename__ = "attendance_correction_requests"
+
+    request_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    attendance_id = Column(Integer, ForeignKey("attendance.attendance_id", ondelete="CASCADE"), nullable=False)
+    student_id = Column(Integer, ForeignKey("students.student_id", ondelete="CASCADE"), nullable=False)
+    requested_status = Column(String(10), nullable=False)
+    reason = Column(String(500), nullable=False)
+    requested_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    requested_by_staff = Column(Integer, ForeignKey("staff.staff_id", ondelete="SET NULL"))
+    status = Column(String(20), nullable=False, default="pending", server_default="pending")
+    decided_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    decided_at = Column(DateTime)
+    decision_note = Column(String(500))
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_attendance_correction_status",
+        ),
+        Index("idx_attendance_correction_school_status", "school_id", "status", "created_at"),
+    )
 
 
 class Mark(AuditColumnsMixin, Base):
@@ -1063,6 +1236,43 @@ class MarkCorrection(AuditColumnsMixin, Base):
     corrected_at = Column(DateTime, server_default=func.now())
     approved_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     approved_at = Column(DateTime)
+
+
+class MarkCorrectionRequest(AuditColumnsMixin, Base):
+    """A teacher's proposed correction, approved by an authorized admin.
+
+    The published mark is untouched until approval; the eventual write still
+    goes through ``marks_service.repository.correct_mark`` so the append-only
+    correction trail and validation stay authoritative.
+    """
+
+    __tablename__ = "mark_correction_requests"
+
+    request_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    mark_id = Column(Integer, ForeignKey("marks.mark_id", ondelete="CASCADE"), nullable=False)
+    requested_score = Column(Integer, nullable=True)
+    requested_grade_level_id = Column(
+        Integer, ForeignKey("grade_levels.level_id", ondelete="RESTRICT"), nullable=True
+    )
+    requested_assessment_status = Column(String(20), nullable=True)
+    reason = Column(String(500), nullable=False)
+    requested_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    requested_by_staff = Column(Integer, ForeignKey("staff.staff_id", ondelete="SET NULL"))
+    status = Column(String(20), nullable=False, default="pending", server_default="pending")
+    decided_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    decided_at = Column(DateTime)
+    decision_note = Column(String(500))
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_mark_correction_request_status",
+        ),
+        Index("idx_mark_correction_request_school", "school_id", "status", "created_at"),
+        Index("idx_mark_correction_request_mark", "mark_id"),
+    )
 
 
 class MarkImportBatch(AuditColumnsMixin, Base):
@@ -1225,6 +1435,40 @@ class BroadcastAttachment(AuditColumnsMixin, Base):
 
     __table_args__ = (
         Index("idx_broadcast_attachments_broadcast", "broadcast_id", "is_active"),
+    )
+
+
+class TeacherNotification(AuditColumnsMixin, Base):
+    """A teacher-owned inbox item. Read state belongs to the recipient only."""
+
+    __tablename__ = "teacher_notifications"
+
+    notification_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    recipient_user_id = Column(
+        Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False
+    )
+    category = Column(String(30), nullable=False, default="general", server_default="general")
+    title = Column(String(200), nullable=False)
+    message = Column(Text, nullable=False)
+    source_module = Column(String(40))
+    source_type = Column(String(40))
+    source_event_key = Column(String(255))
+    deep_link = Column(String(255))
+    priority = Column(String(20), nullable=False, default="normal", server_default="normal")
+    read_at = Column(DateTime)
+    created_at = Column(DateTime, server_default=func.now())
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+
+    __table_args__ = (
+        Index("idx_teacher_notification_recipient", "recipient_user_id", "read_at", "created_at"),
+        Index(
+            "uq_teacher_notification_event",
+            "recipient_user_id", "source_event_key",
+            unique=True,
+            sqlite_where=text("source_event_key IS NOT NULL"),
+            postgresql_where=text("source_event_key IS NOT NULL"),
+        ),
     )
 
 

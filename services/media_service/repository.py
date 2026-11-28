@@ -1,6 +1,8 @@
 """Persistence for the school media gallery — a dedicated microservice so
 gallery uploads and browsing are owned by one team/contract instead of living
 inside the communication service alongside broadcasts."""
+from datetime import datetime
+
 from sqlalchemy.orm import Session
 
 from common.dependencies import CurrentUser
@@ -90,6 +92,64 @@ def create_media_with_students(
     # a new transaction, and a failure there must not look like a failed write
     # to the upload handler (which would delete already-committed files).
     db.commit()
+    return media
+
+
+def gallery_student_ids(db: Session, media_id: int) -> list[int]:
+    return [
+        row[0]
+        for row in db.query(GalleryMediaStudent.student_id).filter(
+            GalleryMediaStudent.media_id == media_id
+        ).all()
+    ]
+
+
+def list_pending_gallery_uploads(db: Session, school_id: int) -> list[Media]:
+    """Teacher uploads awaiting an admin decision, newest first."""
+    return (
+        db.query(Media)
+        .filter(
+            Media.school_id == school_id,
+            Media.is_active.is_(True),
+            Media.publication_status == "draft",
+        )
+        .order_by(Media.created_at.desc(), Media.media_id.desc())
+        .all()
+    )
+
+
+def decide_gallery_upload(
+    db: Session,
+    school_id: int,
+    media_id: int,
+    *,
+    approve: bool,
+    decided_by: int,
+) -> Media:
+    """Publish or reject one draft upload. Admin-only at the router boundary."""
+    media = (
+        db.query(Media)
+        .filter(
+            Media.media_id == media_id,
+            Media.school_id == school_id,
+            Media.is_active.is_(True),
+        )
+        .first()
+    )
+    if media is None:
+        raise NotFoundError("Media not found")
+    if media.publication_status != "draft":
+        raise ForbiddenError("Only pending gallery uploads can be reviewed")
+    if approve:
+        media.publication_status = "published"
+        media.visibility = "parents"
+        media.published_at = datetime.now()
+    else:
+        media.publication_status = "archived"
+    media.modified_by = decided_by
+    media.modified_at = datetime.now()
+    db.commit()
+    db.refresh(media)
     return media
 
 

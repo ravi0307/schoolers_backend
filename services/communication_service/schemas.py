@@ -188,6 +188,27 @@ class NotificationList(Pagination):
     items: list[ParentNotificationRecord]
 
 
+class TeacherNotificationRecord(BaseModel):
+    notification_id: int
+    category: str
+    title: str
+    message: str
+    priority: str
+    source_module: str
+    source_type: str | None = None
+    source_event_key: str | None = None
+    created_at: datetime
+    read_at: datetime | None = None
+    deep_link: str | None = None
+
+    class Config:
+        from_attributes = True
+
+
+class TeacherNotificationList(Pagination):
+    items: list[TeacherNotificationRecord]
+
+
 class UnreadCount(BaseModel):
     count: int
 

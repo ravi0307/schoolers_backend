@@ -334,6 +334,25 @@ class TeacherClassSubjectCreate(BaseModel):
     class_id: int
     subject_id: int
     is_class_teacher: bool = False
+    academic_year_id: int | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    is_active: bool = True
+
+
+class ClassTeacherAssignmentCreate(BaseModel):
+    staff_id: int = Field(validation_alias=AliasChoices("staff_id", "teacher_id"))
+    class_id: int
+    academic_year_id: int | None = None
+    responsibility_type: Literal["primary", "assistant", "substitute"] = "primary"
+    valid_from: date | None = None
+    valid_to: date | None = None
+    is_active: bool = True
+
+
+class TeacherPermissionCreate(BaseModel):
+    staff_id: int = Field(validation_alias=AliasChoices("staff_id", "teacher_id"))
+    permission_key: Literal["school_broadcast", "approve_leave", "manage_timetable"]
 
 
 # ---- Promotion and carry-forward (Phase 5) ----

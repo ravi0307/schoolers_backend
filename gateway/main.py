@@ -80,6 +80,9 @@ ROUTE_MAP = {
     "website": "website",
     "public": "website",       # /api/v1/public/sites/{id}
     "notifications": "notifications",
+    # Teacher inbox endpoints live beside broadcasts in the communication
+    # service (module-specific writes, no event bus).
+    "teacher-notifications": "communication",
     "reports": "reports",
     "accounts": "accounts",
     "support": "support",

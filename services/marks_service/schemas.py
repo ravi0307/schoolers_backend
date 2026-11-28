@@ -137,6 +137,51 @@ class CorrectMarkPayload(BaseModel):
         return v
 
 
+class MarkCorrectionRequestCreate(BaseModel):
+    """A teacher's proposed change to a published mark.
+
+    The mark itself is untouched until an authorized admin approves. This is
+    the only teacher-initiated path for changing published marks.
+    """
+
+    mark_id: int
+    score: int | None = None
+    grade_label: str | None = None
+    assessment_status: str = "present"
+    reason: str = Field(min_length=1)
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_must_not_be_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("A correction reason is required")
+        return v
+
+
+class MarkCorrectionRequestDecision(BaseModel):
+    approve: bool
+    decision_note: str | None = None
+
+
+class MarkCorrectionRequestRead(BaseModel):
+    request_id: int
+    mark_id: int
+    requested_score: int | None = None
+    requested_grade_level_id: int | None = None
+    requested_assessment_status: str | None = None
+    reason: str
+    status: str
+    requested_by: int | None = None
+    requested_by_staff: int | None = None
+    decided_by: int | None = None
+    decision_note: str | None = None
+    created_at: datetime | None = None
+
+    class Config:
+        from_attributes = True
+
+
 class MarkReadV2(BaseModel):
     """Session-aware mark read. Legacy rows carry session fields as null."""
 

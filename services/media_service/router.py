@@ -24,7 +24,7 @@ from common.config import settings
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import School
+from common.models import School, Student
 from common.parent_notifications import (
     notify_parents_for_parent_ids,
     parents_for_class,
@@ -32,6 +32,8 @@ from common.parent_notifications import (
     parents_for_student,
     schedule_deliveries,
 )
+from common import teacher_scope
+from common.teacher_notifications import notify_teacher
 from common.storage import (
     ALLOWED_VIDEO_TYPES,
     media_type_for_filename,
@@ -103,6 +105,74 @@ def _validate_multipart_text(title: str | None, description: str | None) -> None
             raise AppError("Title must be 150 characters or fewer")
     if description is not None and len(description) > 500:
         raise AppError("Description must be 500 characters or fewer")
+
+
+def _require_teacher_gallery_scope(
+    db: Session,
+    current_user: CurrentUser,
+    class_id: int | None,
+    student_ids: list[int],
+) -> None:
+    """A teacher may only tag classes/students they actually monitor."""
+    if current_user.role != "teacher":
+        return
+    actor = teacher_scope.require_teacher_actor(current_user)
+    if class_id is not None and not teacher_scope.can_monitor_class(db, actor, class_id):
+        raise ForbiddenError("You can only upload to classes you're assigned to")
+    if student_ids:
+        rows = db.query(Student.student_id, Student.class_id).filter(
+            Student.student_id.in_(student_ids)
+        ).all()
+        if len(rows) != len(set(student_ids)):
+            raise AppError("Student association is not valid for this school")
+        if any(
+            not teacher_scope.can_monitor_class(db, actor, row.class_id)
+            for row in rows
+        ):
+            raise ForbiddenError("You can only tag students from your assigned classes")
+
+
+def _notify_parents_about_media(
+    db: Session,
+    school_id: int,
+    media,
+    album,
+    class_id: int | None,
+    student_ids: list[int],
+    background_tasks: BackgroundTasks,
+) -> None:
+    """Send the existing parent gallery notification once a row is published."""
+    if album is not None and not repo.album_is_parent_visible(album):
+        return
+    if student_ids:
+        recipients = []
+        for student_id in student_ids:
+            recipients.extend(parents_for_student(db, student_id))
+    else:
+        recipients = (
+            parents_for_class(db, school_id, class_id)
+            if class_id is not None
+            else parents_for_school(db, school_id)
+        )
+    created = notify_parents_for_parent_ids(
+        db,
+        school_id,
+        [parent.parent_id for parent, _ in recipients],
+        category="gallery",
+        title=f"New gallery item: {media.title}",
+        message=(
+            f"A new {media.media_kind} was added to the school gallery: "
+            f"{media.title}."
+        ),
+        source_module="media",
+        source_type="gallery_media",
+        source_event_key=f"media:{media.media_id}:published",
+        priority="normal",
+        deep_link=f"/parent/gallery?albumId={media.album_id or ''}&mediaId={media.media_id}",
+    )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
 
 
 def _file_response(path: Path, filename: str) -> FileResponse:
@@ -279,6 +349,115 @@ async def upload_media(
         db.commit()
         schedule_deliveries(background_tasks, created)
     return media
+
+
+@router.post("/gallery/uploads", response_model=list[MediaRead], status_code=201)
+async def upload_gallery_batch(
+    files: list[UploadFile] = File(...),
+    title: str = Form(...),
+    class_id: int | None = Form(default=None),
+    album_id: int | None = Form(default=None),
+    student_ids: list[int] = Form(default=[]),
+    description: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "staff")),
+):
+    """Upload several gallery files as drafts awaiting admin approval.
+
+    The single-file upload above keeps its legacy immediate-publish behavior
+    for existing clients. This teacher-portal path never exposes a new upload
+    to parents until an authorized admin approves it.
+    """
+    description = _plain(description)
+    album_id = _plain(album_id)
+    class_id = _plain(class_id)
+    student_ids = _plain(student_ids, [])
+    files = _plain(files, [])
+    _validate_multipart_text(title, description)
+    if not files:
+        raise AppError("At least one file is required")
+
+    prepared = []
+    for file in files:
+        content_type = file.content_type or ""
+        data = await file.read()
+        if len(data) > settings.UPLOAD_MAX_BYTES:
+            raise AppError("Media file must be 5 MB or smaller")
+        try:
+            validate_media_content(data, content_type)
+        except ValueError as exc:
+            raise AppError(str(exc)) from exc
+        prepared.append((data, content_type))
+
+    album = repo.get_album_for_write(db, school_id, album_id) if album_id is not None else None
+    student_ids = repo.validate_student_ids(db, school_id, student_ids)
+    _require_teacher_gallery_scope(db, current_user, class_id, student_ids)
+    poster_name = repo.resolve_poster_name(db, current_user)
+    school_name = _get_school_name(db, school_id)
+
+    saved: list[tuple[str, str | None, str]] = []
+    created: list = []
+    try:
+        for index, (data, content_type) in enumerate(prepared, start=1):
+            filename = save_media(
+                data, content_type, school_id=school_id, school_name=school_name
+            )
+            file_url = f"/api/v1/media/files/{filename}"
+            media_kind = _media_kind_for(content_type)
+            thumbnail_url = (
+                thumbnails.generate_thumbnail(data, filename, school_id, school_name)
+                if media_kind == "image"
+                else None
+            )
+            saved.append((file_url, thumbnail_url, media_kind))
+            batch_title = title if len(prepared) == 1 else f"{title} ({index}/{len(prepared)})"
+            created.append(
+                repo.create_media_with_students(
+                    db,
+                    school_id,
+                    {
+                        "title": batch_title,
+                        "description": description,
+                        "posted_by": poster_name,
+                        "uploader_user_id": current_user.user_id,
+                        "class_id": class_id,
+                        "album_id": album_id,
+                        "file_url": file_url,
+                        "media_kind": media_kind,
+                        "thumbnail_url": thumbnail_url,
+                        "visibility": "parents",
+                        "publication_status": "draft",
+                        "allow_download": True,
+                    },
+                    student_ids,
+                )
+            )
+    except Exception:
+        db.rollback()
+        for file_url, thumbnail_url, media_kind in saved:
+            _delete_media_key(file_url, school_id, media_kind, school_name=school_name)
+            if thumbnail_url:
+                _delete_media_key(thumbnail_url, school_id, "image", school_name=school_name)
+        raise
+
+    if current_user.role == "teacher" and created:
+        notify_teacher(
+            db,
+            school_id=school_id,
+            recipient_user_id=current_user.user_id,
+            category="gallery",
+            title="Gallery upload submitted",
+            message=(
+                f"{len(created)} gallery item(s) were submitted for approval."
+            ),
+            source_module="media",
+            source_type="gallery_upload_batch",
+            source_event_key=f"media:upload-batch:{created[0].media_id}:submitted",
+            deep_link="/teacher/gallery",
+        )
+        db.commit()
+    return created
 
 
 @router.get("", response_model=list[MediaRead])
@@ -600,6 +779,90 @@ def delete_media(
     # restore or inspect the entry, and unreferenced files are a storage-cleanup
     # concern rather than a correctness one.
     return repo.delete_media(db, school_id, media_id, current_user)
+
+
+# ---------------------------------------------------------------------------
+# Teacher gallery upload approval (admin-only)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/gallery/pending", response_model=list[MediaRead])
+def pending_gallery_uploads(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    return repo.list_pending_gallery_uploads(db, school_id)
+
+
+@router.post("/gallery/{media_id}/approve", response_model=MediaRead)
+def approve_gallery_upload(
+    media_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+    background_tasks: BackgroundTasks = None,
+):
+    media = repo.decide_gallery_upload(
+        db, school_id, media_id, approve=True, decided_by=current_user.user_id
+    )
+    album = None
+    if media.album_id is not None:
+        try:
+            album = repo.get_album_for_write(db, school_id, media.album_id)
+        except NotFoundError:
+            album = None
+    _notify_parents_about_media(
+        db,
+        school_id,
+        media,
+        album,
+        media.class_id,
+        repo.gallery_student_ids(db, media.media_id),
+        background_tasks,
+    )
+    if media.uploader_user_id and media.uploader_user_id != current_user.user_id:
+        notify_teacher(
+            db,
+            school_id=school_id,
+            recipient_user_id=media.uploader_user_id,
+            category="gallery",
+            title="Gallery upload approved",
+            message=f"Your gallery item “{media.title}” is now visible to parents.",
+            source_module="media",
+            source_type="gallery_upload",
+            source_event_key=f"media:{media.media_id}:approved",
+            deep_link="/teacher/gallery",
+        )
+        db.commit()
+    return media
+
+
+@router.post("/gallery/{media_id}/reject", response_model=MediaRead)
+def reject_gallery_upload(
+    media_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    media = repo.decide_gallery_upload(
+        db, school_id, media_id, approve=False, decided_by=current_user.user_id
+    )
+    if media.uploader_user_id and media.uploader_user_id != current_user.user_id:
+        notify_teacher(
+            db,
+            school_id=school_id,
+            recipient_user_id=media.uploader_user_id,
+            category="gallery",
+            title="Gallery upload not published",
+            message=f"Your gallery item “{media.title}” was not approved for parents.",
+            source_module="media",
+            source_type="gallery_upload",
+            source_event_key=f"media:{media.media_id}:rejected",
+            deep_link="/teacher/gallery",
+        )
+        db.commit()
+    return media
 
 
 # ---------------------------------------------------------------------------

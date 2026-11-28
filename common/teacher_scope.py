@@ -1,0 +1,256 @@
+"""Teacher responsibility resolution.
+
+A teacher is still one authenticated role. This module resolves the *reason*
+that role may touch a class: subject teaching assignment, class-teacher
+responsibility, or an explicitly granted school-level permission.
+
+Nothing here trusts request payload identity fields. Callers pass the staff id
+derived from ``CurrentUser.linked_person_id`` and the school id derived from
+the JWT, never client-supplied ids.
+"""
+from datetime import date
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from common.models import (
+    ClassTeacherAssignment,
+    SchoolClass,
+    TeacherClassSubject,
+    TeacherPermission,
+)
+from common.authz import is_school_admin
+
+
+def _active_window(row, on_date: date | None) -> bool:
+    if on_date is None:
+        return True
+    if row.valid_from is not None and on_date < row.valid_from:
+        return False
+    if row.valid_to is not None and on_date > row.valid_to:
+        return False
+    return True
+
+
+def class_teacher_assignments(
+    db: Session,
+    staff_id: int,
+    school_id: int | None = None,
+    class_id: int | None = None,
+    academic_year_id: int | None = None,
+    on_date: date | None = None,
+) -> list[ClassTeacherAssignment]:
+    """Current assignments by default.
+
+    Passing an explicit ``on_date`` allows an as-of-history query; callers must
+    opt into a past date rather than accidentally treating an expired
+    assignment as a live responsibility.
+    """
+    if on_date is None:
+        on_date = date.today()
+    q = db.query(ClassTeacherAssignment).filter(
+        ClassTeacherAssignment.staff_id == staff_id,
+        ClassTeacherAssignment.is_active.is_(True),
+    )
+    if school_id is not None:
+        q = q.filter(ClassTeacherAssignment.school_id == school_id)
+    if class_id is not None:
+        q = q.filter(ClassTeacherAssignment.class_id == class_id)
+    if academic_year_id is not None:
+        q = q.filter(
+            or_(
+                ClassTeacherAssignment.academic_year_id.is_(None),
+                ClassTeacherAssignment.academic_year_id == academic_year_id,
+            )
+        )
+    rows = q.all()
+    return [row for row in rows if _active_window(row, on_date)]
+
+
+def is_class_teacher(
+    db: Session,
+    staff_id: int | None,
+    class_id: int,
+    academic_year_id: int | None = None,
+    on_date: date | None = None,
+) -> bool:
+    """Explicit responsibility first, legacy class pointer as a fallback."""
+    if not staff_id:
+        return False
+    if class_teacher_assignments(
+        db, staff_id, class_id=class_id,
+        academic_year_id=academic_year_id, on_date=on_date,
+    ):
+        return True
+    legacy = (
+        db.query(SchoolClass.class_id)
+        .filter(
+            SchoolClass.class_id == class_id,
+            SchoolClass.class_teacher_staff_id == staff_id,
+        )
+        .first()
+    )
+    return legacy is not None
+
+
+def teaching_assignments(
+    db: Session,
+    staff_id: int,
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    academic_year_id: int | None = None,
+    on_date: date | None = None,
+) -> list[TeacherClassSubject]:
+    q = db.query(TeacherClassSubject).filter(
+        TeacherClassSubject.staff_id == staff_id,
+        TeacherClassSubject.is_active.is_(True),
+    )
+    if class_id is not None:
+        q = q.filter(TeacherClassSubject.class_id == class_id)
+    if subject_id is not None:
+        q = q.filter(TeacherClassSubject.subject_id == subject_id)
+    if academic_year_id is not None:
+        q = q.filter(
+            or_(
+                TeacherClassSubject.academic_year_id.is_(None),
+                TeacherClassSubject.academic_year_id == academic_year_id,
+            )
+        )
+    return [row for row in q.all() if _active_window(row, on_date)]
+
+
+def teaches_subject(
+    db: Session, staff_id: int | None, class_id: int, subject_id: int,
+    academic_year_id: int | None = None, on_date: date | None = None,
+) -> bool:
+    if not staff_id:
+        return False
+    return bool(
+        teaching_assignments(
+            db, staff_id, class_id, subject_id, academic_year_id, on_date
+        )
+    )
+
+
+def can_monitor_class(
+    db: Session, staff_id: int | None, class_id: int,
+    academic_year_id: int | None = None, on_date: date | None = None,
+) -> bool:
+    if not staff_id:
+        return False
+    return is_class_teacher(db, staff_id, class_id, academic_year_id, on_date) or bool(
+        teaching_assignments(db, staff_id, class_id=class_id, on_date=on_date)
+    )
+
+
+def can_mark_attendance(
+    db: Session, staff_id: int | None, class_id: int, subject_id: int | None = None,
+    academic_year_id: int | None = None, on_date: date | None = None,
+) -> bool:
+    """Attendance writes require a subject-teaching assignment.
+
+    Class Teacher responsibility alone is monitoring, not an attendance write
+    grant. A teacher who both coordinates the class and teaches a subject is
+    still authorized through the subject assignment.
+    """
+    if not staff_id:
+        return False
+    if subject_id is not None:
+        return teaches_subject(
+            db, staff_id, class_id, subject_id, academic_year_id, on_date
+        )
+    return bool(teaching_assignments(db, staff_id, class_id=class_id, on_date=on_date))
+
+
+def has_permission(
+    db: Session, staff_id: int | None, school_id: int, permission_key: str
+) -> bool:
+    if not staff_id:
+        return False
+    return (
+        db.query(TeacherPermission.permission_id)
+        .filter(
+            TeacherPermission.staff_id == staff_id,
+            TeacherPermission.school_id == school_id,
+            TeacherPermission.permission_key == permission_key,
+            TeacherPermission.is_active.is_(True),
+        )
+        .first()
+        is not None
+    )
+
+
+def require_teacher_actor(current_user) -> int:
+    """Return the linked staff id or refuse an unlinked teacher account."""
+    from common.exceptions import ForbiddenError
+
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This teacher account isn't linked to a teacher record")
+    return current_user.linked_person_id
+
+
+def responsibilities(db: Session, staff_id: int, school_id: int | None = None) -> dict:
+    """A presentation-ready responsibility snapshot for nav and profile."""
+    assignments = teaching_assignments(db, staff_id)
+    class_rows = class_teacher_assignments(db, staff_id, school_id=school_id)
+    legacy_classes = [
+        row.class_id
+        for row in db.query(SchoolClass).filter(
+            SchoolClass.school_id == school_id,
+            SchoolClass.class_teacher_staff_id == staff_id,
+        ).all()
+    ] if school_id is not None else []
+    legacy_classes = [
+        class_id for class_id in legacy_classes
+        if not any(row.class_id == class_id for row in class_rows)
+    ]
+    permissions = [
+        row.permission_key
+        for row in db.query(TeacherPermission).filter(
+            TeacherPermission.staff_id == staff_id,
+            TeacherPermission.is_active.is_(True),
+        ).all()
+    ]
+    return {
+        "staff_id": staff_id,
+        "class_teacher_classes": [
+            {
+                "assignment_id": row.assignment_id,
+                "class_id": row.class_id,
+                "academic_year_id": row.academic_year_id,
+                "responsibility_type": row.responsibility_type,
+                "valid_from": row.valid_from,
+                "valid_to": row.valid_to,
+                "source": "assignment",
+            }
+            for row in class_rows
+        ] + [
+            {
+                "assignment_id": None,
+                "class_id": class_id,
+                "academic_year_id": None,
+                "responsibility_type": "primary",
+                "valid_from": None,
+                "valid_to": None,
+                "source": "legacy",
+            }
+            for class_id in legacy_classes
+        ],
+        "subject_assignments": [
+            {
+                "id": row.id,
+                "class_id": row.class_id,
+                "subject_id": row.subject_id,
+                "academic_year_id": row.academic_year_id,
+                "valid_from": row.valid_from,
+                "valid_to": row.valid_to,
+                "is_active": row.is_active,
+            }
+            for row in assignments
+        ],
+        "permissions": sorted(set(permissions)),
+    }
+
+
+def is_admin_actor(current_user) -> bool:
+    return is_school_admin(current_user.role)

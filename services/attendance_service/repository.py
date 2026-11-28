@@ -5,13 +5,30 @@ from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from common.models import (
-    Attendance, ParentStudent, SchoolClass, Staff, StaffAttendance, Student,
+    Attendance, AttendanceSession, AttendanceHistory, AttendanceCorrectionRequest,
+    ParentStudent, SchoolClass, Staff, StaffAttendance, Student,
     TeacherClassSubject,
 )
+from common.exceptions import ConflictError, ForbiddenError
 
 
 def mark_bulk(db: Session, class_id: int, the_date: date, entries: list[dict], marked_by: int | None) -> list[Attendance]:
-    """Upsert attendance for a class/date — re-marking overwrites the status."""
+    """Upsert attendance for a class/date.
+
+    Legacy rows stay editable. A row already submitted or locked through the
+    Teacher Portal workflow is immutable here: use the correction request flow
+    instead. This is what stops a Class Teacher from silently replacing marks
+    submitted by a Subject Teacher.
+    """
+    student_ids = [e["student_id"] for e in entries]
+    protected = db.query(Attendance).filter(
+        Attendance.student_id.in_(student_ids),
+        Attendance.date == the_date,
+        Attendance.workflow_status.in_(["submitted", "locked"]),
+    ).all()
+    if protected:
+        raise ForbiddenError("Submitted attendance is locked; use a correction request")
+
     results = []
     for e in entries:
         stmt = pg_insert(Attendance).values(
@@ -100,6 +117,269 @@ def class_summary(db: Session, class_id: int, the_date: date) -> dict:
     present = counts.get("Present", 0)
     absent = counts.get("Absent", 0)
     return {"class_id": class_id, "date": the_date, "present": present, "absent": absent, "total": present + absent}
+
+
+# ---- Teacher Portal attendance workflow -------------------------------------
+def _scope_key(subject_id: int | None) -> str:
+    return "class" if subject_id is None else f"subject:{subject_id}"
+
+
+def get_or_create_session(
+    db: Session,
+    *,
+    school_id: int,
+    class_id: int,
+    subject_id: int | None,
+    attendance_date: date,
+    staff_id: int,
+) -> AttendanceSession:
+    scope_key = _scope_key(subject_id)
+    session = db.query(AttendanceSession).filter(
+        AttendanceSession.school_id == school_id,
+        AttendanceSession.class_id == class_id,
+        AttendanceSession.attendance_date == attendance_date,
+        AttendanceSession.scope_key == scope_key,
+    ).first()
+    if session is not None:
+        if session.responsible_staff_id not in (None, staff_id):
+            raise ForbiddenError("This attendance sheet belongs to another teacher")
+        if session.workflow_status != "draft":
+            raise ConflictError("This attendance sheet is already submitted")
+        return session
+    session = AttendanceSession(
+        school_id=school_id,
+        class_id=class_id,
+        subject_id=subject_id,
+        attendance_date=attendance_date,
+        scope_key=scope_key,
+        responsible_staff_id=staff_id,
+        workflow_status="draft",
+    )
+    db.add(session)
+    db.flush()
+    return session
+
+
+def _record_change(
+    db: Session,
+    attendance: Attendance,
+    school_id: int,
+    old_status: str | None,
+    new_status: str,
+    user_id: int | None,
+    reason: str | None,
+) -> None:
+    if old_status == new_status:
+        return
+    db.add(
+        AttendanceHistory(
+            attendance_id=attendance.attendance_id,
+            student_id=attendance.student_id,
+            school_id=school_id,
+            old_status=old_status,
+            new_status=new_status,
+            changed_by=user_id,
+            reason=reason,
+        )
+    )
+
+
+def save_session_draft(
+    db: Session,
+    session: AttendanceSession,
+    entries: list[dict],
+    staff_id: int,
+    user_id: int,
+) -> list[Attendance]:
+    for entry in entries:
+        existing = db.query(Attendance).filter(
+            Attendance.student_id == entry["student_id"],
+            Attendance.date == session.attendance_date,
+        ).first()
+        if existing is not None:
+            if existing.workflow_status in ("submitted", "locked"):
+                raise ConflictError("Submitted attendance is locked; use a correction request")
+            if existing.workflow_status == "draft" and existing.session_id not in (None, session.session_id):
+                raise ForbiddenError("This attendance row belongs to another draft sheet")
+            if existing.marked_by not in (None, staff_id):
+                raise ForbiddenError("This attendance row belongs to another teacher")
+
+        old_status = existing.status if existing is not None else None
+        stmt = pg_insert(Attendance).values(
+            student_id=entry["student_id"],
+            class_id=session.class_id,
+            date=session.attendance_date,
+            status=entry["status"],
+            marked_by=staff_id,
+            workflow_status="draft",
+            session_id=session.session_id,
+            updated_by_user=user_id,
+        ).on_conflict_do_update(
+            index_elements=["student_id", "date"],
+            set_={
+                "status": entry["status"],
+                "class_id": session.class_id,
+                "marked_by": staff_id,
+                "workflow_status": "draft",
+                "session_id": session.session_id,
+                "updated_by_user": user_id,
+            },
+        )
+        db.execute(stmt)
+        db.flush()
+        row = db.query(Attendance).filter(
+            Attendance.student_id == entry["student_id"],
+            Attendance.date == session.attendance_date,
+        ).first()
+        _record_change(db, row, session.school_id, old_status, entry["status"], user_id, "draft saved")
+    db.commit()
+    return session_rows(db, session.session_id)
+
+
+def submit_session(db: Session, session: AttendanceSession, user_id: int) -> dict:
+    rows = session_rows(db, session.session_id)
+    for row in rows:
+        if row.status == "Unmarked":
+            raise ConflictError("Every student must be marked before submission")
+    session.workflow_status = "submitted"
+    session.submitted_at = func.now()
+    session.submitted_by = user_id
+    db.query(Attendance).filter(Attendance.session_id == session.session_id).update(
+        {"workflow_status": "submitted", "updated_by_user": user_id},
+        synchronize_session=False,
+    )
+    db.commit()
+    return {
+        "session_id": session.session_id,
+        "workflow_status": session.workflow_status,
+        "submitted_at": session.submitted_at,
+        "submitted_rows": len(rows),
+    }
+
+
+def session_rows(db: Session, session_id: int) -> list[Attendance]:
+    return (
+        db.query(Attendance)
+        .filter(Attendance.session_id == session_id)
+        .order_by(Attendance.student_id)
+        .all()
+    )
+
+
+def students_for_class(db: Session, class_id: int) -> list[Student]:
+    return (
+        db.query(Student)
+        .filter(Student.class_id == class_id, Student.is_active.is_(True))
+        .order_by(Student.roll_number, Student.name)
+        .all()
+    )
+
+
+def class_date_sheet(db: Session, class_id: int, the_date: date) -> list[dict]:
+    rows = {
+        row.student_id: row
+        for row in db.query(Attendance).filter(
+            Attendance.class_id == class_id, Attendance.date == the_date
+        ).all()
+    }
+    result = []
+    for student in students_for_class(db, class_id):
+        row = rows.get(student.student_id)
+        result.append(
+            {
+                "student_id": student.student_id,
+                "student_name": student.name,
+                "roll_number": student.roll_number,
+                "status": row.status if row else "Unmarked",
+                "workflow_status": row.workflow_status if row else "unmarked",
+                "marked_by": row.marked_by if row else None,
+                "session_id": row.session_id if row else None,
+                "date": the_date,
+            }
+        )
+    return result
+
+
+def create_attendance_correction_request(
+    db: Session,
+    *,
+    school_id: int,
+    attendance: Attendance,
+    requested_status: str,
+    reason: str,
+    user_id: int,
+    staff_id: int | None,
+) -> AttendanceCorrectionRequest:
+    row = AttendanceCorrectionRequest(
+        school_id=school_id,
+        attendance_id=attendance.attendance_id,
+        student_id=attendance.student_id,
+        requested_status=requested_status,
+        reason=reason,
+        requested_by=user_id,
+        requested_by_staff=staff_id,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_attendance_correction_requests(
+    db: Session,
+    school_id: int,
+    status: str | None = None,
+    requested_by: int | None = None,
+) -> list[AttendanceCorrectionRequest]:
+    q = db.query(AttendanceCorrectionRequest).filter(
+        AttendanceCorrectionRequest.school_id == school_id
+    )
+    if status:
+        q = q.filter(AttendanceCorrectionRequest.status == status)
+    if requested_by is not None:
+        q = q.filter(AttendanceCorrectionRequest.requested_by == requested_by)
+    return q.order_by(AttendanceCorrectionRequest.created_at.desc()).all()
+
+
+def decide_attendance_correction_request(
+    db: Session,
+    school_id: int,
+    request_id: int,
+    approve: bool,
+    user_id: int,
+    decision_note: str | None,
+) -> AttendanceCorrectionRequest:
+    row = db.query(AttendanceCorrectionRequest).filter(
+        AttendanceCorrectionRequest.request_id == request_id,
+        AttendanceCorrectionRequest.school_id == school_id,
+    ).first()
+    if row is None:
+        raise NotFoundError("Attendance correction request not found")
+    if row.status != "pending":
+        raise ConflictError("This correction request was already decided")
+    row.status = "approved" if approve else "rejected"
+    row.decided_by = user_id
+    row.decided_at = func.now()
+    row.decision_note = decision_note
+
+    if approve:
+        attendance = db.query(Attendance).filter(
+            Attendance.attendance_id == row.attendance_id,
+            Attendance.class_id.isnot(None),
+        ).first()
+        if attendance is None:
+            raise NotFoundError("Attendance row not found")
+        old_status = attendance.status
+        attendance.status = row.requested_status
+        attendance.workflow_status = "locked"
+        attendance.updated_by_user = user_id
+        _record_change(
+            db, attendance, school_id, old_status, row.requested_status,
+            user_id, f"correction approved: {row.reason}",
+        )
+    db.commit()
+    db.refresh(row)
+    return row
 
 
 # ---- Staff attendance -------------------------------------------------------

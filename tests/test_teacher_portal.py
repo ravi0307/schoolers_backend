@@ -1,0 +1,477 @@
+"""Security and workflow tests for the Teacher Portal redesign.
+
+These tests deliberately work at the repository/handler boundary: payloads may
+contain hostile ids, but actor identity always comes from CurrentUser (the JWT
+equivalent), and school scope always comes from require_school_scope (the token
+equivalent).
+"""
+import importlib
+import sys
+import unittest
+from datetime import date, datetime, time, timedelta
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session, sessionmaker
+
+from common.dependencies import CurrentUser
+from common.exceptions import ForbiddenError, NotFoundError
+from common.models import (
+    AcademicYear, Base, Broadcast, ClassTeacherAssignment, Examination,
+    ExaminationSession, ExaminationType, GalleryAlbum, GradeLevel, GradeScale,
+    Mark, MarkCorrection, MarkCorrectionRequest, Media, School, SchoolClass,
+    Staff, Student, Subject, TeacherNotification, TeacherPermission, User,
+)
+from common import teacher_scope
+from common.teacher_notifications import notify_teacher
+import services.attendance_service.repository as attendance_repo
+import services.marks_service.repository as marks_repo
+import services.communication_service.repository as communication_repo
+import services.media_service.repository as media_repo
+
+TABLES = [
+    "schools", "users", "staff", "classes", "students", "subjects",
+    "academic_years", "teacher_class_subjects", "class_teacher_assignments",
+    "teacher_permissions", "attendance", "attendance_sessions",
+    "attendance_history", "attendance_correction_requests",
+    "examination_types", "examinations", "examination_sessions",
+    "grade_scales", "grade_levels", "student_subjects", "marks",
+    "mark_corrections", "mark_correction_requests", "teacher_notifications",
+    "broadcasts",
+    "gallery_categories", "gallery_albums", "media", "gallery_media_students",
+]
+
+
+def _load_router(service: str):
+    """Import a service router without leaking its generic module aliases."""
+    path = f"services/{service}_service"
+    sys.path.insert(0, path)
+    try:
+        for name in ("repository", "schemas", "bulk"):
+            sys.modules.pop(name, None)
+        return importlib.import_module(f"services.{service}_service.router")
+    finally:
+        sys.path.pop(0)
+        for name in ("repository", "schemas", "bulk"):
+            sys.modules.pop(name, None)
+
+
+class TeacherPortalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = create_engine("sqlite://")
+
+        @event.listens_for(cls.engine, "connect")
+        def _sqlite_helpers(dbapi_connection, _record):
+            # Broadcast.created_at uses Postgres timezone()/now(). SQLite
+            # needs the same shim the existing broadcast tests register.
+            dbapi_connection.create_function(
+                "now", 0, lambda: datetime.now().isoformat()
+            )
+            dbapi_connection.create_function(
+                "timezone", 2, lambda _zone, stamp: stamp
+            )
+
+        Base.metadata.create_all(
+            cls.engine,
+            tables=[Base.metadata.tables[name] for name in TABLES],
+        )
+        cls.Session = sessionmaker(bind=cls.engine, autoflush=False, future=True)
+        cls.attendance_router = _load_router("attendance")
+        cls.communication_router = _load_router("communication")
+        cls.media_router = _load_router("media")
+        cls.attendance_schemas = importlib.import_module(
+            "services.attendance_service.schemas"
+        )
+        cls.communication_schemas = importlib.import_module(
+            "services.communication_service.schemas"
+        )
+
+    def setUp(self):
+        self.db: Session = self.Session()
+        for name in reversed(TABLES):
+            self.db.execute(Base.metadata.tables[name].delete())
+        self.db.commit()
+        self._seed()
+        self.teacher7 = CurrentUser(
+            user_id=101, role="teacher", school_id=1, linked_person_id=7
+        )
+        self.teacher8 = CurrentUser(
+            user_id=102, role="teacher", school_id=1, linked_person_id=8
+        )
+        self.teacher99 = CurrentUser(
+            user_id=104, role="teacher", school_id=1, linked_person_id=99
+        )
+        self.unlinked = CurrentUser(
+            user_id=105, role="teacher", school_id=1, linked_person_id=None
+        )
+        self.admin1 = CurrentUser(
+            user_id=103, role="admin", school_id=1, linked_person_id=None
+        )
+
+    def tearDown(self):
+        self.db.rollback()
+        self.db.close()
+
+    def _seed(self):
+        today = date.today()
+        self.db.add_all([
+            School(school_id=1, name="Green Valley", address="A", pincode="1",
+                   city="C", state="S", primary_contact="P", primary_email="a@x.io"),
+            School(school_id=2, name="Other School", address="B", pincode="2",
+                   city="D", state="S", primary_contact="Q", primary_email="b@x.io"),
+            Staff(staff_id=7, school_id=1, name="Deepa Iyer", role="Teacher",
+                  person_type="teacher"),
+            Staff(staff_id=8, school_id=1, name="Arun Rao", role="Teacher",
+                  person_type="teacher"),
+            Staff(staff_id=9, school_id=2, name="Foreign Teacher", role="Teacher",
+                  person_type="teacher"),
+            Staff(staff_id=99, school_id=1, name="Class Only Teacher", role="Teacher",
+                  person_type="teacher"),
+            User(user_id=101, school_id=1, role="teacher", username="deepa.iyer",
+                 password_hash="x", linked_person_id=7),
+            User(user_id=102, school_id=1, role="teacher", username="arun.rao",
+                 password_hash="x", linked_person_id=8),
+            User(user_id=103, school_id=1, role="admin", username="admin1",
+                 password_hash="x"),
+            User(user_id=104, school_id=1, role="teacher", username="class.only",
+                 password_hash="x", linked_person_id=99),
+            User(user_id=105, school_id=1, role="teacher", username="unlinked",
+                 password_hash="x"),
+            SchoolClass(class_id=1, school_id=1, name="8-A", class_teacher_staff_id=7),
+            SchoolClass(class_id=2, school_id=1, name="8-B"),
+            SchoolClass(class_id=3, school_id=1, name="8-C", class_teacher_staff_id=99),
+            SchoolClass(class_id=9, school_id=2, name="9-A"),
+            Student(student_id=1, school_id=1, class_id=1, admission_no="A1",
+                    name="Riya"),
+            Student(student_id=2, school_id=1, class_id=1, admission_no="A2",
+                    name="Dev"),
+            Student(student_id=3, school_id=1, class_id=2, admission_no="A3",
+                    name="Una"),
+            Student(student_id=4, school_id=1, class_id=3, admission_no="A4",
+                    name="Meera"),
+            Student(student_id=9, school_id=2, class_id=9, admission_no="B1",
+                    name="Other Student"),
+            Subject(subject_id=3, school_id=1, name="Maths"),
+            Subject(subject_id=4, school_id=1, name="Science"),
+            Subject(subject_id=9, school_id=2, name="Other Subject"),
+            AcademicYear(year_id=1, school_id=1, name="2026-27",
+                         start_date=today - timedelta(days=30),
+                         end_date=today + timedelta(days=300)),
+            ClassTeacherAssignment(school_id=1, staff_id=7, class_id=1,
+                                   academic_year_id=1, responsibility_type="primary"),
+            ClassTeacherAssignment(school_id=1, staff_id=7, class_id=2,
+                                   responsibility_type="primary",
+                                   valid_from=today - timedelta(days=10),
+                                   valid_to=today - timedelta(days=1)),
+            TeacherPermission(school_id=1, staff_id=7,
+                              permission_key="school_broadcast"),
+        ])
+        # Teacher 7 teaches Maths in 8-A; teacher 8 teaches Science there.
+        # Imports are deferred to avoid colliding with the generic repository
+        # aliases used by service routers.
+        from common.models import TeacherClassSubject
+        self.db.add_all([
+            TeacherClassSubject(staff_id=7, class_id=1, subject_id=3),
+            TeacherClassSubject(staff_id=8, class_id=1, subject_id=4),
+            TeacherClassSubject(staff_id=9, class_id=9, subject_id=9),
+        ])
+        self.db.commit()
+
+    # ---- Responsibility resolution -----------------------------------------
+    def test_responsibilities_are_explicit_and_effective_dated(self):
+        self.assertTrue(teacher_scope.is_class_teacher(self.db, 7, 1))
+        # The expired explicit assignment must not be treated as current.
+        self.assertFalse(teacher_scope.is_class_teacher(self.db, 7, 2))
+        # The legacy pointer is a read-only compatibility fallback.
+        self.assertTrue(teacher_scope.is_class_teacher(self.db, 99, 3))
+        self.assertTrue(teacher_scope.can_monitor_class(self.db, 99, 3))
+        # Class Teacher responsibility alone is not an attendance write grant.
+        self.assertFalse(teacher_scope.can_mark_attendance(self.db, 99, 3))
+        self.assertTrue(teacher_scope.can_mark_attendance(self.db, 7, 1, 3))
+        self.assertFalse(teacher_scope.can_mark_attendance(self.db, 7, 1, 4))
+
+    def test_permissions_and_tenant_isolation(self):
+        self.assertTrue(
+            teacher_scope.has_permission(self.db, 7, 1, "school_broadcast")
+        )
+        self.assertFalse(
+            teacher_scope.has_permission(self.db, 8, 1, "school_broadcast")
+        )
+        # A permission granted in school 1 never applies in school 2.
+        self.assertFalse(
+            teacher_scope.has_permission(self.db, 7, 2, "school_broadcast")
+        )
+        snapshot = teacher_scope.responsibilities(self.db, 7, 1)
+        self.assertEqual(snapshot["staff_id"], 7)
+        self.assertEqual(snapshot["permissions"], ["school_broadcast"])
+        self.assertEqual(
+            [row["class_id"] for row in snapshot["class_teacher_classes"]], [1]
+        )
+
+    def test_unlinked_teacher_cannot_resolve_as_an_actor(self):
+        with self.assertRaises(ForbiddenError):
+            teacher_scope.require_teacher_actor(self.unlinked)
+
+    # ---- Attendance workflow ------------------------------------------------
+    def _draft_attendance(self):
+        session = attendance_repo.get_or_create_session(
+            self.db, school_id=1, class_id=1, subject_id=3,
+            attendance_date=date.today(), staff_id=7,
+        )
+        attendance_repo.save_session_draft(
+            self.db, session,
+            [
+                {"student_id": 1, "status": "Present"},
+                {"student_id": 2, "status": "Absent"},
+            ],
+            staff_id=7, user_id=101,
+        )
+        return session
+
+    def test_attendance_draft_submission_is_owner_only(self):
+        session = self._draft_attendance()
+        with self.assertRaises(ForbiddenError):
+            # Teacher 8 teaches another subject in this class and must not
+            # submit teacher 7's sheet.
+            self.attendance_router.submit_attendance_session(
+                session.session_id, self.db, 1, self.teacher8
+            )
+        result = self.attendance_router.submit_attendance_session(
+            session.session_id, self.db, 1, self.teacher7
+        )
+        self.assertEqual(result["workflow_status"], "submitted")
+
+    def test_submitted_attendance_cannot_be_overwritten_or_mass_assigned(self):
+        session = self._draft_attendance()
+        attendance_repo.submit_session(self.db, session, 101)
+        with self.assertRaises(ForbiddenError):
+            attendance_repo.mark_bulk(
+                self.db, 1, date.today(),
+                [{"student_id": 1, "status": "Absent"}], 7,
+            )
+        payload = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=1, date=date.today(), subject_id=3,
+            entries=[{"student_id": 3, "status": "Present"}],
+        )
+        # Student 3 belongs to another class: mass assignment is rejected.
+        with self.assertRaises(NotFoundError):
+            self.attendance_router.save_attendance_session(
+                payload, self.db, 1, self.teacher7
+            )
+
+    def test_attendance_correction_requires_approval_and_appends_history(self):
+        session = self._draft_attendance()
+        attendance_repo.submit_session(self.db, session, 101)
+        rows = attendance_repo.session_rows(self.db, session.session_id)
+        row = next(item for item in rows if item.student_id == 2)
+        request = attendance_repo.create_attendance_correction_request(
+            self.db, school_id=1, attendance=row, requested_status="Present",
+            reason="Bus delay", user_id=101, staff_id=7,
+        )
+        self.assertEqual(row.status, "Absent")
+        approved = attendance_repo.decide_attendance_correction_request(
+            self.db, 1, request.request_id, True, 103, "Verified"
+        )
+        self.assertEqual(approved.status, "approved")
+        self.db.refresh(row)
+        self.assertEqual((row.status, row.workflow_status), ("Present", "locked"))
+
+    # ---- Marks corrections --------------------------------------------------
+    def _published_math_mark(self):
+        exam_type = self.db.query(ExaminationType).filter_by(type_id=1).first()
+        year = self.db.query(AcademicYear).filter_by(year_id=1).first()
+        session = self.db.query(ExaminationSession).filter_by(session_id=1).first()
+        exam = self.db.query(Examination).filter_by(exam_id=1).first()
+        if exam_type is None:
+            self.db.add(ExaminationType(
+                type_id=1, school_id=1, name="Half-Yearly", default_max_marks=100
+            ))
+            self.db.commit()
+        if year is None:
+            self.db.add(AcademicYear(
+                year_id=1, school_id=1, name="2026-27",
+                start_date=date.today(), end_date=date.today(),
+            ))
+            self.db.commit()
+        if exam is None:
+            self.db.add(Examination(
+                exam_id=1, school_id=1, type_id=1, year_id=1,
+                name="Half-Yearly", result_format_expectation="marks", status="draft",
+            ))
+            self.db.commit()
+        if session is None:
+            self.db.add(ExaminationSession(
+                session_id=1, exam_id=1, class_id=1, subject_id=3,
+                date=date.today(), start_time=time(9, 0), end_time=time(10, 0),
+                max_marks=100, status="scheduled",
+            ))
+            self.db.commit()
+        session = self.db.get(ExaminationSession, 1)
+        exam = self.db.get(Examination, 1)
+        mark = marks_repo.create_session_mark(
+            self.db, session, exam, 1, 3, {"score": 80}, 101
+        )
+        marks_repo.submit_session_marks(self.db, session)
+        marks_repo.publish_session_marks(self.db, session)
+        return mark
+
+    def test_mark_correction_is_teacher_requested_and_admin_approved(self):
+        mark = self._published_math_mark()
+        request = marks_repo.create_mark_correction_request(
+            self.db, school_id=1, mark=mark,
+            payload={"score": 88, "assessment_status": "present"},
+            reason="Totalling error", user_id=101, staff_id=7,
+        )
+        self.assertEqual(mark.score, 80)
+        self.assertEqual(request.status, "pending")
+        decided = marks_repo.decide_mark_correction_request(
+            self.db, school_id=1, request_id=request.request_id,
+            approve=True, user_id=103, decision_note="Verified",
+        )
+        self.assertEqual(decided.status, "approved")
+        self.db.refresh(mark)
+        self.assertEqual(mark.score, 88)
+        self.assertEqual(
+            self.db.query(MarkCorrection).filter_by(mark_id=mark.mark_id).count(), 1
+        )
+        self.assertEqual(
+            self.db.query(MarkCorrectionRequest).filter_by(status="approved").count(), 1
+        )
+
+    def test_mark_correction_rejects_foreign_subject_and_foreign_school(self):
+        mark = self._published_math_mark()
+        # Teacher 8 teaches Science in this class, not Maths: read-only on this
+        # mark, including the correction-request workflow.
+        with self.assertRaises(ForbiddenError):
+            marks_repo.create_mark_correction_request(
+                self.db, school_id=1, mark=mark,
+                payload={"score": 90, "assessment_status": "present"},
+                reason="Not my subject", user_id=102, staff_id=8,
+            )
+        # Class Teacher responsibility alone is not a mark-write grant either.
+        with self.assertRaises(ForbiddenError):
+            marks_repo.create_mark_correction_request(
+                self.db, school_id=1, mark=mark,
+                payload={"score": 90, "assessment_status": "present"},
+                reason="Coordinator", user_id=104, staff_id=99,
+            )
+        self.assertIsNone(marks_repo.get_mark_in_school(self.db, 2, mark.mark_id))
+
+    # ---- Teacher notification inbox ----------------------------------------
+    def test_notification_read_state_is_recipient_owned(self):
+        notify_teacher(
+            self.db, school_id=1, recipient_user_id=101,
+            category="marks", title="Mine", message="For teacher 7",
+            source_module="marks", source_type="test",
+            source_event_key="test:notification:101",
+        )
+        notify_teacher(
+            self.db, school_id=1, recipient_user_id=102,
+            category="marks", title="Theirs", message="For teacher 8",
+            source_module="marks", source_type="test",
+            source_event_key="test:notification:102",
+        )
+        self.assertEqual(
+            communication_repo.unread_teacher_notification_count(self.db, 1, 101), 1
+        )
+        theirs = self.db.query(TeacherNotification).filter_by(
+            recipient_user_id=102
+        ).first()
+        with self.assertRaises(NotFoundError):
+            communication_repo.set_teacher_notification_read(
+                self.db, 1, theirs.notification_id, 101, read=True
+            )
+        communication_repo.mark_all_teacher_notifications_read(self.db, 1, 101)
+        self.assertEqual(
+            communication_repo.unread_teacher_notification_count(self.db, 1, 101), 0
+        )
+        self.assertEqual(
+            communication_repo.unread_teacher_notification_count(self.db, 1, 102), 1
+        )
+
+    # ---- Broadcast permission ----------------------------------------------
+    def test_teacher_school_broadcast_requires_explicit_permission(self):
+        payload = self.communication_schemas.BroadcastCreate(
+            scope="school", message="School-wide announcement"
+        )
+        with self.assertRaises(ForbiddenError):
+            self.communication_router.create_broadcast(
+                payload, self.db, 1, self.teacher8, None
+            )
+        # Teacher 7 has the grant; the handler passes the permission gate and
+        # reaches the repository (which needs no extra tables for this payload).
+        created = self.communication_router.create_broadcast(
+            payload, self.db, 1, self.teacher7, None
+        )
+        self.assertEqual(created.scope, "school")
+
+    def test_teacher_class_broadcast_is_limited_to_own_classes(self):
+        payload = self.communication_schemas.BroadcastCreate(
+            scope="class", class_id=2, message="Another class"
+        )
+        # Teacher 7's expired class-2 assignment must not grant broadcast reach.
+        with self.assertRaises(ForbiddenError):
+            self.communication_router.create_broadcast(
+                payload, self.db, 1, self.teacher7, None
+            )
+
+    # ---- Gallery workflow ---------------------------------------------------
+    def _media(self, uploader_user_id: int, status: str, school_id: int = 1) -> Media:
+        return media_repo.create_media_with_students(
+            self.db, school_id,
+            {
+                "title": "Class photo",
+                "posted_by": "Teacher",
+                "uploader_user_id": uploader_user_id,
+                "file_url": "/api/v1/media/files/photo.jpg",
+                "media_kind": "image",
+                "visibility": "parents",
+                "publication_status": status,
+                "allow_download": True,
+            },
+            [],
+        )
+
+    def test_gallery_upload_owner_isolation_and_admin_approval(self):
+        draft = self._media(101, "draft")
+        colleague = self._media(102, "draft")
+        self.assertEqual(len(media_repo.list_pending_gallery_uploads(self.db, 1)), 2)
+        with self.assertRaises(ForbiddenError):
+            media_repo.get_media_for_write(self.db, 1, draft.media_id, self.teacher8)
+
+        approved = media_repo.decide_gallery_upload(
+            self.db, 1, draft.media_id, approve=True, decided_by=103
+        )
+        self.assertEqual(approved.publication_status, "published")
+        self.assertIsNotNone(approved.published_at)
+        rejected = media_repo.decide_gallery_upload(
+            self.db, 1, colleague.media_id, approve=False, decided_by=103
+        )
+        self.assertEqual(rejected.publication_status, "archived")
+        visible_ids = [row.media_id for row in media_repo.list_media(
+            self.db, 1, parent_visible_only=True
+        )]
+        self.assertEqual(visible_ids, [draft.media_id])
+
+    def test_gallery_cross_school_idor_is_not_found(self):
+        other = self._media(101, "draft", school_id=2)
+        with self.assertRaises(NotFoundError):
+            media_repo.get_media_for_write(self.db, 1, other.media_id, self.admin1)
+        with self.assertRaises(NotFoundError):
+            media_repo.decide_gallery_upload(
+                self.db, 1, other.media_id, approve=True, decided_by=103
+            )
+
+    def test_approval_is_idempotent_and_rejects_replay(self):
+        draft = self._media(101, "draft")
+        media_repo.decide_gallery_upload(
+            self.db, 1, draft.media_id, approve=True, decided_by=103
+        )
+        with self.assertRaises(ForbiddenError):
+            media_repo.decide_gallery_upload(
+                self.db, 1, draft.media_id, approve=True, decided_by=103
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

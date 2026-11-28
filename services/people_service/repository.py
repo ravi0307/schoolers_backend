@@ -12,6 +12,8 @@ from common.models import (
     Student,
     ParentStudent,
     TeacherClassSubject,
+    ClassTeacherAssignment,
+    TeacherPermission,
     RouteStudent,
     Pilot,
     SchoolClass,
@@ -229,11 +231,29 @@ def add_teaching_assignment(db: Session, school_id: int, data: dict) -> TeacherC
     if existing:
         raise ConflictError("This teacher is already assigned to that class and subject")
 
+    academic_year_id = data.get("academic_year_id")
+    if academic_year_id is not None:
+        year = db.query(AcademicYear).filter(
+            AcademicYear.year_id == academic_year_id,
+            AcademicYear.school_id == school_id,
+        ).first()
+        if not year:
+            raise ConflictError("Academic year does not belong to this school")
+
+    valid_from = data.get("valid_from")
+    valid_to = data.get("valid_to")
+    if valid_from and valid_to and valid_from > valid_to:
+        raise ConflictError("valid_from must be on or before valid_to")
+
     tcs = TeacherClassSubject(
         staff_id=staff_id,
         class_id=data["class_id"],
         subject_id=data["subject_id"],
         is_class_teacher=data.get("is_class_teacher", False),
+        academic_year_id=academic_year_id,
+        valid_from=valid_from,
+        valid_to=valid_to,
+        is_active=data.get("is_active", True),
     )
     db.add(tcs)
     db.commit()
@@ -247,6 +267,131 @@ def teaching_load(db: Session, teacher_id: int) -> list[TeacherClassSubject]:
         .filter(TeacherClassSubject.staff_id == teacher_id)
         .all()
     )
+
+
+def _teacher_in_school(db: Session, school_id: int, staff_id: int) -> Staff:
+    teacher = get_teacher(db, school_id, staff_id)
+    if not teacher:
+        raise ConflictError("Teacher does not belong to this school")
+    return teacher
+
+
+def _class_in_school(db: Session, school_id: int, class_id: int) -> SchoolClass:
+    school_class = db.query(SchoolClass).filter(
+        SchoolClass.class_id == class_id,
+        SchoolClass.school_id == school_id,
+        SchoolClass.is_active.is_(True),
+    ).first()
+    if not school_class:
+        raise ConflictError("Class does not belong to this school")
+    return school_class
+
+
+def create_class_teacher_assignment(
+    db: Session, school_id: int, data: dict, granted_by: int | None = None
+) -> ClassTeacherAssignment:
+    staff_id = data.get("staff_id", data.get("teacher_id"))
+    _teacher_in_school(db, school_id, staff_id)
+    _class_in_school(db, school_id, data["class_id"])
+
+    academic_year_id = data.get("academic_year_id")
+    if academic_year_id is not None:
+        year = db.query(AcademicYear).filter(
+            AcademicYear.year_id == academic_year_id,
+            AcademicYear.school_id == school_id,
+        ).first()
+        if not year:
+            raise ConflictError("Academic year does not belong to this school")
+
+    valid_from, valid_to = data.get("valid_from"), data.get("valid_to")
+    if valid_from and valid_to and valid_from > valid_to:
+        raise ConflictError("valid_from must be on or before valid_to")
+
+    row = ClassTeacherAssignment(
+        school_id=school_id,
+        staff_id=staff_id,
+        class_id=data["class_id"],
+        academic_year_id=academic_year_id,
+        responsibility_type=data.get("responsibility_type", "primary"),
+        valid_from=valid_from,
+        valid_to=valid_to,
+        is_active=data.get("is_active", True),
+        modified_by=granted_by,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_class_teacher_assignments(
+    db: Session,
+    school_id: int,
+    staff_id: int | None = None,
+    class_id: int | None = None,
+) -> list[ClassTeacherAssignment]:
+    q = db.query(ClassTeacherAssignment).filter(
+        ClassTeacherAssignment.school_id == school_id
+    )
+    if staff_id is not None:
+        q = q.filter(ClassTeacherAssignment.staff_id == staff_id)
+    if class_id is not None:
+        q = q.filter(ClassTeacherAssignment.class_id == class_id)
+    return q.order_by(ClassTeacherAssignment.class_id, ClassTeacherAssignment.assignment_id).all()
+
+
+def deactivate_class_teacher_assignment(
+    db: Session, school_id: int, assignment_id: int
+) -> bool:
+    row = db.query(ClassTeacherAssignment).filter(
+        ClassTeacherAssignment.assignment_id == assignment_id,
+        ClassTeacherAssignment.school_id == school_id,
+    ).first()
+    if not row:
+        return False
+    row.is_active = False
+    db.commit()
+    return True
+
+
+def grant_teacher_permission(
+    db: Session, school_id: int, staff_id: int, permission_key: str, granted_by: int
+) -> TeacherPermission:
+    _teacher_in_school(db, school_id, staff_id)
+    row = db.query(TeacherPermission).filter(
+        TeacherPermission.school_id == school_id,
+        TeacherPermission.staff_id == staff_id,
+        TeacherPermission.permission_key == permission_key,
+    ).first()
+    if row is None:
+        row = TeacherPermission(
+            school_id=school_id,
+            staff_id=staff_id,
+            permission_key=permission_key,
+            granted_by=granted_by,
+        )
+        db.add(row)
+    else:
+        row.is_active = True
+        row.granted_by = granted_by
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def revoke_teacher_permission(
+    db: Session, school_id: int, staff_id: int, permission_key: str
+) -> bool:
+    row = db.query(TeacherPermission).filter(
+        TeacherPermission.school_id == school_id,
+        TeacherPermission.staff_id == staff_id,
+        TeacherPermission.permission_key == permission_key,
+    ).first()
+    if not row:
+        return False
+    row.is_active = False
+    db.commit()
+    return True
 
 
 # ---- Staff ----

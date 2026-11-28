@@ -9,6 +9,7 @@ from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import ForbiddenError, NotFoundError
 from common.models import School
 from common.parent_notifications import schedule_deliveries
+from common import teacher_scope
 import repository as repo
 from schemas import (
     AcknowledgeResult,
@@ -27,6 +28,8 @@ from schemas import (
     ReadStatus,
     PreferencesResponse,
     PreferencesUpdate,
+    TeacherNotificationList,
+    TeacherNotificationRecord,
     UnreadCount,
 )
 
@@ -52,6 +55,18 @@ def create_broadcast(
         raise ForbiddenError(
             f"Role '{current_user.role}' cannot create a '{payload.scope}' broadcast"
         )
+    if current_user.role == "teacher":
+        # A teacher's classroom voice is scoped to real responsibilities.
+        # School-wide announcements require an explicit admin grant.
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if payload.scope == "school" and not teacher_scope.has_permission(
+            db, actor, school_id, "school_broadcast"
+        ):
+            raise ForbiddenError("You need school broadcast permission for this audience")
+        if payload.scope == "class" and not teacher_scope.can_monitor_class(
+            db, actor, payload.class_id
+        ):
+            raise ForbiddenError("You can only broadcast to classes you're assigned to")
     role_name, sender_name = repo.resolve_sender_identity(db, current_user)
     data = payload.model_dump()
     data["role_name"] = role_name
@@ -145,6 +160,98 @@ def upload_broadcast_attachment(
             f"/api/v1/parent/announcements/{broadcast_id}/attachments/{attachment.attachment_id}"
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# Teacher-owned notification inbox
+# ---------------------------------------------------------------------------
+
+
+@router.get("/teacher-notifications/unread-count", response_model=UnreadCount)
+def teacher_unread_count(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    return {
+        "count": repo.unread_teacher_notification_count(
+            db, school_id, current_user.user_id
+        )
+    }
+
+
+@router.patch("/teacher-notifications/read-all", response_model=dict)
+def teacher_mark_all_read(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    return repo.mark_all_teacher_notifications_read(db, school_id, current_user.user_id)
+
+
+@router.get("/teacher-notifications", response_model=TeacherNotificationList)
+def teacher_notifications(
+    category: str | None = Query(default=None),
+    priority: str | None = Query(default=None),
+    read_status: ReadStatus = Query(default=None),
+    search: str | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    sort: str = Query(default="newest", pattern="^(newest|oldest)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    return repo.list_teacher_notifications(
+        db, school_id, current_user.user_id,
+        category=category, priority=priority, read_status=read_status,
+        search=search, date_from=date_from, date_to=date_to,
+        sort=sort, page=page, page_size=page_size,
+    )
+
+
+@router.get("/teacher-notifications/{notification_id}", response_model=TeacherNotificationRecord)
+def teacher_notification_detail(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    return repo.get_teacher_notification(
+        db, school_id, notification_id, current_user.user_id
+    )
+
+
+@router.patch(
+    "/teacher-notifications/{notification_id}/read",
+    response_model=TeacherNotificationRecord,
+)
+def teacher_mark_read(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    return repo.set_teacher_notification_read(
+        db, school_id, notification_id, current_user.user_id, read=True
+    )
+
+
+@router.patch(
+    "/teacher-notifications/{notification_id}/unread",
+    response_model=TeacherNotificationRecord,
+)
+def teacher_mark_unread(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    return repo.set_teacher_notification_read(
+        db, school_id, notification_id, current_user.user_id, read=False
+    )
 
 
 # ---------------------------------------------------------------------------
