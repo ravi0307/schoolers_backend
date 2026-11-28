@@ -1056,41 +1056,44 @@ ALTER TABLE schoolers.trip_students
 -- New trips set these fields at creation from the route's own assignment.
 --
 -- PostgreSQL does not allow the UPDATE target (`ts`) to be referenced from a
--- JOIN ... ON inside the FROM clause, so each column is filled with its own
--- correlated subquery instead of a joined FROM row.
-UPDATE schoolers.trip_students ts
-SET is_rider = COALESCE((
-        SELECT CASE
-            WHEN rs.student_id IS NULL THEN false
-            WHEN t.direction = 'pickup' AND rs.pickup_stop_id IS NOT NULL THEN true
-            WHEN t.direction = 'drop' AND rs.drop_stop_id IS NOT NULL THEN true
-            ELSE false
-        END
-        FROM schoolers.trips t
-        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-        WHERE t.trip_id = ts.trip_id
-    ), false),
-    scheduled_stop_id = (
-        SELECT CASE
-            WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
-            ELSE rs.drop_stop_id
-        END
-        FROM schoolers.trips t
-        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-        WHERE t.trip_id = ts.trip_id
-    ),
-    scheduled_time = (
-        SELECT stop_row.stop_time
-        FROM schoolers.trips t
-        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-        LEFT JOIN schoolers.route_stops stop_row
-            ON stop_row.stop_id = CASE
+-- JOIN ... ON inside the FROM clause, so the snapshot values are computed in a
+-- CTE keyed by trip_student_id and joined back for the UPDATE.
+--
+-- Legacy rows got is_rider=true from the column default above. create_trip
+-- snapshots non-riders as is_rider=false with a NULL scheduled_time, so those
+-- rows already have a real snapshot and must not be recomputed from today's
+-- live route assignment. The route and leg checks mirror create_trip exactly:
+-- a student who switched routes, or a stop assigned only to the other leg,
+-- cannot supply a time for this historical trip.
+WITH trip_snapshot_backfill AS (
+    SELECT
+        ts.trip_student_id,
+        CASE WHEN stop_row.stop_id IS NULL THEN false ELSE true END AS is_rider,
+        stop_row.stop_id AS scheduled_stop_id,
+        stop_row.stop_time AS scheduled_time
+    FROM schoolers.trip_students ts
+    JOIN schoolers.trips t ON t.trip_id = ts.trip_id
+    LEFT JOIN schoolers.route_students rs
+        ON rs.student_id = ts.student_id
+       AND rs.route_id = t.route_id
+    LEFT JOIN schoolers.route_stops stop_row
+        ON stop_row.stop_id = (
+            CASE
                 WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
                 ELSE rs.drop_stop_id
             END
-        WHERE t.trip_id = ts.trip_id
-    )
-WHERE ts.scheduled_time IS NULL;
+        )
+       AND stop_row.route_id = t.route_id
+       AND stop_row.stop_type = t.direction
+    WHERE ts.scheduled_time IS NULL
+      AND ts.is_rider IS TRUE
+)
+UPDATE schoolers.trip_students ts
+SET is_rider = backfill.is_rider,
+    scheduled_stop_id = backfill.scheduled_stop_id,
+    scheduled_time = backfill.scheduled_time
+FROM trip_snapshot_backfill backfill
+WHERE backfill.trip_student_id = ts.trip_student_id;
 
 -- One scheduled run per (route, date, leg). Prevents a pilot accidentally
 -- starting two pickup trips for the same route on the same day; a cancelled
