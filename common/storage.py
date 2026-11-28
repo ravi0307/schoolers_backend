@@ -378,8 +378,10 @@ def validate_media_content(data: bytes, content_type: str) -> None:
     if content_type == "image/svg+xml":
         raise ValueError("Unsupported media content type")
 
-    if content_type in ("video/mp4", "video/quicktime"):
+    if content_type == "video/mp4":
         _validate_iso_media(data)
+    elif content_type == "video/quicktime":
+        _validate_quicktime_media(data)
     elif content_type == "video/webm":
         _validate_webm(data)
 
@@ -405,6 +407,35 @@ def _validate_iso_media(data: bytes) -> None:
         byte == 0x20 or 48 <= byte <= 57 or 65 <= byte <= 90 or 97 <= byte <= 122
         for byte in brand
     ):
+        raise invalid
+
+
+# QuickTime files need not carry an ftyp atom; a movie may start with moov or
+# mdat instead. These are the top-level atoms that legitimately open a MOV.
+_QUICKTIME_TOP_LEVEL_ATOMS = {b"moov", b"mdat", b"wide", b"free", b"skip"}
+
+
+def _validate_quicktime_media(data: bytes) -> None:
+    """Accept a QuickTime movie with or without a leading ftyp atom."""
+    invalid = ValueError("File content does not match its media type")
+    # An ftyp-branded MOV still gets the strict ISO-BMFF brand check.
+    if data[4:8] == b"ftyp":
+        _validate_iso_media(data)
+        return
+    if len(data) < 8 or data[4:8] not in _QUICKTIME_TOP_LEVEL_ATOMS:
+        raise invalid
+    box_size = int.from_bytes(data[:4], "big")
+    if box_size == 1:  # 64-bit largesize form
+        if len(data) < 16:
+            raise invalid
+        box_size = int.from_bytes(data[8:16], "big")
+        min_size = 16
+    elif box_size == 0:  # atom extends to the end of the file
+        box_size = len(data)
+        min_size = 8
+    else:
+        min_size = 8
+    if box_size < min_size or box_size > len(data):
         raise invalid
 
 

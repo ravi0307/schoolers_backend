@@ -93,8 +93,19 @@ def create_media_with_students(
     return media
 
 
-def list_media(db: Session, school_id: int, class_id: int | None = None) -> list[Media]:
+def list_media(
+    db: Session,
+    school_id: int,
+    class_id: int | None = None,
+    parent_visible_only: bool = False,
+) -> list[Media]:
     q = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
+    if parent_visible_only:
+        # Parents must not discover media parked in a draft/private album via
+        # the generic list, even though they may call this endpoint.
+        q = q.outerjoin(
+            GalleryAlbum, Media.album_id == GalleryAlbum.album_id
+        ).filter(_parent_visible_album_filter())
     if class_id:
         q = q.filter(Media.class_id == class_id)
     return q.order_by(Media.created_at.desc()).all()
@@ -239,6 +250,18 @@ def album_is_parent_visible(album: GalleryAlbum | None) -> bool:
     )
 
 
+def _parent_visible_album_filter():
+    """SQL mirror of ``album_is_parent_visible`` for gallery list queries."""
+    return or_(
+        Media.album_id.is_(None),
+        and_(
+            GalleryAlbum.is_active.is_(True),
+            GalleryAlbum.publication_status == PARENT_VISIBLE_ALBUM_STATUS,
+            GalleryAlbum.visibility == PARENT_VISIBLE_ALBUM_VISIBILITY,
+        ),
+    )
+
+
 def _visible_media_query(db: Session, school_id: int | None = None):
     query = db.query(
         Media,
@@ -255,16 +278,7 @@ def _visible_media_query(db: Session, school_id: int | None = None):
     return (
         query.outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id)
         .outerjoin(GalleryCategory, GalleryAlbum.category_id == GalleryCategory.category_id)
-        .filter(
-            or_(
-                Media.album_id.is_(None),
-                and_(
-                    GalleryAlbum.is_active.is_(True),
-                    GalleryAlbum.publication_status == PARENT_VISIBLE_ALBUM_STATUS,
-                    GalleryAlbum.visibility == PARENT_VISIBLE_ALBUM_VISIBILITY,
-                ),
-            )
-        )
+        .filter(_parent_visible_album_filter())
     )
 
 
@@ -631,18 +645,23 @@ def list_parent_activities(db: Session, school_id: int, student_id: int, page: i
     for view in result["items"]:
         album = None
         if view["album_id"]:
-            album_row = parent_album_row(db, school_id, view["album_id"])
-            album = _album_view(
-                db,
-                type(
-                    "AlbumRow",
-                    (),
-                    {
-                        "GalleryAlbum": album_row,
-                        "category_name": view.get("category_name"),
-                    },
-                )(),
-            )
+            try:
+                album_row = parent_album_row(db, school_id, view["album_id"])
+                album = _album_view(
+                    db,
+                    type(
+                        "AlbumRow",
+                        (),
+                        {
+                            "GalleryAlbum": album_row,
+                            "category_name": view.get("category_name"),
+                        },
+                    )(),
+                )
+            except NotFoundError:
+                # The album can be hidden after the media page was read (Read
+                # Committed); omit just its details, not the whole activity page.
+                album = None
         items.append(
             {
                 "media": view,

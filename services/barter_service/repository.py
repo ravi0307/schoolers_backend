@@ -633,6 +633,15 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
     condition = data.get("condition")
     category = data.get("category")
     _validate_listing_text(data)
+    # ``exchange_item`` is trimmed by _validate_listing_text (it is bounded),
+    # but preferences are free text; normalize both so validation and storage
+    # agree on whether the listing actually offers any terms.
+    exchange_item = data.get("exchange_item")
+    exchange_item = exchange_item.strip() if isinstance(exchange_item, str) else exchange_item
+    exchange_preferences = data.get("exchange_preferences")
+    exchange_preferences = (
+        exchange_preferences.strip() if isinstance(exchange_preferences, str) else exchange_preferences
+    )
 
     # Repeat the business rules here as well as in the schema so direct
     # repository callers cannot publish an invalid listing.
@@ -651,7 +660,7 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
             raise AppError("Item condition is required for a published listing")
         if listing_type == "sale" and amount is None:
             raise AppError("A published sale listing needs an asking price")
-        if listing_type == "exchange" and not (data.get("exchange_item") or data.get("exchange_preferences")):
+        if listing_type == "exchange" and not (exchange_item or exchange_preferences):
             raise AppError("An exchange listing needs an expected item or preferences")
     if listing_type in ("free", "exchange"):
         amount = None
@@ -669,8 +678,8 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
         condition=data.get("condition"),
         price_amount=amount,
         negotiable=bool(data.get("negotiable")),
-        exchange_item=data.get("exchange_item"),
-        exchange_preferences=data.get("exchange_preferences"),
+        exchange_item=exchange_item,
+        exchange_preferences=exchange_preferences,
         pickup_location=data.get("pickup_location"),
         availability_notes=data.get("availability_notes"),
         status=status,
@@ -758,7 +767,9 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
 
 
-def _locked_listing_row(db: Session, school_id: int, listing_id: int) -> BarterListing:
+def _locked_listing_row(
+    db: Session, school_id: int, listing_id: int, *, required: bool = True
+) -> BarterListing:
     listing = _lock(
         db.query(BarterListing).filter(
             BarterListing.school_id == school_id,
@@ -767,7 +778,9 @@ def _locked_listing_row(db: Session, school_id: int, listing_id: int) -> BarterL
         db,
     ).first()
     if not listing:
-        raise NotFoundError("Listing not found")
+        if required:
+            raise NotFoundError("Listing not found")
+        return None
     return listing
 
 
@@ -1091,19 +1104,27 @@ def _request_context(db: Session, school_id: int, rows: list[BarterRequest]) -> 
 
 
 def _exchange_offer_listing(
-    db: Session, school_id: int, current_user, parent, listing_id: int
+    db: Session, school_id: int, current_user, parent, listing_id: int,
+    *, locked_listing=None,
 ) -> BarterListing:
-    """Resolve a requester-owned listing offered as part of an exchange."""
-    # Query school-scoped directly so a cross-school or unknown id is refused
-    # with the same authorization error legacy callers already expect.
-    listing = (
-        db.query(BarterListing)
-        .filter(
-            BarterListing.school_id == school_id,
-            BarterListing.listing_id == listing_id,
+    """Resolve a requester-owned listing offered as part of an exchange.
+
+    Callers that already hold the shared listing lock pass the re-read row so
+    its visibility and status are checked while both sides of the deal are
+    locked; missing ids still get the same authorization error as before.
+    """
+    listing = locked_listing
+    if listing is None:
+        # Query school-scoped directly so a cross-school or unknown id is
+        # refused with the same authorization error legacy callers expect.
+        listing = (
+            db.query(BarterListing)
+            .filter(
+                BarterListing.school_id == school_id,
+                BarterListing.listing_id == listing_id,
+            )
+            .first()
         )
-        .first()
-    )
     if not listing or not _owns(listing, current_user.user_id, parent.name):
         raise ForbiddenError("Exchange listings must be yours and in this school")
     if (
@@ -1117,16 +1138,29 @@ def _exchange_offer_listing(
 
 def create_request(db: Session, school_id: int, current_user, data: dict) -> dict:
     parent = _parent(db, school_id, current_user)
-    # Lock the listing before inserting: acceptance locks the same row and
-    # re-probes requests under that lock, so a create cannot race into the
-    # gap between accept's probe and its final reservation.
-    listing = _locked_listing_row(db, school_id, data["listing_id"])
+    request_type = data.get("request_type") or "purchase"
+    target_id = data["listing_id"]
+    offered_id = data.get("exchange_listing_id") if request_type == "exchange" else None
+    listing_ids = {target_id}
+    if isinstance(offered_id, int) and not isinstance(offered_id, bool):
+        listing_ids.add(offered_id)
+    # Lock both sides of an exchange in ascending id order, the same order
+    # _deal_locks_for_request uses on acceptance. Otherwise two reciprocal
+    # proposals (A-for-B / B-for-A) can hold one listing each and wait on the
+    # other, and a create can slip between accept's probe and its reservation
+    # of the offered item.
+    locked_listings = {
+        listing_id: _locked_listing_row(
+            db, school_id, listing_id, required=listing_id == target_id
+        )
+        for listing_id in sorted(listing_ids)
+    }
+    listing = locked_listings[target_id]
     if not _listing_is_visible(listing):
         raise NotFoundError("Listing is not available")
     if _owns(listing, current_user.user_id, parent.name):
         raise ForbiddenError("You cannot request your own listing")
 
-    request_type = data.get("request_type") or "purchase"
     allowed = REQUEST_TYPE_FOR_LISTING.get(listing.listing_type or "sale", set())
     if request_type not in allowed:
         raise AppError(f"A {listing.listing_type} listing only accepts {', '.join(sorted(allowed))} requests")
@@ -1140,7 +1174,12 @@ def create_request(db: Session, school_id: int, current_user, data: dict) -> dic
     if request_type == "exchange":
         if exchange_listing_id is None:
             raise AppError("Select one of your listings to exchange")
-        _exchange_offer_listing(db, school_id, current_user, parent, exchange_listing_id)
+        # Re-check the offered row from under the shared lock: the seller may
+        # have reserved it while this create waited for the target lock.
+        _exchange_offer_listing(
+            db, school_id, current_user, parent, exchange_listing_id,
+            locked_listing=locked_listings.get(offered_id),
+        )
     else:
         # Only exchange proposals may carry an offered listing. Drop a stray id
         # on other request types so it can never expose a draft title during

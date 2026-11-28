@@ -56,6 +56,13 @@ def png_bytes(width: int = 2, height: int = 2) -> bytes:
 def mp4_bytes() -> bytes:
     """Minimal ISO-BMFF header accepted by the upload content check."""
     return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+
+
+def mov_without_ftyp() -> bytes:
+    """Minimal QuickTime movie that starts with mdat instead of ftyp."""
+    return b"\x00\x00\x00\x20mdat" + b"\x00" * 24
+
+
 ROUTER_SOURCE = ROOT / "services" / "media_service" / "router.py"
 
 # The full metadata includes Postgres-only JSONB columns (website_builder_sites) that
@@ -356,6 +363,19 @@ class MediaStorageTests(unittest.TestCase):
         # "webm" as a substring of an unrelated element is not a DocType.
         with self.assertRaises(ValueError):
             validate_media_content(b"\x1a\x45\xdf\xa3\x8b\x42\x86\x88not_webm", "video/webm")
+
+    def test_quicktime_allows_mov_without_ftyp_but_rejects_unrelated_bytes(self):
+        validate_media_content(mov_without_ftyp(), "video/quicktime")
+        # A branded MOV still goes through the strict ISO-BMFF ftyp check.
+        validate_media_content(
+            b"\x00\x00\x00\x18ftypqt  \x00\x00\x00\x00qt  isom", "video/quicktime"
+        )
+        for payload in (b"just a text file", b"\x00\x00\x00\x10junkabcd\x00\x00\x00\x00"):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                validate_media_content(payload, "video/quicktime")
+        # MP4 remains strict: a bare moov/mdat header is not an MP4.
+        with self.assertRaises(ValueError):
+            validate_media_content(mov_without_ftyp(), "video/mp4")
 
     def test_save_media_stores_video_and_image(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -732,6 +752,57 @@ class MediaRouterHandlerTests(unittest.TestCase):
                                       current_user=CurrentUser(user_id=3, role="parent", school_id=1))
         self.assertEqual([m.media_id for m in rows], [2])
 
+    def test_parent_list_hides_hidden_album_items_but_staff_sees_them(self):
+        hidden_album = GalleryAlbum(
+            school_id=1, title="Private rehearsal",
+            visibility="private", publication_status="draft",
+        )
+        visible_album = GalleryAlbum(
+            school_id=1, title="Published album",
+            visibility="parents", publication_status="published",
+        )
+        self.session.add_all([hidden_album, visible_album])
+        self.session.commit()
+        self.session.add_all(
+            [
+                Media(
+                    media_id=20, school_id=1, title="Hidden album item",
+                    posted_by="X", file_url="/api/v1/media/files/hidden.png",
+                    media_kind="image", album_id=hidden_album.album_id,
+                ),
+                Media(
+                    media_id=21, school_id=1, title="Visible album item",
+                    posted_by="X", file_url="/api/v1/media/files/visible.png",
+                    media_kind="image", album_id=visible_album.album_id,
+                ),
+            ]
+        )
+        self.session.commit()
+
+        parent_ids = {
+            m.media_id
+            for m in self.router.list_media(
+                class_id=None, db=self.session, school_id=1,
+                current_user=CurrentUser(user_id=3, role="parent", school_id=1),
+            )
+        }
+        self.assertNotIn(20, parent_ids)
+        self.assertIn(21, parent_ids)
+
+        for role, user_id in (("teacher", 7), ("admin", 4), ("staff", 9)):
+            with self.subTest(role=role):
+                staff_ids = {
+                    m.media_id
+                    for m in self.router.list_media(
+                        class_id=None, db=self.session, school_id=1,
+                        current_user=CurrentUser(
+                            user_id=user_id, role=role, school_id=1
+                        ),
+                    )
+                }
+                self.assertIn(20, staff_ids)
+                self.assertIn(21, staff_ids)
+
     def test_delete_handler_soft_deletes_and_second_delete_404s(self):
         admin = _admin()
         removed = self.router.delete_media(media_id=1, db=self.session, school_id=1, current_user=admin)
@@ -824,6 +895,23 @@ class MediaRouterHandlerTests(unittest.TestCase):
                         set_class_id=False, file=FakeUpload(b"%PDF", "application/pdf"),
                         db=self.session, school_id=1, current_user=_teacher(7),
                     ))
+
+    def test_update_rejects_oversize_replacement_before_validation_or_save(self):
+        original = self.session.query(Media).filter(Media.media_id == 2).one()
+        original_url = original.file_url
+        with patch.object(self.router, "validate_media_content") as validate, \
+                patch.object(self.router, "save_media") as save:
+            with self.assertRaisesRegex(AppError, "5 MB"):
+                asyncio.run(self.router.update_media(
+                    media_id=2, title=None, class_id=None, set_class_id=False,
+                    file=FakeUpload(
+                        b"\x00" * (settings.UPLOAD_MAX_BYTES + 1), "image/png"
+                    ),
+                    db=self.session, school_id=1, current_user=_teacher(7),
+                ))
+            validate.assert_not_called()
+            save.assert_not_called()
+        self.assertEqual(self.session.get(Media, 2).file_url, original_url)
 
     def test_multipart_text_limits_are_checked_before_any_file_write(self):
         user = _teacher(7)
@@ -1041,6 +1129,36 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 )
                 self.assertEqual(response.media_type, "image/png")
                 self.assertTrue(Path(response.path).is_file())
+
+    def test_nested_key_cannot_fall_back_to_foreign_flat_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                flat_dir = Path(tmp).parent / "images"
+                flat_dir.mkdir(parents=True, exist_ok=True)
+                flat_file = flat_dir / "nested_flat_collision.png"
+                flat_file.write_bytes(png_bytes())
+
+                nested_key = f"1-test-school/images/{flat_file.name}"
+                category_key = f"images/{flat_file.name}"
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                media.file_url = f"/api/v1/media/files/{nested_key}"
+                media.media_kind = "image"
+                other = self.session.query(Media).filter(Media.media_id == 1).one()
+                other.file_url = f"/api/v1/media/files/{category_key}"
+                self.session.commit()
+
+                for key in (nested_key, category_key):
+                    with self.subTest(key=key), self.assertRaises(NotFoundError):
+                        self.router.serve_nested_media_file(key, db=self.session)
+
+                # Cleanup follows the same rule: replacing the nested item must
+                # not unlink a flat file that only shares its basename.
+                asyncio.run(self.router.update_media(
+                    media_id=2, title=None, class_id=None, set_class_id=False,
+                    file=FakeUpload(mp4_bytes(), "video/mp4"),
+                    db=self.session, school_id=1, current_user=_teacher(7),
+                ))
+                self.assertTrue(flat_file.is_file())
 
     def test_nested_file_paths_are_validated(self):
         with tempfile.TemporaryDirectory() as tmp:

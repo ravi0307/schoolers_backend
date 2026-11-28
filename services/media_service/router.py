@@ -287,7 +287,12 @@ def list_media(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin", "staff")),
 ):
-    return repo.list_media(db, school_id, class_id)
+    return repo.list_media(
+        db,
+        school_id,
+        class_id,
+        parent_visible_only=current_user.role == "parent",
+    )
 
 
 @router.get("/files/{filename}")
@@ -352,6 +357,7 @@ def _resolve_media_path(
     category: str,
     school_name: str | None = None,
     nested_school_dir: str | None = None,
+    nested: bool = False,
 ) -> Path:
     """Find a file without depending on the school's *current* name.
 
@@ -388,6 +394,11 @@ def _resolve_media_path(
     for candidate in dict.fromkeys(candidates):
         if candidate.is_file():
             return candidate
+    if nested:
+        # A nested key names a school-scoped path. Falling back to the shared
+        # flat directory would let it resolve a same-basename file owned by
+        # another school.
+        raise NotFoundError("File not found")
     # Old flat uploads live outside the per-school tree. resolve_upload_path
     # keeps that legacy lookup in one place and validates the basename again.
     try:
@@ -420,6 +431,7 @@ def _delete_media_key(
             resolved_category,
             school_name=school_name,
             nested_school_dir=parts[0] if len(parts) == 3 else None,
+            nested=len(parts) > 1,
         )
     except (NotFoundError, FileNotFoundError):
         return False
@@ -459,6 +471,7 @@ def _serve_media_file(file_path, expires, token, db):
         category,
         school_name=school.name if school else None,
         nested_school_dir=parts[0] if len(parts) == 3 else None,
+        nested=len(parts) > 1,
     )
     return _file_response(path, basename)
 
@@ -508,6 +521,9 @@ async def update_media(
     if file is not None and file.filename:
         content_type = file.content_type or ""
         data = await file.read()
+        # Match upload: reject oversized bytes before decoding or storing them.
+        if len(data) > settings.UPLOAD_MAX_BYTES:
+            raise AppError("Media file must be 5 MB or smaller")
         school_name = _get_school_name(db, school_id)
         try:
             validate_media_content(data, content_type)
@@ -790,6 +806,7 @@ def parent_gallery_media_download(
             category,
             school_name=school.name if school else None,
             nested_school_dir=parts[0] if len(parts) == 3 else None,
+            nested=len(parts) > 1,
         )
     except NotFoundError:
         raise NotFoundError("Media file is unavailable") from None

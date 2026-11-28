@@ -30,7 +30,8 @@ from common.models import (
 )
 import services.barter_service.repository as repo
 from services.barter_service.schemas import (
-    BarterCreate, BarterUpdate, _parse_price_amount, normalize_legacy_create_payload,
+    BarterCreate, BarterUpdate, CounterUpdate, RequestCreate,
+    _parse_price_amount, normalize_legacy_create_payload,
     normalize_legacy_update_payload,
 )
 from services.barter_service.uploads import declared_upload_size, read_upload_limited
@@ -1849,6 +1850,79 @@ class BarterTests(unittest.TestCase):
         row = self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one()
         self.assertIsNone(row.counter_price)
         self.assertEqual(row.status, "pending")
+
+    # ------------------------------------------------------------------
+    # CodeRabbit review regressions (seventh round)
+    # ------------------------------------------------------------------
+    def test_create_rejects_blank_normalized_exchange_terms(self):
+        active = dict(listing_type="exchange", price_amount=None)
+        for terms in (
+            {"exchange_item": "   "},
+            {"exchange_preferences": "   "},
+            {"exchange_item": "  ", "exchange_preferences": "  "},
+        ):
+            with self.assertRaisesRegex(AppError, "exchange listing needs"):
+                repo.create_listing(
+                    self.db, SCHOOL_A, self.parent_a, self._payload(**active, **terms)
+                )
+        published = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a,
+            self._payload(**active, exchange_preferences="  Any book  "),
+        )
+        self.assertEqual(published["exchange_preferences"], "Any book")
+        draft = repo.create_listing(
+            self.db, SCHOOL_A, self.parent_a, self._payload(**active, status="draft")
+        )
+        self.assertEqual(draft["status"], "draft")
+        self.assertIsNone(draft["exchange_item"])
+
+    def test_exchange_create_locks_both_listings_in_id_order(self):
+        self._listing(1, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        target = self._listing(2, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        locked = []
+        original = repo._locked_listing_row
+
+        def record_lock(db, school_id, listing_id, **kwargs):
+            locked.append(listing_id)
+            return original(db, school_id, listing_id, **kwargs)
+
+        with patch.object(repo, "_locked_listing_row", side_effect=record_lock):
+            repo.create_request(
+                self.db, SCHOOL_A, self.parent_b,
+                {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": 1},
+            )
+        self.assertEqual(locked, [1, 2])
+
+    def test_exchange_create_rechecks_offered_listing_under_lock(self):
+        self._listing(1, listing_type="exchange", seller=11, seller_name="Parent B", price_amount=None)
+        target = self._listing(2, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)
+        original = repo._locked_listing_row
+
+        def reserve_during_lock(db, school_id, listing_id, **kwargs):
+            row = original(db, school_id, listing_id, **kwargs)
+            if listing_id == 1:
+                row.status = "reserved"
+                row.is_active = False
+            return row
+
+        with patch.object(repo, "_locked_listing_row", side_effect=reserve_during_lock):
+            with self.assertRaisesRegex(ConflictError, "offered listing"):
+                repo.create_request(
+                    self.db, SCHOOL_A, self.parent_b,
+                    {"listing_id": target.listing_id, "request_type": "exchange", "exchange_listing_id": 1},
+                )
+
+    def test_request_prices_reject_booleans_and_lossy_decimals(self):
+        with self.assertRaises(ValidationError):
+            RequestCreate(listing_id=1, offered_price=True)
+        with self.assertRaises(ValidationError):
+            RequestCreate(listing_id=1, offered_price="1.00000000000000001")
+        self.assertEqual(RequestCreate(listing_id=1, offered_price=0).offered_price, 0.0)
+        with self.assertRaises(ValidationError):
+            CounterUpdate(counter_price=True)
+        with self.assertRaises(ValidationError):
+            CounterUpdate(counter_price="1.00000000000000001")
+        self.assertEqual(CounterUpdate(counter_price=0.01).counter_price, 0.01)
 
 
 if __name__ == "__main__":

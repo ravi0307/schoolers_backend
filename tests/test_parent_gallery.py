@@ -508,6 +508,27 @@ class ParentGalleryTests(unittest.TestCase):
         self.assertEqual(activities.items[0].album.album_id, 1)
         self.assertEqual(activities.items[0].event_date, date(2026, 2, 14))
 
+    def test_activities_survive_album_hidden_after_media_page_is_read(self):
+        """A racing album hide must not fail the whole activity page."""
+        real_lookup = self.router.repo.parent_album_row
+
+        def hide_then_lookup(db, school_id, album_id):
+            album = db.query(GalleryAlbum).filter(
+                GalleryAlbum.album_id == album_id
+            ).one()
+            album.publication_status = "draft"
+            db.commit()
+            return real_lookup(db, school_id, album_id)
+
+        with patch.object(
+            self.router.repo, "parent_album_row", side_effect=hide_then_lookup
+        ):
+            activities = self.router.parent_child_activities(
+                student_id=51, db=self.db, school_id=1, current_user=parent_user()
+            )
+        self.assertEqual([item.media.media_id for item in activities.items], [1])
+        self.assertIsNone(activities.items[0].album)
+
     # -- Downloads and reports -------------------------------------------
 
     def test_download_respects_permission_and_hides_storage_paths(self):
@@ -591,6 +612,28 @@ class ParentGalleryTests(unittest.TestCase):
                     self.router.serve_media_file(
                         "2-hilltop/images/shared.jpg", db=self.db
                     )
+
+    def test_nested_download_key_cannot_use_a_foreign_flat_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                flat_dir = Path(tmp).parent / "images"
+                flat_dir.mkdir(parents=True, exist_ok=True)
+                flat_file = flat_dir / "foreign_flat_download.png"
+                flat_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+                media = self.db.query(Media).filter(Media.media_id == 1).one()
+                nested_key = f"1-riverside-school/images/{flat_file.name}"
+                media.file_url = f"/api/v1/media/files/{nested_key}"
+                self.db.commit()
+
+                with self.assertRaises(NotFoundError):
+                    self.router.parent_gallery_media_download(
+                        media_id=1,
+                        db=self.db,
+                        school_id=1,
+                        current_user=parent_user(),
+                    )
+                self.assertTrue(flat_file.is_file())
 
     def test_duplicate_reports_are_prevented_and_stored(self):
         payload = self.GalleryReportCreate(

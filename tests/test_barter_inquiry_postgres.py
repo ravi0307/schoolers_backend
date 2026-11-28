@@ -403,10 +403,13 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
                 ),
             ],
             lock_gate="_locked_listing_row",
+            allowed_errors=(repo.NotFoundError,),
         )
 
-        self.assertEqual(len(results), 2)
-        self.assertEqual(len(errors), 0)
+        # Whichever worker takes the listing lock first, the outcome is valid:
+        # accept commits first and the create then sees a reserved listing, or
+        # the create commits first and accept rejects its competing request.
+        self.assertEqual(len(results) + len(errors), 2)
         self.assertEqual(sum(item["status"] == "accepted" for item in results), 1)
         # Whichever call acquired the listing lock first, the accept's
         # re-probe under that lock must leave no competing live request.

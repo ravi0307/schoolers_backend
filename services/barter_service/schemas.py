@@ -348,10 +348,13 @@ class RequestCreate(BaseModel):
             raise ValueError("unknown request type")
         return value
 
-    @field_validator("offered_price")
+    @field_validator("offered_price", mode="before")
     @classmethod
     def _price(cls, value):
-        if value is not None and not _price_in_range(value):
+        # bool is an int subclass; Pydantic would silently coerce ``true`` to
+        # 1.0. Check the raw value before float narrowing so a string with more
+        # than two decimals cannot be rounded into the NUMERIC(12, 2) column.
+        if isinstance(value, bool) or (value is not None and not _price_in_range(value)):
             raise ValueError("offered price is outside the supported range")
         return value
 
@@ -360,10 +363,12 @@ class CounterUpdate(BaseModel):
     counter_price: float = Field(gt=0)
     message: str | None = None
 
-    @field_validator("counter_price")
+    @field_validator("counter_price", mode="before")
     @classmethod
     def _price(cls, value):
-        if not _price_in_range(value) or value < Decimal("0.01"):
+        if isinstance(value, bool) or not _price_in_range(value):
+            raise ValueError("counter price must be at least 0.01 and have at most two decimals")
+        if Decimal(str(value)) < Decimal("0.01"):
             raise ValueError("counter price must be at least 0.01 and have at most two decimals")
         return value
 

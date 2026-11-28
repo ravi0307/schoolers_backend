@@ -129,9 +129,9 @@ BEGIN
                AND conname = item.constraint_name
         ) THEN
             EXECUTE format(
-                'UPDATE schoolers.%I SET modified_by = NULL '
-                'WHERE modified_by IS NOT NULL AND NOT EXISTS '
-                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = modified_by)',
+                'UPDATE schoolers.%I AS g SET modified_by = NULL '
+                'WHERE g.modified_by IS NOT NULL AND NOT EXISTS '
+                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = g.modified_by)',
                 item.table_name
             );
             EXECUTE format(

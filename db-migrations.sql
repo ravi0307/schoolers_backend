@@ -989,33 +989,6 @@ CREATE TABLE IF NOT EXISTS schoolers.trip_history_backfill_markers (
     applied_at TIMESTAMP NOT NULL DEFAULT now()
 );
 
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM schoolers.trip_history_backfill_markers
-         WHERE marker = 'trip_history_snapshot_v1'
-    ) THEN
-        UPDATE schoolers.trips t
-        SET scheduled_start = (
-                SELECT rs.stop_time
-                FROM schoolers.route_stops rs
-                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
-                  AND rs.stop_time IS NOT NULL
-                ORDER BY rs.stop_order, rs.stop_id
-                LIMIT 1
-            ),
-            scheduled_end = (
-                SELECT rs.stop_time
-                FROM schoolers.route_stops rs
-                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
-                  AND rs.stop_time IS NOT NULL
-                ORDER BY rs.stop_order DESC, rs.stop_id DESC
-                LIMIT 1
-            )
-        WHERE t.scheduled_start IS NULL AND t.scheduled_end IS NULL;
-    END IF;
-END $$;
-
 ALTER TABLE schoolers.trips
     ALTER COLUMN vehicle SET NOT NULL;
 
@@ -1066,8 +1039,8 @@ ALTER TABLE schoolers.trip_students
         REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS scheduled_time VARCHAR(15);
 
--- Best-effort, one-time backfill for trips created before participation was
--- snapshotted. The trip's own route is part of every join: a later assignment
+-- Best-effort, one-time backfill for legacy trip schedule and participation
+-- snapshots. The trip's own route is part of every join: a later assignment
 -- on another route must never rewrite an older trip's snapshot. A null time
 -- stays null when no matching assignment exists.
 --
@@ -1080,6 +1053,27 @@ BEGIN
         SELECT 1 FROM schoolers.trip_history_backfill_markers
          WHERE marker = 'trip_history_snapshot_v1'
     ) THEN
+        -- Snapshot the trip schedule in the same guarded block as
+        -- participation, so the marker cannot commit without either backfill.
+        UPDATE schoolers.trips t
+        SET scheduled_start = (
+                SELECT rs.stop_time
+                FROM schoolers.route_stops rs
+                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+                  AND rs.stop_time IS NOT NULL
+                ORDER BY rs.stop_order, rs.stop_id
+                LIMIT 1
+            ),
+            scheduled_end = (
+                SELECT rs.stop_time
+                FROM schoolers.route_stops rs
+                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+                  AND rs.stop_time IS NOT NULL
+                ORDER BY rs.stop_order DESC, rs.stop_id DESC
+                LIMIT 1
+            )
+        WHERE t.scheduled_start IS NULL AND t.scheduled_end IS NULL;
+
         UPDATE schoolers.trip_students ts
         SET is_rider = COALESCE((
                 SELECT CASE
@@ -1167,6 +1161,28 @@ CREATE INDEX IF NOT EXISTS trip_stop_progress_trip_idx
 ALTER TABLE schoolers.trip_stop_progress
     ADD COLUMN IF NOT EXISTS stop_name VARCHAR(120),
     ADD COLUMN IF NOT EXISTS stop_order INTEGER;
+
+-- The live progress table is normally created by the route-journey migration.
+-- Define it here too so a fresh install that runs only this consolidated file
+-- can execute the copy below; IF NOT EXISTS preserves an existing table and
+-- its live rows.
+CREATE TABLE IF NOT EXISTS schoolers.route_stop_progress (
+    progress_id        SERIAL PRIMARY KEY,
+    route_id           INTEGER NOT NULL REFERENCES schoolers.routes(route_id) ON DELETE CASCADE,
+    stop_id            INTEGER NOT NULL REFERENCES schoolers.route_stops(stop_id) ON DELETE CASCADE,
+    trip_id            INTEGER REFERENCES schoolers.trips(trip_id) ON DELETE SET NULL,
+    arrived_at         TIMESTAMP,
+    pickup_completed_at TIMESTAMP,
+    drop_completed_at   TIMESTAMP,
+    is_completed       BOOLEAN NOT NULL DEFAULT false,
+    modified_by        INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at        TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT route_stop_progress_route_stop_unique
+        UNIQUE (route_id, stop_id)
+);
+
+CREATE INDEX IF NOT EXISTS route_stop_progress_route_idx
+    ON schoolers.route_stop_progress (route_id);
 
 -- Completed trips recorded before this table existed still have their live
 -- progress rows. Copy them once, keyed by (trip_id, stop_id), without touching
@@ -1954,9 +1970,9 @@ BEGIN
                AND conname = item.constraint_name
         ) THEN
             EXECUTE format(
-                'UPDATE schoolers.%I SET modified_by = NULL '
-                'WHERE modified_by IS NOT NULL AND NOT EXISTS '
-                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = modified_by)',
+                'UPDATE schoolers.%I AS g SET modified_by = NULL '
+                'WHERE g.modified_by IS NOT NULL AND NOT EXISTS '
+                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = g.modified_by)',
                 item.table_name
             );
             EXECUTE format(
