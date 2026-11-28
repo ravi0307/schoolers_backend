@@ -23,7 +23,10 @@ from common.models import (
     StaffAttendance, StaffSalary, Student, StudentFee, Subject, LeaveRequest,
     TimetableEntry,
 )
-from services.communication_service.repository import _teacher_visible_filter
+from services.communication_service.repository import (
+    _published_filter,
+    _teacher_visible_filter,
+)
 
 
 # ---- Shared helpers --------------------------------------------------------
@@ -2146,7 +2149,10 @@ def _pending_attendance(
                 continue
             marked = (
                 db.query(func.count(Attendance.attendance_id))
-                .filter(Attendance.session_id == session.session_id)
+                .filter(
+                    Attendance.session_id == session.session_id,
+                    Attendance.status.in_(("Present", "Absent")),
+                )
                 .scalar()
             ) or 0
             items.append({
@@ -2643,6 +2649,7 @@ def _recent_broadcasts(db: Session, school_id: int, staff_id: int) -> list[dict]
         .filter(
             Broadcast.school_id == school_id,
             Broadcast.is_active.is_(True),
+            _published_filter(),
             _teacher_visible_filter(db, staff_id),
         )
         .order_by(Broadcast.created_at.desc(), Broadcast.broadcast_id.desc())

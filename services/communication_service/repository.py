@@ -243,11 +243,14 @@ def _parent_visible_filter(db: Session, school_id: int, parent_id: int):
 
 
 def _teacher_visible_filter(db: Session, teacher_id: int):
-    """Broadcasts a teacher may see: school-wide, the classes they teach,
-    and the transport routes carrying students from those classes."""
+    """Broadcasts a teacher may see: school-wide, the classes they currently
+    teach, and the transport routes carrying students from those classes."""
     taught_class_ids = (
         db.query(TeacherClassSubject.class_id)
-        .filter(TeacherClassSubject.staff_id == teacher_id)
+        .filter(
+            TeacherClassSubject.staff_id == teacher_id,
+            TeacherClassSubject.is_active.is_(True),
+        )
     )
     scoped_classes = (
         db.query(SchoolClass.class_id)

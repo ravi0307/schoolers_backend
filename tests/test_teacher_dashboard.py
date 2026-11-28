@@ -28,6 +28,7 @@ from common.models import (
     ExaminationType, GradeScale, Holiday, LeaveRequest, Mark, Period, School,
     SchoolClass, Staff, Student, Subject, TeacherClassSubject, TimetableEntry,
 )
+import services.communication_service.repository as comm_repo
 import services.reports_service.repository as reports_repo
 
 TABLES = [
@@ -282,6 +283,33 @@ class TeacherDashboardTests(unittest.TestCase):
             for row in snap["pending_attendance"]["items"]
         }
         self.assertEqual(pairs, {(2, 3)})
+
+    def test_draft_progress_counts_only_completed_attendance_choices(self):
+        session = AttendanceSession(
+            school_id=1, class_id=1, subject_id=3,
+            attendance_date=self.today, scope_key="subject:3",
+            responsible_staff_id=7, workflow_status="draft",
+        )
+        self.db.add(session)
+        self.db.flush()
+        self.db.add_all([
+            Attendance(student_id=1, class_id=1, date=self.today,
+                       status="Present", workflow_status="draft",
+                       marked_by=7, session_id=session.session_id),
+            Attendance(student_id=2, class_id=1, date=self.today,
+                       status="Unmarked", workflow_status="draft",
+                       marked_by=7, session_id=session.session_id),
+        ])
+        self.db.commit()
+        snap = self._load()
+        item = next(
+            row for row in snap["pending_attendance"]["items"]
+            if row["class_id"] == 1 and row["subject_id"] == 3
+        )
+        self.assertEqual(item["workflow_status"], "draft")
+        self.assertEqual(item["marked"], 1)
+        self.assertEqual(item["total"], 2)
+        self.assertEqual(item["missing"], 1)
 
     def test_today_counts_use_active_roster_and_distinct_students_on_leave(self):
         self.db.add_all([
@@ -622,6 +650,76 @@ class TeacherDashboardTests(unittest.TestCase):
         self.assertEqual(messages, {"School reopening", "Class 8-A picnic"})
         model = self.router.TeacherDashboardRead(**snap)
         self.assertEqual(len(model.recent_broadcasts), 2)
+
+    def test_recent_broadcasts_exclude_unpublished_and_expired(self):
+        self.db.add_all([
+            Broadcast(
+                school_id=1, scope="school", role_name="Admin", sender_name="Admin",
+                message="Visible notice", publication_status="published",
+                expires_at=None, created_at=datetime(2026, 11, 29, 9, 0),
+            ),
+            Broadcast(
+                school_id=1, scope="school", role_name="Admin", sender_name="Admin",
+                message="Draft notice", publication_status="draft",
+                created_at=datetime(2026, 11, 29, 10, 0),
+            ),
+            Broadcast(
+                school_id=1, scope="school", role_name="Admin", sender_name="Admin",
+                message="Expired notice", publication_status="published",
+                expires_at=datetime(2026, 11, 1, 9, 0),
+                created_at=datetime(2026, 11, 29, 11, 0),
+            ),
+            Broadcast(
+                school_id=1, scope="school", role_name="Admin", sender_name="Admin",
+                message="Archived notice", publication_status="archived",
+                created_at=datetime(2026, 11, 29, 12, 0),
+            ),
+        ])
+        self.db.commit()
+        with patch.object(comm_repo, "_now", return_value=datetime(2026, 11, 30, 8, 0)):
+            snap = self._load()
+        self.assertEqual(
+            {row["message"] for row in snap["recent_broadcasts"]},
+            {"Visible notice"},
+        )
+
+    def test_recent_broadcasts_ignore_inactive_teaching_assignments(self):
+        self.db.add(SchoolClass(class_id=3, school_id=1, name="8-C"))
+        self.db.flush()
+        self.db.add_all([
+            Broadcast(
+                school_id=1, scope="school", role_name="Admin", sender_name="Admin",
+                message="School note", publication_status="published",
+                created_at=datetime(2026, 11, 29, 9, 0),
+            ),
+            Broadcast(
+                school_id=1, class_id=1, scope="class", role_name="Admin",
+                sender_name="Admin", message="8-A note", publication_status="published",
+                created_at=datetime(2026, 11, 29, 10, 0),
+            ),
+            Broadcast(
+                school_id=1, class_id=2, scope="class", role_name="Admin",
+                sender_name="Admin", message="8-B note", publication_status="published",
+                created_at=datetime(2026, 11, 29, 11, 0),
+            ),
+            Broadcast(
+                school_id=1, class_id=3, scope="class", role_name="Admin",
+                sender_name="Admin", message="8-C note", publication_status="published",
+                created_at=datetime(2026, 11, 29, 12, 0),
+            ),
+        ])
+        assignment = (
+            self.db.query(TeacherClassSubject)
+            .filter_by(staff_id=7, class_id=2, subject_id=3)
+            .one()
+        )
+        assignment.is_active = False
+        self.db.commit()
+        snap = self._load()
+        self.assertEqual(
+            {row["message"] for row in snap["recent_broadcasts"]},
+            {"School note", "8-A note"},
+        )
 
 
 if __name__ == "__main__":
