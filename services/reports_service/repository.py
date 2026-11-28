@@ -17,11 +17,13 @@ from sqlalchemy.orm import Session
 
 from common import teacher_scope
 from common.models import (
-    AcademicEvent, AcademicYear, Attendance, AttendanceSession, Examination,
-    ExaminationSession, ExaminationType, GradeLevel, Holiday, Mark, Parent,
-    ParentStudent, Period, Route, School, SchoolClass, Staff, StaffAttendance,
-    StaffSalary, Student, StudentFee, Subject, LeaveRequest, TimetableEntry,
+    AcademicEvent, AcademicYear, Attendance, AttendanceSession, Broadcast,
+    Examination, ExaminationSession, ExaminationType, GradeLevel, Holiday, Mark,
+    Parent, ParentStudent, Period, Route, School, SchoolClass, Staff,
+    StaffAttendance, StaffSalary, Student, StudentFee, Subject, LeaveRequest,
+    TimetableEntry,
 )
+from services.communication_service.repository import _teacher_visible_filter
 
 
 # ---- Shared helpers --------------------------------------------------------
@@ -1932,6 +1934,28 @@ def _attendance_percent(present: int, marked: int) -> float | None:
     return round(present * 100.0 / marked, 1) if marked else None
 
 
+def _mark_percent_expression():
+    """Normalize a mark to a percentage using its captured maximum.
+
+    Legacy rows have no ``max_marks`` and are already out of 100. Session rows
+    keep the maximum that was captured at publish time, so 30/50 is 60% rather
+    than being reported as 30%.
+    """
+    return case(
+        (Mark.max_marks.isnot(None), Mark.score * 100.0 / Mark.max_marks),
+        else_=Mark.score,
+    )
+
+
+def _holiday_for_date(db: Session, school_id: int, day: date):
+    return (
+        db.query(Holiday)
+        .filter(Holiday.school_id == school_id, Holiday.holiday_date == day)
+        .order_by(Holiday.holiday_id)
+        .first()
+    )
+
+
 def _subject_map(db: Session, school_id: int, subject_ids: set[int]) -> dict[int, str]:
     if not subject_ids:
         return {}
@@ -1971,9 +1995,16 @@ def _attendance_today(db: Session, class_ids: set[int], today: date) -> dict[int
     if not class_ids:
         return result
     rows = (
-        db.query(Attendance.class_id, Attendance.status, func.count())
-        .filter(Attendance.class_id.in_(class_ids), Attendance.date == today)
-        .group_by(Attendance.class_id, Attendance.status)
+        db.query(Student.class_id, Attendance.status, func.count(Attendance.attendance_id))
+        .join(Student, Student.student_id == Attendance.student_id)
+        .filter(
+            Attendance.class_id.in_(class_ids),
+            Student.class_id.in_(class_ids),
+            Student.class_id == Attendance.class_id,
+            Student.is_active.is_(True),
+            Attendance.date == today,
+        )
+        .group_by(Student.class_id, Attendance.status)
         .all()
     )
     for class_id, status, count in rows:
@@ -1994,10 +2025,12 @@ def _approved_leave_today(db: Session, class_ids: set[int], today: date) -> dict
     if not class_ids:
         return {}
     rows = (
-        db.query(Student.class_id, func.count(LeaveRequest.leave_id))
+        db.query(Student.class_id, func.count(distinct(Student.student_id)))
+        .select_from(LeaveRequest)
         .join(Student, Student.student_id == LeaveRequest.student_id)
         .filter(
             Student.class_id.in_(class_ids),
+            Student.is_active.is_(True),
             LeaveRequest.status == "Approved",
             LeaveRequest.from_date <= today,
             LeaveRequest.to_date >= today,
@@ -2017,12 +2050,7 @@ def _timetable_today(
     today: date,
 ) -> dict:
     day_of_week = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[today.weekday()]
-    holiday = (
-        db.query(Holiday)
-        .filter(Holiday.school_id == school_id, Holiday.holiday_date == today)
-        .order_by(Holiday.holiday_id)
-        .first()
-    )
+    holiday = _holiday_for_date(db, school_id, today)
     entries: list[TimetableEntry] = []
     if class_ids:
         query = db.query(TimetableEntry).filter(
@@ -2055,6 +2083,7 @@ def _timetable_today(
         is_current = bool(start and end and start <= now <= end)
         is_upcoming = bool(start and start > now)
         rows.append({
+            "date": today,
             "entry_id": entry.entry_id,
             "period_id": entry.period_id,
             "period_no": period.period_no if period is not None else None,
@@ -2108,6 +2137,11 @@ def _pending_attendance(
         )
         total = student_counts.get(class_id, 0)
         if session is not None:
+            # The attendance service refuses to open a draft owned by another
+            # teacher. Mirror that rule here so one teacher's dashboard cannot
+            # disclose a colleague's draft sheet id and counts.
+            if session.responsible_staff_id not in (None, staff_id):
+                continue
             if session.workflow_status != "draft":
                 continue
             marked = (
@@ -2192,12 +2226,24 @@ def _pending_marks(
             .all()
         )
         total = student_counts.get(class_id, 0)
+        session_ids = [session.session_id for session, _ in rows]
+        entered_by_session = {}
+        if session_ids:
+            # One aggregate per class/subject keeps the denominator and the
+            # numerator on the same active roster, without a query per session.
+            entered_by_session = dict(
+                db.query(Mark.examination_session_id, func.count(Mark.mark_id))
+                .join(Student, Student.student_id == Mark.student_id)
+                .filter(
+                    Mark.examination_session_id.in_(session_ids),
+                    Student.class_id == class_id,
+                    Student.is_active.is_(True),
+                )
+                .group_by(Mark.examination_session_id)
+                .all()
+            )
         for session, exam in rows:
-            entered = (
-                db.query(func.count(Mark.mark_id))
-                .filter(Mark.examination_session_id == session.session_id)
-                .scalar()
-            ) or 0
+            entered = entered_by_session.get(session.session_id, 0)
             missing = max(total - entered, 0)
             if missing <= 0:
                 continue
@@ -2242,13 +2288,17 @@ def _attendance_trend(db: Session, class_id: int, today: date) -> list[dict]:
 
 
 def _subject_performance(
-    db: Session, class_id: int, total: int, subject_id: int | None = None
+    db: Session,
+    class_id: int,
+    total: int,
+    subject_id: int | None = None,
+    examinations_enabled: bool = True,
 ) -> list[dict]:
     query = (
         db.query(
             Mark.subject_id,
             Subject.name,
-            func.avg(Mark.score),
+            func.avg(_mark_percent_expression()),
             func.count(Mark.mark_id),
         )
         .join(Student, Student.student_id == Mark.student_id)
@@ -2259,6 +2309,8 @@ def _subject_performance(
             Mark.score.isnot(None),
         )
     )
+    if not examinations_enabled:
+        query = query.filter(Mark.examination_session_id.is_(None))
     if subject_id is not None:
         query = query.filter(Mark.subject_id == subject_id)
     rows = query.group_by(Mark.subject_id, Subject.name).order_by(Subject.name).all()
@@ -2298,7 +2350,9 @@ def _repeated_absences(db: Session, class_id: int, today: date) -> list[dict]:
     ]
 
 
-def _attention_students(db: Session, class_id: int, today: date) -> list[dict]:
+def _attention_students(
+    db: Session, class_id: int, today: date, examinations_enabled: bool = True
+) -> list[dict]:
     start = today - timedelta(days=_TEACHER_ATTENDANCE_LOOKBACK_DAYS)
     attendance_rows = (
         db.query(
@@ -2318,23 +2372,36 @@ def _attention_students(db: Session, class_id: int, today: date) -> list[dict]:
         .group_by(Student.student_id, Student.name)
         .all()
     )
-    marks = dict(
-        db.query(Mark.student_id, func.avg(Mark.score))
+    marks_query = (
+        db.query(Mark.student_id, Student.name, func.avg(_mark_percent_expression()))
         .join(Student, Student.student_id == Mark.student_id)
         .filter(
             Student.class_id == class_id,
             Student.is_active.is_(True),
             Mark.score.isnot(None),
         )
-        .group_by(Mark.student_id)
-        .all()
     )
-    results = []
+    if not examinations_enabled:
+        marks_query = marks_query.filter(Mark.examination_session_id.is_(None))
+    mark_rows = marks_query.group_by(Mark.student_id, Student.name).all()
+
+    attendance_by_student = {}
+    student_names = {}
     for student_id, name, marked, absent in attendance_rows:
-        marked = int(marked or 0)
-        absent = int(absent or 0)
-        present = max(marked - absent, 0)
-        percent = _attendance_percent(present, marked)
+        student_names[student_id] = name
+        attendance_by_student[student_id] = (int(marked or 0), int(absent or 0))
+    marks = {}
+    for student_id, name, average in mark_rows:
+        student_names.setdefault(student_id, name)
+        marks[student_id] = average
+
+    results = []
+    # A student can qualify on marks alone, so evaluate the union of both
+    # populations instead of only students with recent attendance rows.
+    for student_id in set(attendance_by_student) | set(marks):
+        marked_count, absent_count = attendance_by_student.get(student_id, (0, 0))
+        present = max(marked_count - absent_count, 0)
+        percent = _attendance_percent(present, marked_count)
         average = marks.get(student_id)
         reasons = []
         if percent is not None and percent < _TEACHER_ATTENTION_ATTENDANCE_THRESHOLD:
@@ -2344,7 +2411,7 @@ def _attention_students(db: Session, class_id: int, today: date) -> list[dict]:
         if reasons:
             results.append({
                 "student_id": student_id,
-                "student_name": name,
+                "student_name": student_names[student_id],
                 "reason": " · ".join(reasons),
                 "_sort": percent if percent is not None else 100,
             })
@@ -2386,8 +2453,11 @@ def _next_period(
     for offset in range(7):
         day = today + timedelta(days=offset)
         day_of_week = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[day.weekday()]
+        is_holiday = _holiday_for_date(db, school_id, day) is not None
         for entry in entries:
             if entry.day_of_week != day_of_week:
+                continue
+            if is_holiday and not entry.is_holiday_override:
                 continue
             period = periods.get(entry.period_id)
             start = entry.period_start_time
@@ -2405,6 +2475,7 @@ def _next_period(
         return None
     day, _, entry, period, start, end = best
     return {
+        "date": day,
         "entry_id": entry.entry_id,
         "period_id": entry.period_id,
         "period_no": period.period_no if period is not None else None,
@@ -2525,18 +2596,20 @@ def _upcoming_activities(
             "venue": None,
             "status": None,
         })
-    events = (
-        db.query(AcademicEvent)
-        .filter(
-            AcademicEvent.school_id == school_id,
-            AcademicEvent.is_active.is_(True),
-            AcademicEvent.end_date >= today,
-        )
-        .order_by(AcademicEvent.start_date, AcademicEvent.title)
-        .limit(10)
-        .all()
+    events_query = db.query(AcademicEvent).filter(
+        AcademicEvent.school_id == school_id,
+        AcademicEvent.is_active.is_(True),
+        AcademicEvent.end_date >= today,
     )
-    for event in events:
+    if not examinations_enabled:
+        events_query = events_query.filter(
+            AcademicEvent.event_type.notin_(("exam_period", "result_date"))
+        )
+    events_query = events_query.order_by(AcademicEvent.start_date, AcademicEvent.title)
+    matched_events = 0
+    # Read ordered batches instead of limiting the SQL result first: events for
+    # other classes must not consume this teacher's ten-event allowance.
+    for event in events_query.yield_per(50):
         applicable_classes = set(event.applicable_class_ids or [])
         applicable_subjects = set(event.subject_ids or [])
         if applicable_classes and not (applicable_classes & class_ids):
@@ -2555,8 +2628,41 @@ def _upcoming_activities(
             "venue": None,
             "status": None,
         })
+        matched_events += 1
+        if matched_events >= 10:
+            break
     activities.sort(key=lambda row: (row["date"], row["activity_type"], row["title"]))
     return activities[:12]
+
+
+def _recent_broadcasts(db: Session, school_id: int, staff_id: int) -> list[dict]:
+    """Broadcasts visible to this teacher, using the communication service's
+    own teacher visibility rule (school, taught classes and their routes)."""
+    rows = (
+        db.query(Broadcast)
+        .filter(
+            Broadcast.school_id == school_id,
+            Broadcast.is_active.is_(True),
+            _teacher_visible_filter(db, staff_id),
+        )
+        .order_by(Broadcast.created_at.desc(), Broadcast.broadcast_id.desc())
+        .limit(4)
+        .all()
+    )
+    return [
+        {
+            "broadcast_id": row.broadcast_id,
+            "title": row.title or (row.message.splitlines() or ["Broadcast"])[0][:200],
+            "message": row.message,
+            "category": row.category,
+            "priority": row.priority,
+            "sender_name": row.sender_name or row.role_name,
+            "scope": row.scope,
+            "published_at": row.published_at,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
 
 
 def teacher_dashboard(
@@ -2587,6 +2693,7 @@ def teacher_dashboard(
     )
     if school is None or staff is None:
         return None
+    examinations_enabled = bool(school.examinations_enabled)
 
     snapshot = teacher_scope.responsibilities(db, staff_id, school_id)
     class_teacher_ids = {
@@ -2636,7 +2743,7 @@ def teacher_dashboard(
     )
     pending_marks = _pending_marks(
         db, school_id, assignments, class_names, subject_names, student_counts,
-        today, bool(school.examinations_enabled),
+        today, examinations_enabled,
     )
 
     class_insights = []
@@ -2653,8 +2760,12 @@ def teacher_dashboard(
             "attendance_percent": attendance_row.get("percent"),
             "trend": _attendance_trend(db, class_id, today),
             "repeated_absences": _repeated_absences(db, class_id, today),
-            "subject_performance": _subject_performance(db, class_id, total),
-            "attention_students": _attention_students(db, class_id, today),
+            "subject_performance": _subject_performance(
+                db, class_id, total, examinations_enabled=examinations_enabled
+            ),
+            "attention_students": _attention_students(
+                db, class_id, today, examinations_enabled=examinations_enabled
+            ),
             "missing_marks": sum(
                 1 for item in pending_marks["items"] if item["class_id"] == class_id
             ),
@@ -2664,7 +2775,10 @@ def teacher_dashboard(
     for row in sorted(assignments, key=lambda item: (class_names.get(item["class_id"], ""), subject_names.get(item["subject_id"], ""))):
         class_id = row["class_id"]
         subject_id = row["subject_id"]
-        performance_rows = _subject_performance(db, class_id, student_counts.get(class_id, 0), subject_id)
+        performance_rows = _subject_performance(
+            db, class_id, student_counts.get(class_id, 0), subject_id,
+            examinations_enabled=examinations_enabled,
+        )
         subject_insights.append({
             "class_id": class_id,
             "class_name": class_names.get(class_id, f"Class #{class_id}"),
@@ -2701,6 +2815,7 @@ def teacher_dashboard(
         "leave_visibility": _leave_visibility(db, class_teacher_ids, class_names, today),
         "upcoming_activities": _upcoming_activities(
             db, school_id, assignments, class_names, subject_names,
-            class_ids, subject_ids, today, bool(school.examinations_enabled),
+            class_ids, subject_ids, today, examinations_enabled,
         ),
+        "recent_broadcasts": _recent_broadcasts(db, school_id, staff_id),
     }

@@ -1,6 +1,6 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -118,6 +118,7 @@ def school_overview(
 
 @router.get("/teachers/me/dashboard", response_model=TeacherDashboardRead)
 def teacher_dashboard(
+    response: Response,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher")),
@@ -136,6 +137,9 @@ def teacher_dashboard(
     )
     if snapshot is None:
         raise ForbiddenError("This account isn't linked to an active teacher record")
+    # Student-linked data is served from one URL for every teacher: never let
+    # a shared browser keep one teacher's snapshot for the next sign-in.
+    response.headers["Cache-Control"] = "no-store"
     return snapshot
 
 

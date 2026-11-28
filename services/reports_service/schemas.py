@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import date, datetime, time
 
 from pydantic import BaseModel
 
@@ -604,6 +604,7 @@ class TeacherDashboardClassRead(BaseModel):
 
 
 class TeacherDashboardPeriodRead(BaseModel):
+    date: date
     entry_id: int
     period_id: int
     period_no: int | None = None
@@ -743,6 +744,18 @@ class TeacherUpcomingActivityRead(BaseModel):
     status: str | None = None
 
 
+class TeacherRecentBroadcastRead(BaseModel):
+    broadcast_id: int
+    title: str
+    message: str
+    category: str | None = None
+    priority: str | None = None
+    sender_name: str | None = None
+    scope: str
+    published_at: datetime | None = None
+    created_at: datetime | None = None
+
+
 class TeacherDashboardRead(BaseModel):
     staff_id: int
     name: str
@@ -757,3 +770,4 @@ class TeacherDashboardRead(BaseModel):
     subject_insights: list[TeacherSubjectInsightRead] = []
     leave_visibility: list[TeacherLeaveVisibilityClass] = []
     upcoming_activities: list[TeacherUpcomingActivityRead] = []
+    recent_broadcasts: list[TeacherRecentBroadcastRead] = []

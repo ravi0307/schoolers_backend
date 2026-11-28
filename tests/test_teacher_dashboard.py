@@ -10,18 +10,23 @@ import importlib
 import sys
 import unittest
 from datetime import date, datetime, time, timedelta
+from unittest.mock import patch
 
+from fastapi import FastAPI, Response
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from common.dependencies import CurrentUser
+from common.database import get_db
+from common.dependencies import CurrentUser, get_current_user
+from common.exception_handlers import register_exception_handlers
 from common.exceptions import ForbiddenError
 from common.models import (
     AcademicEvent, AcademicYear, Attendance, AttendanceSession, Base,
-    ClassTeacherAssignment, Examination, ExaminationSession, ExaminationType,
-    GradeScale, Holiday,
-    LeaveRequest, Mark, Period, School, SchoolClass, Staff, Student, Subject,
-    TeacherClassSubject, TimetableEntry,
+    Broadcast, ClassTeacherAssignment, Examination, ExaminationSession,
+    ExaminationType, GradeScale, Holiday, LeaveRequest, Mark, Period, School,
+    SchoolClass, Staff, Student, Subject, TeacherClassSubject, TimetableEntry,
 )
 import services.reports_service.repository as reports_repo
 
@@ -34,7 +39,7 @@ TABLES = [
     "grade_scales", "grade_levels", "student_subjects", "marks",
     "mark_corrections", "mark_correction_requests", "teacher_notifications",
     "broadcasts", "periods", "timetable_entries", "holidays",
-    "academic_events", "leave_requests",
+    "academic_events", "leave_requests", "route_students",
 ]
 
 
@@ -54,7 +59,11 @@ def _load_reports_router():
 class TeacherDashboardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.engine = create_engine("sqlite://")
+        cls.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
 
         @event.listens_for(cls.engine, "connect")
         def _sqlite_helpers(dbapi_connection, _record):
@@ -71,9 +80,16 @@ class TeacherDashboardTests(unittest.TestCase):
         )
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False, future=True)
         cls.router = _load_reports_router()
+        cls.app = FastAPI()
+        cls.app.include_router(cls.router.router)
+        register_exception_handlers(cls.app)
+        cls.current = {"user": None}
+        cls.app.dependency_overrides[get_db] = lambda: cls._session
+        cls.app.dependency_overrides[get_current_user] = lambda: cls.current["user"]
 
     def setUp(self):
         self.db: sessionmaker = self.Session()
+        type(self)._session = self.db
         for name in reversed(TABLES):
             self.db.execute(Base.metadata.tables[name].delete())
         self.db.commit()
@@ -93,6 +109,23 @@ class TeacherDashboardTests(unittest.TestCase):
     def tearDown(self):
         self.db.rollback()
         self.db.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.dependency_overrides.clear()
+        cls.engine.dispose()
+
+    def _as(self, user):
+        type(self).current["user"] = user
+        return TestClient(self.app)
+
+    def _freeze_now(self, moment: datetime):
+        frozen = type(
+            "FrozenDatetime",
+            (datetime,),
+            {"now": classmethod(lambda cls, tz=None: moment)},
+        )
+        return patch.object(reports_repo, "datetime", frozen)
 
     def _seed(self, *, examinations_enabled=True):
         db = self.db
@@ -161,17 +194,28 @@ class TeacherDashboardTests(unittest.TestCase):
         self.assertFalse(
             next(row for row in snap["classes"] if row["class_id"] == 2)["is_class_teacher"]
         )
+        # The same guarantee must hold at the HTTP boundary: query-string ids
+        # are ignored in favour of the JWT-derived school and teacher.
+        resp = self._as(self.teacher7).get(
+            "/reports/teachers/me/dashboard",
+            params={"school_id": 2, "teacher_id": 9, "staff_id": 9, "class_id": 9},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["staff_id"], 7)
+        self.assertEqual({row["class_id"] for row in body["classes"]}, {1, 2})
+        self.assertEqual(resp.headers["cache-control"], "no-store")
 
     def test_router_refuses_unlinked_teacher(self):
         with self.assertRaises(ForbiddenError):
             self.router.teacher_dashboard(
-                db=self.db, school_id=1, current_user=self.unlinked
+                response=Response(), db=self.db, school_id=1, current_user=self.unlinked
             )
 
     def test_router_refuses_staff_who_is_not_an_active_teacher(self):
         with self.assertRaises(ForbiddenError):
             self.router.teacher_dashboard(
-                db=self.db, school_id=1, current_user=CurrentUser(
+                response=Response(), db=self.db, school_id=1, current_user=CurrentUser(
                     user_id=106, role="teacher", school_id=1, linked_person_id=404
                 )
             )
@@ -187,7 +231,7 @@ class TeacherDashboardTests(unittest.TestCase):
         for key in (
             "classes", "timetable", "pending_attendance", "pending_marks",
             "class_insights", "subject_insights", "leave_visibility",
-            "upcoming_activities",
+            "upcoming_activities", "recent_broadcasts",
         ):
             self.assertIn(key, snap)
         model = self.router.TeacherDashboardRead(**snap)
@@ -239,6 +283,80 @@ class TeacherDashboardTests(unittest.TestCase):
         }
         self.assertEqual(pairs, {(2, 3)})
 
+    def test_today_counts_use_active_roster_and_distinct_students_on_leave(self):
+        self.db.add_all([
+            Attendance(student_id=1, class_id=1, date=self.today,
+                       status="Present", workflow_status="submitted", marked_by=7),
+            Attendance(student_id=2, class_id=1, date=self.today,
+                       status="Absent", workflow_status="submitted", marked_by=7),
+            LeaveRequest(school_id=1, requester_type="student", requester_name="Riya",
+                         student_id=1, from_date=self.today, to_date=self.today,
+                         status="Approved", leave_type="Sick Leave"),
+            LeaveRequest(school_id=1, requester_type="student", requester_name="Riya",
+                         student_id=1, from_date=self.today, to_date=self.today,
+                         status="Approved", leave_type="Sick Leave"),
+        ])
+        self.db.flush()
+        student2 = self.db.query(Student).filter(Student.student_id == 2).one()
+        student2.is_active = False
+        self.db.commit()
+        snap = self._load()
+        row = next(row for row in snap["classes"] if row["class_id"] == 1)
+        self.assertEqual(row["student_count"], 1)
+        self.assertEqual(row["attendance"]["marked"], 1)
+        self.assertEqual(row["attendance"]["present"], 1)
+        self.assertEqual(row["attendance"]["absent"], 0)
+        self.assertEqual(row["attendance"]["leave"], 1)
+
+    def test_pending_attendance_skips_draft_owned_by_another_teacher(self):
+        self.db.add(AttendanceSession(
+            school_id=1, class_id=1, subject_id=3, attendance_date=self.today,
+            scope_key="subject:3", responsible_staff_id=8, workflow_status="draft",
+        ))
+        self.db.commit()
+        snap = self._load()
+        pairs = {
+            (row["class_id"], row["subject_id"])
+            for row in snap["pending_attendance"]["items"]
+        }
+        self.assertEqual(pairs, {(2, 3)})
+        self.assertFalse(
+            any(row["workflow_status"] == "not_started" and row["class_id"] == 1
+                for row in snap["pending_attendance"]["items"])
+        )
+
+    def test_pending_marks_ignores_marks_from_inactive_students(self):
+        exam_type = ExaminationType(school_id=1, name="Unit Test")
+        self.db.add(exam_type)
+        self.db.flush()
+        exam = Examination(
+            school_id=1, type_id=exam_type.type_id, year_id=1,
+            name="Terminal", status="published",
+        )
+        self.db.add(exam)
+        self.db.flush()
+        session = ExaminationSession(
+            exam_id=exam.exam_id, class_id=1, subject_id=3,
+            date=self.today, start_time=time(10, 0), end_time=time(11, 0),
+            max_marks=100, status="scheduled",
+        )
+        self.db.add(session)
+        self.db.flush()
+        self.db.add(Mark(
+            student_id=2, subject_id=3, term="Terminal", score=80,
+            max_marks=100, examination_session_id=session.session_id,
+        ))
+        self.db.flush()
+        student2 = self.db.query(Student).filter(Student.student_id == 2).one()
+        student2.is_active = False
+        self.db.commit()
+        snap = self._load()
+        self.assertEqual(snap["pending_marks"]["count"], 1)
+        item = snap["pending_marks"]["items"][0]
+        self.assertEqual(item["entered"], 0)
+        self.assertEqual(item["total"], 1)
+        self.assertEqual(item["missing"], 1)
+
     def test_class_insights_are_class_teacher_only(self):
         snap = self._load()
         self.assertEqual([row["class_id"] for row in snap["class_insights"]], [1])
@@ -247,13 +365,15 @@ class TeacherDashboardTests(unittest.TestCase):
         self.assertEqual(len(insight["trend"]), 14)
 
     def test_subject_insights_follow_assignments(self):
-        snap = self._load()
+        with self._freeze_now(datetime(2026, 11, 30, 8, 0)):
+            snap = self._load()
         self.assertEqual(
             {(row["class_id"], row["subject_id"]) for row in snap["subject_insights"]},
             {(1, 3), (2, 3)},
         )
         insight = next(row for row in snap["subject_insights"] if row["class_id"] == 1)
         self.assertEqual(insight["next_period"]["entry_id"], 1)
+        self.assertEqual(insight["next_period"]["date"], self.today)
 
     def test_leave_visibility_only_for_class_teacher(self):
         self.db.add(LeaveRequest(
@@ -333,6 +453,175 @@ class TeacherDashboardTests(unittest.TestCase):
         self.assertIn("exam", types)
         self.assertIn("holiday", types)
         self.assertIn("revision", types)
+
+    def test_percentages_use_captured_max_marks(self):
+        exam_type = ExaminationType(school_id=1, name="Unit Test")
+        self.db.add(exam_type)
+        self.db.flush()
+        exam = Examination(
+            school_id=1, type_id=exam_type.type_id, year_id=1,
+            name="Terminal", status="published",
+        )
+        self.db.add(exam)
+        self.db.flush()
+        session = ExaminationSession(
+            exam_id=exam.exam_id, class_id=1, subject_id=3,
+            date=self.today, start_time=time(10, 0), end_time=time(11, 0),
+            max_marks=50, status="scheduled",
+        )
+        self.db.add(session)
+        self.db.flush()
+        self.db.add_all([
+            Mark(student_id=1, subject_id=3, term="Terminal", score=30,
+                 max_marks=50, examination_session_id=session.session_id),
+            Mark(student_id=2, subject_id=4, term="Term 1", score=30, max_marks=100),
+        ])
+        self.db.commit()
+        snap = self._load()
+        insight = snap["class_insights"][0]
+        averages = {
+            row["subject_id"]: row["average"]
+            for row in insight["subject_performance"]
+        }
+        self.assertEqual(averages[3], 60.0)  # 30/50, not raw 30
+        self.assertEqual(averages[4], 30.0)  # legacy marks stay out of 100
+        # Neither student has attendance, but marks alone can put a student on
+        # the attention list. 30/50 is 60%, so only the legacy 30% is flagged.
+        reasons = {row["student_id"]: row["reason"] for row in insight["attention_students"]}
+        self.assertEqual(reasons, {2: "Average 30%"})
+
+    def test_examinations_disabled_gates_insights_and_calendar_events(self):
+        self.db.execute(
+            Base.metadata.tables["schools"].update().where(
+                Base.metadata.tables["schools"].c.school_id == 1
+            ).values(examinations_enabled=False)
+        )
+        exam_type = ExaminationType(school_id=1, name="Unit Test")
+        self.db.add(exam_type)
+        self.db.flush()
+        exam = Examination(
+            school_id=1, type_id=exam_type.type_id, year_id=1,
+            name="Terminal", status="published",
+        )
+        self.db.add(exam)
+        self.db.flush()
+        session = ExaminationSession(
+            exam_id=exam.exam_id, class_id=1, subject_id=3,
+            date=self.today, start_time=time(10, 0), end_time=time(11, 0),
+            max_marks=100, status="scheduled",
+        )
+        self.db.add(session)
+        self.db.flush()
+        self.db.add_all([
+            Mark(student_id=1, subject_id=3, term="Term 1", score=30, max_marks=100),
+            Mark(student_id=2, subject_id=3, term="Terminal", score=90,
+                 max_marks=100, examination_session_id=session.session_id),
+            AcademicEvent(
+                school_id=1, year_id=1, event_type="exam_period",
+                title="Exam Week", start_date=self.today + timedelta(days=1),
+                end_date=self.today + timedelta(days=2),
+            ),
+            AcademicEvent(
+                school_id=1, year_id=1, event_type="revision",
+                title="Revision", start_date=self.today + timedelta(days=3),
+                end_date=self.today + timedelta(days=4),
+            ),
+        ])
+        self.db.commit()
+        snap = self._load()
+        insight = snap["class_insights"][0]
+        averages = {
+            row["subject_id"]: row["average"]
+            for row in insight["subject_performance"]
+        }
+        self.assertEqual(averages, {3: 30.0})
+        reasons = {row["student_id"]: row["reason"] for row in insight["attention_students"]}
+        self.assertIn(1, reasons)
+        self.assertNotIn(2, reasons)
+        titles = {row["title"] for row in snap["upcoming_activities"]}
+        self.assertIn("Revision", titles)
+        self.assertNotIn("Exam Week", titles)
+
+    def test_next_period_skips_holidays_but_keeps_holiday_overrides(self):
+        self.db.query(TimetableEntry).delete()
+        self.db.add(TimetableEntry(
+            school_id=1, class_id=1, day_of_week="Tue", period_id=1,
+            subject_id=3, staff_id=7,
+        ))
+        self.db.add(Holiday(
+            school_id=1, occasion="Diwali", holiday_date=self.today + timedelta(days=1)
+        ))
+        self.db.commit()
+        with self._freeze_now(datetime(2026, 11, 30, 8, 0)):
+            snap = self._load()
+        insight = next(row for row in snap["subject_insights"] if row["class_id"] == 1)
+        self.assertIsNone(insight["next_period"])
+
+        entry = self.db.query(TimetableEntry).one()
+        entry.is_holiday_override = True
+        self.db.commit()
+        with self._freeze_now(datetime(2026, 11, 30, 8, 0)):
+            snap = self._load()
+        insight = next(row for row in snap["subject_insights"] if row["class_id"] == 1)
+        self.assertEqual(insight["next_period"]["date"], self.today + timedelta(days=1))
+
+    def test_next_period_skips_a_period_that_already_started(self):
+        self.db.add(TimetableEntry(
+            school_id=1, class_id=1, day_of_week="Tue", period_id=1,
+            subject_id=3, staff_id=7,
+        ))
+        self.db.commit()
+        with self._freeze_now(datetime(2026, 11, 30, 9, 30)):
+            snap = self._load()
+        insight = next(row for row in snap["subject_insights"] if row["class_id"] == 1)
+        self.assertEqual(insight["next_period"]["date"], self.today + timedelta(days=1))
+
+    def test_academic_event_filters_apply_before_the_limit(self):
+        self.db.add_all([
+            AcademicEvent(
+                school_id=1, year_id=1, event_type="other",
+                title=f"Other class {index}", start_date=self.today + timedelta(days=index),
+                end_date=self.today + timedelta(days=index), applicable_class_ids=[3],
+            )
+            for index in range(1, 11)
+        ])
+        self.db.add(AcademicEvent(
+            school_id=1, year_id=1, event_type="revision", title="Teacher Event",
+            start_date=self.today + timedelta(days=12),
+            end_date=self.today + timedelta(days=12), applicable_class_ids=[1],
+        ))
+        self.db.commit()
+        snap = self._load()
+        self.assertIn(
+            "Teacher Event",
+            {row["title"] for row in snap["upcoming_activities"]},
+        )
+
+    def test_recent_broadcasts_follow_teacher_visibility(self):
+        self.db.add(SchoolClass(class_id=3, school_id=1, name="8-C"))
+        self.db.flush()
+        self.db.add_all([
+            Broadcast(
+                school_id=1, scope="school", role_name="Admin", sender_name="Admin",
+                message="School reopening", created_at=datetime(2026, 11, 28, 9, 0),
+            ),
+            Broadcast(
+                school_id=1, class_id=1, scope="class", role_name="Admin",
+                sender_name="Admin", message="Class 8-A picnic",
+                created_at=datetime(2026, 11, 29, 9, 0),
+            ),
+            Broadcast(
+                school_id=1, class_id=3, scope="class", role_name="Admin",
+                sender_name="Admin", message="Class 8-C only",
+                created_at=datetime(2026, 11, 29, 10, 0),
+            ),
+        ])
+        self.db.commit()
+        snap = self._load()
+        messages = {row["message"] for row in snap["recent_broadcasts"]}
+        self.assertEqual(messages, {"School reopening", "Class 8-A picnic"})
+        model = self.router.TeacherDashboardRead(**snap)
+        self.assertEqual(len(model.recent_broadcasts), 2)
 
 
 if __name__ == "__main__":
