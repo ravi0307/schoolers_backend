@@ -6,6 +6,7 @@ Postgres. Covers marketplace retrieval and filters, ownership, request state
 machine, transactions, favourites, images, inquiries and cross-school isolation
 (the marketplace's most important rule).
 """
+import ast
 import asyncio
 import unittest
 from datetime import datetime, timedelta
@@ -383,16 +384,29 @@ class BarterTests(unittest.TestCase):
     def test_request_lists_are_directional_and_school_scoped(self):
         self._listing(1, seller=10, seller_name="Parent A")
         self.db.add(BarterRequest(
-            school_id=SCHOOL_A, listing_id=1, requester_user_id=11, owner_user_id=10,
+            request_id=1, school_id=SCHOOL_A, listing_id=1,
+            requester_user_id=11, owner_user_id=10,
+            request_type="purchase", offered_price=150, status="pending",
+        ))
+        # This row uses the School A participants but belongs to School B, so
+        # dropping the school filter would change the asserted IDs and totals.
+        self.db.add(BarterRequest(
+            request_id=2, school_id=SCHOOL_B, listing_id=1,
+            requester_user_id=11, owner_user_id=10,
             request_type="purchase", offered_price=150, status="pending",
         ))
         self.db.add(BarterRequest(
-            school_id=SCHOOL_B, listing_id=1, requester_user_id=12, owner_user_id=12,
+            request_id=3, school_id=SCHOOL_B, listing_id=1,
+            requester_user_id=12, owner_user_id=12,
             request_type="purchase", offered_price=150, status="pending",
         ))
         self.db.commit()
-        self.assertEqual(repo.list_requests(self.db, SCHOOL_A, self.parent_a, direction="received")["total"], 1)
-        self.assertEqual(repo.list_requests(self.db, SCHOOL_A, self.parent_b, direction="sent")["total"], 1)
+        received = repo.list_requests(self.db, SCHOOL_A, self.parent_a, direction="received")
+        sent = repo.list_requests(self.db, SCHOOL_A, self.parent_b, direction="sent")
+        self.assertEqual([row["request_id"] for row in received["items"]], [1])
+        self.assertEqual(received["total"], 1)
+        self.assertEqual([row["request_id"] for row in sent["items"]], [1])
+        self.assertEqual(sent["total"], 1)
         self.assertEqual(repo.list_requests(self.db, SCHOOL_B, self.parent_other_school, direction="received")["total"], 1)
 
     # ------------------------------------------------------------------
@@ -443,6 +457,30 @@ class BarterTests(unittest.TestCase):
             repo.add_favourite(self.db, SCHOOL_A, self.parent_b, 2)
         repo.remove_favourite(self.db, SCHOOL_A, self.parent_b, 1)
         self.assertEqual(repo.list_favourites(self.db, SCHOOL_A, self.parent_b), [])
+
+    def test_favourites_show_cent_accurate_price_and_redact_drafts(self):
+        listing = self._listing(1, price_amount=123456.78)
+        # Simulate a legacy rounded display string; reads must use the stored
+        # numeric amount so display, filters and sorting stay consistent.
+        listing.price = "₹123457"
+        self.db.commit()
+        repo.add_favourite(self.db, SCHOOL_A, self.parent_b, 1)
+        self.assertEqual(
+            repo.get_listing(self.db, SCHOOL_A, self.parent_b, 1)["price"],
+            "₹123456.78",
+        )
+        self.assertEqual(
+            repo.list_favourites(self.db, SCHOOL_A, self.parent_b)[0]["price"],
+            "₹123456.78",
+        )
+
+        listing.title = "Unpublished title"
+        listing.status = "draft"
+        listing.price_amount = 999
+        self.db.commit()
+        favourite = repo.list_favourites(self.db, SCHOOL_A, self.parent_b)[0]
+        self.assertEqual(favourite["title"], repo.REDACTED_TITLE)
+        self.assertEqual(favourite["price"], "₹999.00")
 
     def test_images_must_belong_to_uploader_and_school(self):
         own = BarterImage(
@@ -529,6 +567,24 @@ class BarterTests(unittest.TestCase):
         cross = self._listing(7, school_id=SCHOOL_B, seller=12, seller_name="Parent C")
         with self.assertRaises(NotFoundError):
             repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": cross.listing_id, "body": "Hi"})
+
+    def test_inquiry_whitespace_is_rejected_and_history_redacts_drafts(self):
+        listing = self._listing(1, title="Public title")
+        with self.assertRaisesRegex(AppError, "Message must be between"):
+            repo.create_inquiry(self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "   "})
+        self.assertEqual(repo.list_inquiries(self.db, SCHOOL_A, self.parent_b), [])
+
+        inquiry = repo.create_inquiry(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "body": "  Is this free?  "}
+        )
+        self.assertEqual(inquiry["messages"][0]["body"], "Is this free?")
+        listing.title = "Secret draft title"
+        listing.status = "draft"
+        self.db.commit()
+        self.assertEqual(
+            repo.list_inquiries(self.db, SCHOOL_A, self.parent_a)[0]["item_title"],
+            repo.REDACTED_TITLE,
+        )
 
     def test_report_is_school_scoped(self):
         self._listing(1)
@@ -1235,11 +1291,12 @@ class BarterTests(unittest.TestCase):
         real_images = repo._images_for
 
         def tracking_lock(query, db):
-            events.append("lock")
+            entity = query.column_descriptions[0]["entity"]
+            events.append(("lock", getattr(entity, "__name__", str(entity))))
             return real_lock(query, db)
 
         def tracking_images(db, school_id, listing_id):
-            events.append("images")
+            events.append(("images", listing_id))
             return real_images(db, school_id, listing_id)
 
         with patch.object(repo, "_lock", side_effect=tracking_lock), patch.object(
@@ -1248,9 +1305,13 @@ class BarterTests(unittest.TestCase):
             repo.update_listing(
                 self.db, SCHOOL_A, self.parent_a, listing.listing_id, {"image_ids": []}
             )
-        self.assertIn("lock", events)
-        self.assertIn("images", events)
-        self.assertLess(events.index("lock"), events.index("images"))
+        listing_locks = [index for index, event in enumerate(events)
+                         if event == ("lock", "BarterListing")]
+        attachment_reads = [index for index, event in enumerate(events)
+                            if event[0] == "images"]
+        self.assertTrue(listing_locks)
+        self.assertTrue(attachment_reads)
+        self.assertLess(listing_locks[0], attachment_reads[0])
 
     def test_confirmation_locks_request_before_transaction_and_listing(self):
         self._listing(1)
@@ -1278,11 +1339,12 @@ class BarterTests(unittest.TestCase):
             repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, transaction_id, "seller")
         self.assertEqual(
             events[:3],
-            ["BarterRequest", "BarterTransaction", "BarterListing"],
+            ["BarterListing", "BarterRequest", "BarterTransaction"],
         )
 
     def test_non_participant_gets_not_found_for_any_transaction_status(self):
         ids = []
+        request_ids = []
         for index in range(1, 4):
             self._listing(index)
             request = repo.create_request(
@@ -1297,10 +1359,21 @@ class BarterTests(unittest.TestCase):
                 .transaction_id
             )
             ids.append(transaction_id)
+            request_ids.append(request["request_id"])
 
-        repo.respond_request(self.db, SCHOOL_A, self.parent_b, 2, "withdraw")
+        repo.respond_request(self.db, SCHOOL_A, self.parent_b, request_ids[1], "withdraw")
         repo.confirm_transaction(self.db, SCHOOL_A, self.parent_b, ids[2], "buyer")
         repo.confirm_transaction(self.db, SCHOOL_A, self.parent_a, ids[2], "seller")
+        self.assertEqual(
+            [
+                self.db.query(BarterTransaction)
+                .filter_by(transaction_id=transaction_id)
+                .one()
+                .status
+                for transaction_id in ids
+            ],
+            ["pending", "cancelled", "completed"],
+        )
 
         for transaction_id in ids:
             with self.subTest(transaction_id=transaction_id):
@@ -1398,13 +1471,107 @@ class BarterTests(unittest.TestCase):
         )
         self.assertEqual(float(transaction.final_price), 190)
 
+    def test_acceptance_rejects_a_missing_deal_participant(self):
+        listing = self._listing(1)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150}
+        )
+        row = self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one()
+        row.requester_user_id = None
+        self.db.commit()
+        with self.assertRaisesRegex(ConflictError, "participants"):
+            repo.respond_request(
+                self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept"
+            )
+        self.assertEqual(
+            self.db.query(BarterListing).filter_by(listing_id=listing.listing_id).one().status,
+            "active",
+        )
+        self.assertEqual(
+            self.db.query(BarterTransaction)
+            .filter_by(request_id=request["request_id"])
+            .count(),
+            0,
+        )
+
+    def test_non_sale_request_cannot_carry_a_monetary_counter(self):
+        listing = self._listing(1, listing_type="free", price_amount=None)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b,
+            {"listing_id": listing.listing_id, "request_type": "request"},
+        )
+        with self.assertRaisesRegex(AppError, "counter price"):
+            repo.counter_request(
+                self.db, SCHOOL_A, self.parent_a, request["request_id"],
+                {"counter_price": 50},
+            )
+        row = self.db.query(BarterRequest).filter_by(request_id=request["request_id"]).one()
+        self.assertIsNone(row.counter_price)
+        self.assertEqual(row.status, "pending")
+
+    def test_acceptance_rechecks_expiry_after_deal_locks(self):
+        listing = self._listing(1)
+        request = repo.create_request(
+            self.db, SCHOOL_A, self.parent_b, {"listing_id": 1, "offered_price": 150}
+        )
+        # First call passes the initial eligibility check; the second observes
+        # the clock advancing while the shared deal rows were being locked.
+        with patch.object(repo, "_listing_has_expired", side_effect=[False, True]):
+            with self.assertRaisesRegex(ConflictError, "no longer available"):
+                repo.respond_request(
+                    self.db, SCHOOL_A, self.parent_a, request["request_id"], "accept"
+                )
+        self.assertEqual(
+            self.db.query(BarterListing).filter_by(listing_id=1).one().status,
+            "active",
+        )
+        self.assertEqual(
+            self.db.query(BarterTransaction)
+            .filter_by(request_id=request["request_id"])
+            .count(),
+            0,
+        )
+
     def test_accept_route_declares_and_forwards_the_expected_revision(self):
         # Importing the service router by its bare module name collides with
-        # other services during full discovery, so assert the HTTP contract
-        # from source; repository tests cover the enforcement itself.
+        # other services during full discovery, so inspect the registered
+        # handler's AST; repository tests cover the enforcement itself.
         source = (Path(__file__).resolve().parents[1] / "services" / "barter_service" / "router.py").read_text(encoding="utf-8")
-        self.assertIn("expected_revision: int | None = Query(default=None, ge=0)", source)
-        self.assertIn("expected_revision=expected_revision", source)
+        tree = ast.parse(source)
+
+        def is_accept_handler(node):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return False
+            return any(
+                isinstance(decorator, ast.Call)
+                and any(
+                    isinstance(arg, ast.Constant)
+                    and arg.value == "/requests/{request_id}/accept"
+                    for arg in decorator.args
+                )
+                for decorator in node.decorator_list
+            )
+
+        handlers = [node for node in tree.body if is_accept_handler(node)]
+        self.assertEqual(len(handlers), 1)
+        handler = handlers[0]
+        self.assertIn(
+            "expected_revision",
+            {arg.arg for arg in handler.args.args},
+        )
+        forwarded = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "respond_request"
+            and any(
+                keyword.arg == "expected_revision"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "expected_revision"
+                for keyword in node.keywords
+            )
+            for node in ast.walk(handler)
+        )
+        self.assertTrue(forwarded)
 
     def test_exchange_completion_marks_both_listings_complete(self):
         target = self._listing(1, listing_type="exchange", seller=10, seller_name="Parent A", price_amount=None)

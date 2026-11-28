@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_categories (
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     name VARCHAR(80) NOT NULL,
     is_active BOOLEAN NOT NULL DEFAULT true,
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT uq_gallery_category_school_name UNIQUE (school_id, name)
 );
@@ -24,14 +24,19 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_albums (
     visibility VARCHAR(20) NOT NULL DEFAULT 'parents',
     publication_status VARCHAR(20) NOT NULL DEFAULT 'published',
     created_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    published_at TIMESTAMP DEFAULT now(),
+    published_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT now(),
     is_active BOOLEAN NOT NULL DEFAULT true,
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT ck_gallery_album_visibility CHECK (visibility IN ('parents', 'private', 'staff')),
     CONSTRAINT ck_gallery_album_publication CHECK (publication_status IN ('published', 'draft', 'archived'))
 );
+
+ALTER TABLE schoolers.gallery_albums ALTER COLUMN published_at DROP DEFAULT;
+UPDATE schoolers.gallery_albums
+   SET published_at = created_at
+ WHERE published_at IS NULL AND publication_status = 'published';
 
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS description VARCHAR(500);
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS thumbnail_url VARCHAR(255);
@@ -40,21 +45,36 @@ ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS album_id INTEGER;
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS visibility VARCHAR(20) NOT NULL DEFAULT 'parents';
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS publication_status VARCHAR(20) NOT NULL DEFAULT 'published';
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS allow_download BOOLEAN NOT NULL DEFAULT true;
-ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS published_at TIMESTAMP DEFAULT now();
+-- Existing rows must keep their real age; the repository falls back to
+-- created_at and only stamps a publication date on an explicit publish.
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+ALTER TABLE schoolers.media ALTER COLUMN published_at DROP DEFAULT;
+UPDATE schoolers.media
+   SET published_at = created_at
+ WHERE published_at IS NULL AND publication_status = 'published';
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'media_album_fk') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'media_album_fk'
+    ) THEN
         ALTER TABLE schoolers.media
             ADD CONSTRAINT media_album_fk FOREIGN KEY (album_id)
             REFERENCES schoolers.gallery_albums(album_id) ON DELETE SET NULL;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_gallery_media_visibility') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'ck_gallery_media_visibility'
+    ) THEN
         ALTER TABLE schoolers.media
             ADD CONSTRAINT ck_gallery_media_visibility
             CHECK (visibility IN ('parents', 'private', 'staff'));
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_gallery_media_publication') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'ck_gallery_media_publication'
+    ) THEN
         ALTER TABLE schoolers.media
             ADD CONSTRAINT ck_gallery_media_publication
             CHECK (publication_status IN ('published', 'draft', 'archived'));
@@ -67,7 +87,7 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_media_students (
     student_id INTEGER NOT NULL REFERENCES schoolers.students(student_id) ON DELETE CASCADE,
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     created_at TIMESTAMP DEFAULT now(),
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT uq_gallery_media_student UNIQUE (media_id, student_id)
 );
@@ -84,10 +104,45 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_media_reports (
     reviewed_at TIMESTAMP,
     resolution VARCHAR(500),
     created_at TIMESTAMP DEFAULT now(),
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT ck_gallery_report_status CHECK (status IN ('open', 'in_review', 'resolved', 'dismissed'))
 );
+
+-- Older versions stored audit user ids without the ORM's ON DELETE SET NULL
+-- foreign key. Repair both the columns and any already-provisioned tables.
+DO $$
+DECLARE
+    item RECORD;
+BEGIN
+    FOR item IN
+        SELECT table_name, constraint_name FROM (VALUES
+            ('gallery_categories', 'gallery_categories_modified_by_fkey'),
+            ('gallery_albums', 'gallery_albums_modified_by_fkey'),
+            ('gallery_media_students', 'gallery_media_students_modified_by_fkey'),
+            ('gallery_media_reports', 'gallery_media_reports_modified_by_fkey')
+        ) AS t(table_name, constraint_name)
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+             WHERE conrelid = ('schoolers.' || item.table_name)::regclass
+               AND conname = item.constraint_name
+        ) THEN
+            EXECUTE format(
+                'UPDATE schoolers.%I SET modified_by = NULL '
+                'WHERE modified_by IS NOT NULL AND NOT EXISTS '
+                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = modified_by)',
+                item.table_name
+            );
+            EXECUTE format(
+                'ALTER TABLE schoolers.%I ADD CONSTRAINT %I '
+                'FOREIGN KEY (modified_by) REFERENCES schoolers.users(user_id) '
+                'ON DELETE SET NULL',
+                item.table_name, item.constraint_name
+            );
+        END IF;
+    END LOOP;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_gallery_category_school ON schoolers.gallery_categories (school_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_gallery_album_school_published ON schoolers.gallery_albums (school_id, is_active, event_date);
@@ -95,3 +150,23 @@ CREATE INDEX IF NOT EXISTS idx_gallery_media_school_published ON schoolers.media
 CREATE INDEX IF NOT EXISTS idx_gallery_media_album ON schoolers.media (album_id);
 CREATE INDEX IF NOT EXISTS idx_gallery_media_student_school ON schoolers.gallery_media_students (school_id, student_id);
 CREATE INDEX IF NOT EXISTS idx_gallery_report_school_status ON schoolers.gallery_media_reports (school_id, status, created_at);
+
+-- One active report per parent and media item. Deleted users leave NULL
+-- reporter ids, which the partial unique index intentionally permits.
+UPDATE schoolers.gallery_media_reports AS duplicate
+   SET status = 'dismissed', reviewed_at = now()
+ WHERE duplicate.status IN ('open', 'in_review')
+   AND duplicate.reported_by IS NOT NULL
+   AND EXISTS (
+       SELECT 1
+         FROM schoolers.gallery_media_reports AS keeper
+        WHERE keeper.school_id = duplicate.school_id
+          AND keeper.media_id = duplicate.media_id
+          AND keeper.reported_by = duplicate.reported_by
+          AND keeper.status IN ('open', 'in_review')
+          AND keeper.report_id > duplicate.report_id
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_report_active
+    ON schoolers.gallery_media_reports (school_id, media_id, reported_by)
+    WHERE status IN ('open', 'in_review');

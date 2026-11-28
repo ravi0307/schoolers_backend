@@ -10,8 +10,9 @@ from datetime import date
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from common.database import get_db
+from common.database import SessionLocal, get_db
 from common.dependencies import CurrentUser, require_role, require_school_scope
 from common.exceptions import AppError
 from common.storage import media_type_for_filename
@@ -273,7 +274,6 @@ def remove_favourite(
 @router.post("/images", response_model=list[ImageRead], status_code=201)
 async def upload_images(
     files: list[UploadFile] = File(...),
-    db: Session = Depends(get_db),
     parent_scope=Depends(_parent_scope),
 ):
     school_id, user = parent_scope
@@ -288,10 +288,17 @@ async def upload_images(
             "data": await read_upload_limited(upload),
             "content_type": content_type,
         })
+
+    def persist():
+        # Decoding, file writes and the commit are synchronous. Give the
+        # worker its own session instead of blocking the async event loop.
+        with SessionLocal() as worker_db:
+            return repo.save_images(worker_db, school_id, user, items)
+
     # Validate and persist the whole HTTP batch in one transaction: a bad
     # second file must not leave the first file already committed. The shared
     # body cap bounds the memory used by these eight reads.
-    return repo.save_images(db, school_id, user, items)
+    return await run_in_threadpool(persist)
 
 
 @router.get("/images/{image_id}")
@@ -416,7 +423,7 @@ def delete_listing(
 @router.get("", response_model=list[BarterRead])
 def legacy_list_listings(db: Session = Depends(get_db), parent_scope=Depends(_parent_scope)):
     school_id, user = parent_scope
-    return repo.list_listings(db, school_id, user, page_size=100)["items"]
+    return repo.legacy_active_listings(db, school_id, user)
 
 
 @router.post("", response_model=BarterRead, status_code=201)

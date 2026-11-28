@@ -3,6 +3,8 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVICE_ROOT = ROOT / "services"
@@ -568,8 +570,8 @@ class BackendContractTests(unittest.TestCase):
         compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
         self.assertIn("barter_media:/srv/barter-media", compose)
         self.assertIn("UPLOAD_LOCAL_PATH: /srv/barter-media", compose)
-        self.assertIn("volumes:", compose)
-        self.assertIn("barter_media:", compose)
+        compose_config = yaml.safe_load(compose)
+        self.assertIn("barter_media", compose_config.get("volumes", {}))
 
     def test_barter_review_hardening_contract(self):
         """Second review round: schema, migration, router and scope guards.

@@ -14,12 +14,45 @@ import unittest
 import uuid
 from pathlib import Path
 
+from sqlalchemy.engine import make_url
+
 ROOT = Path(__file__).resolve().parents[1]
 EXPLICIT_DATABASE = "SCHOOLERS_TEST_DATABASE_URL" in os.environ
 DSN = os.environ.get(
     "SCHOOLERS_TEST_DATABASE_URL",
     "postgresql://ravi:ravi@localhost:5432/schoolersdb",
 )
+PSQL = shutil.which("psql") or "psql"
+PG_ENV_KEYS = (
+    "sslmode", "sslrootcert", "sslcert", "sslkey", "channel_binding",
+    "target_session_attrs", "application_name", "options",
+)
+
+
+def _psql_env() -> dict[str, str]:
+    """Pass connection settings through the environment, never argv/stderr."""
+    url = make_url(DSN)
+    query = dict(url.query)
+    env = os.environ.copy()
+    values = {
+        "host": query.get("host") or url.host,
+        "port": query.get("port") or url.port,
+        "user": query.get("user") or url.username,
+        "password": query.get("password") or url.password,
+        "dbname": query.get("dbname") or url.database,
+    }
+    for key, value in values.items():
+        if value is not None:
+            env[f"PG{key.upper()}"] = str(value)
+    for key in PG_ENV_KEYS:
+        if key in query:
+            env[f"PG{key.upper()}"] = str(query[key])
+    return env
+
+
+def _psql_command(*args: str) -> list[str]:
+    # -X ignores .psqlrc so exact stdout assertions are reproducible.
+    return [PSQL, "-X", *args]
 
 
 def _statement(sql: str, marker: str) -> str:
@@ -54,15 +87,16 @@ class BarterPostgresMigrationTests(unittest.TestCase):
             raise unittest.SkipTest("psql is not installed")
         try:
             probe = subprocess.run(
-                ["psql", DSN, "-At", "-c", "SELECT 1"],
-                capture_output=True, text=True, timeout=10,
+                _psql_command("-At", "-c", "SELECT 1"),
+                env=_psql_env(), capture_output=True, text=True,
+                timeout=10, check=False,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             if EXPLICIT_DATABASE:
                 raise AssertionError(
-                    "SCHOOLERS_TEST_DATABASE_URL is set but the database did not respond"
+                    f"SCHOOLERS_TEST_DATABASE_URL is set but psql timed out after {exc.timeout}s"
                 ) from None
-            raise unittest.SkipTest("local Postgres is not reachable")
+            raise unittest.SkipTest("local Postgres is not reachable") from None
         if probe.returncode != 0:
             if EXPLICIT_DATABASE:
                 # Do not surface psql's stderr: it may describe the selected
@@ -97,12 +131,17 @@ class BarterPostgresMigrationTests(unittest.TestCase):
 
     @classmethod
     def _run(cls, sql: str) -> subprocess.CompletedProcess:
-        result = subprocess.run(
-            ["psql", DSN, "-v", "ON_ERROR_STOP=1", "-At", "-F", "|", "-c", sql],
-            capture_output=True, text=True,
-        )
+        try:
+            result = subprocess.run(
+                _psql_command("-v", "ON_ERROR_STOP=1", "-At", "-F", "|", "-c", sql),
+                env=_psql_env(), capture_output=True, text=True,
+                timeout=30, check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            # Never print the DSN: it can contain credentials.
+            raise AssertionError(f"psql timed out after {exc.timeout}s") from None
         if result.returncode != 0:
-            raise AssertionError(f"psql failed: {result.stderr.strip()}")
+            raise AssertionError(f"psql failed with exit code {result.returncode}")
         return result
 
     def setUp(self):

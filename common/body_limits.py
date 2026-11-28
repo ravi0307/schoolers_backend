@@ -77,16 +77,25 @@ class UploadBodyLimitMiddleware:
         # Buffer at most max_bytes + one chunk, then reject before the route
         # (and its request.body()/multipart parser) ever sees the body.
         body = bytearray()
+        complete = False
         while True:
             message = await receive()
+            if message["type"] == "http.disconnect":
+                # Never replay a partial body as a complete request. There is
+                # no client left to answer, so stop without dispatching.
+                return
             if message["type"] != "http.request":
-                break
+                continue
             body.extend(message.get("body", b""))
             if len(body) > self.max_bytes:
                 await self._too_large(send)
                 return
             if not message.get("more_body", False):
+                complete = True
                 break
+
+        if not complete:
+            return
 
         replayed = False
 
@@ -99,6 +108,7 @@ class UploadBodyLimitMiddleware:
                     "body": bytes(body),
                     "more_body": False,
                 }
-            return {"type": "http.request", "body": b"", "more_body": False}
+            # Let the application observe later disconnects normally.
+            return await receive()
 
         await self.app(scope, replay_receive, send)

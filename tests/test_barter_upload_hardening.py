@@ -4,12 +4,13 @@ import sys
 import unittest
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch, sentinel
 
 from PIL import Image
 
 from common.config import settings
 from common.exceptions import AppError
+from common.storage import MAX_IMAGE_PIXELS
 from services.barter_service.uploads import (
     UPLOAD_BODY_LIMIT_BYTES,
     validate_image_bytes,
@@ -78,6 +79,26 @@ class UploadValidationTests(unittest.TestCase):
             with self.subTest(content_type=content_type):
                 with self.assertRaises(AppError):
                     validate_image_bytes(content_type, data)
+
+    def test_utf16_svg_doctype_is_rejected(self):
+        svg = '<!DOCTYPE svg [<!ENTITY x "boom">]><svg>&x;</svg>'
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
+            with self.subTest(encoding=encoding):
+                with self.assertRaises(AppError):
+                    validate_image_bytes("image/svg+xml", svg.encode(encoding))
+
+    def test_pixel_bomb_dimensions_are_rejected_before_loading_pixels(self):
+        fake_image = MagicMock()
+        fake_image.__enter__.return_value = fake_image
+        fake_image.format = "PNG"
+        fake_image.size = (1, MAX_IMAGE_PIXELS + 1)
+        fake_image.load.side_effect = AssertionError("pixels were decoded")
+        with patch(
+            "services.barter_service.uploads.Image.open", return_value=fake_image
+        ):
+            with self.assertRaisesRegex(AppError, "dimensions are too large"):
+                validate_image_bytes("image/png", PNG_BYTES)
+        fake_image.load.assert_not_called()
 
     def test_markers_without_a_decodable_jpeg_frame_are_rejected(self):
         # SOI + SOF + EOI alone are not a JPEG; a decoder must reject them.
@@ -208,10 +229,14 @@ class FakeUpload:
 
 
 class UploadRouteBatchTests(unittest.TestCase):
+    def _persist_in_thread(self, work):
+        return work()
+
     def test_route_reads_the_full_batch_before_one_persistence_call(self):
         captured = {}
 
         def save_images(db, school_id, user, files):
+            captured["db"] = db
             captured["files"] = files
             return []
 
@@ -219,15 +244,24 @@ class UploadRouteBatchTests(unittest.TestCase):
             FakeUpload(VALID_IMAGES["image/png"], "image/png"),
             FakeUpload(PNG_BYTES[:20], "image/png"),
         ]
-        with patch.object(
-            barter_router.repo, "save_images", side_effect=save_images
-        ) as persist:
+        sessions = MagicMock()
+        sessions.__enter__.return_value = sentinel.worker_db
+        with patch.object(barter_router, "SessionLocal", return_value=sessions), \
+             patch.object(barter_router, "run_in_threadpool",
+                          side_effect=self._persist_in_thread), \
+             patch.object(
+                 barter_router.repo, "save_images", side_effect=save_images
+             ) as persist:
             asyncio.run(barter_router.upload_images(
-                files=files, db=object(), parent_scope=(1, object()),
+                files=files, parent_scope=(1, object()),
             ))
 
         # One transaction for the whole HTTP batch, never one commit per file.
-        persist.assert_called_once()
+        persist.assert_called_once_with(
+            sentinel.worker_db, 1, ANY, captured["files"]
+        )
+        sessions.__enter__.assert_called_once_with()
+        sessions.__exit__.assert_called_once_with(None, None, None)
         self.assertEqual(len(captured["files"]), 2)
         # The real repository validator rejects the second item before writing.
         with self.assertRaises(AppError):
@@ -238,17 +272,20 @@ class UploadRouteBatchTests(unittest.TestCase):
     def test_route_rejects_oversized_second_file_before_persistence(self):
         oversized = FakeUpload(b"x", "image/png")
         oversized.size = settings.UPLOAD_MAX_BYTES + 1
-        with patch.object(barter_router.repo, "save_images") as persist:
+        with patch.object(barter_router, "SessionLocal") as sessions, \
+             patch.object(barter_router, "run_in_threadpool",
+                          side_effect=self._persist_in_thread), \
+             patch.object(barter_router.repo, "save_images") as persist:
             with self.assertRaises(AppError):
                 asyncio.run(barter_router.upload_images(
                     files=[
                         FakeUpload(VALID_IMAGES["image/png"], "image/png"),
                         oversized,
                     ],
-                    db=object(),
                     parent_scope=(1, object()),
                 ))
         persist.assert_not_called()
+        sessions.assert_not_called()
 
 
 class GatewayUploadBodyLimitTests(unittest.TestCase):

@@ -521,10 +521,12 @@ class TripLifecycleTests(unittest.TestCase):
 
     def test_complete_rejects_pending_required_pickups(self):
         trip = self._started_trip()
-        route_student = self.db.query(RouteStudent).filter(
-            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        # Completion rules come from the TripStudent snapshot, not from live
+        # RouteStudent assignments that may change after the trip was created.
+        trip_student = self.db.query(TripStudent).filter(
+            TripStudent.trip_id == trip["trip_id"], TripStudent.student_id == 101
         ).one()
-        route_student.pickup_stop_id = 1
+        trip_student.is_rider = True
         self.db.commit()
         with self.assertRaisesRegex(AppError, "required pickup activities are pending"):
             self._complete(trip["trip_id"])
@@ -532,10 +534,10 @@ class TripLifecycleTests(unittest.TestCase):
 
     def test_complete_succeeds_after_required_pickups_are_recorded(self):
         trip = self._started_trip()
-        route_student = self.db.query(RouteStudent).filter(
-            RouteStudent.route_id == 1, RouteStudent.student_id == 101
+        trip_student = self.db.query(TripStudent).filter(
+            TripStudent.trip_id == trip["trip_id"], TripStudent.student_id == 101
         ).one()
-        route_student.pickup_stop_id = 1
+        trip_student.is_rider = True
         self.db.commit()
         self._update(trip["trip_id"], 101, {"boarding_status": "did_not_board"})
         done = self._complete(trip["trip_id"])

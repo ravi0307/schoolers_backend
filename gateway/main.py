@@ -19,21 +19,20 @@ from gateway.proxy_headers import forward_headers_from, response_headers_from
 
 app = FastAPI(title="Schoolers API Gateway", debug=settings.DEBUG)
 
+# Add the upload limiter first and CORS second: Starlette applies the most
+# recently added middleware outermost, so CORS wraps the limiter and decorates
+# its 413 responses for browser clients.
+app.add_middleware(
+    UploadBodyLimitMiddleware,
+    max_bytes=UPLOAD_BODY_LIMIT_BYTES,
+    path_suffix="",
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-)
-
-# The proxy used to buffer with request.body(), so cap every proxied body at
-# the ASGI layer first — including chunked requests without Content-Length and
-# trailing-slash variants of upload paths.
-app.add_middleware(
-    UploadBodyLimitMiddleware,
-    max_bytes=UPLOAD_BODY_LIMIT_BYTES,
-    path_suffix="",
 )
 
 # First path segment (after /api/v1/) -> service registry key.
@@ -138,14 +137,20 @@ async def proxy(full_path: str, request: Request):
     upstream_path = f"routes/{full_path}" if first_segment in {"vehicles", "pilots"} else full_path
     target_url = f"{target_base}/api/v1/{upstream_path}"
 
-    # Never call request.body(): bound the stream while reading so a chunked
-    # request without Content-Length cannot be buffered whole, on any route.
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > UPLOAD_BODY_LIMIT_BYTES:
-            return _body_too_large_response()
-    body = bytes(body)
+    # For POST/PUT/PATCH the middleware already produced a bounded, cached
+    # body. Reuse it instead of accumulating a second bytearray; for the other
+    # methods bound the stream here so no route can buffer an unbounded body.
+    if request.method in ("POST", "PUT", "PATCH"):
+        body = await request.body()
+    else:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > UPLOAD_BODY_LIMIT_BYTES:
+                return _body_too_large_response()
+        body = bytes(body)
+    if len(body) > UPLOAD_BODY_LIMIT_BYTES:
+        return _body_too_large_response()
     forward_headers = forward_headers_from(request.headers)
 
     try:

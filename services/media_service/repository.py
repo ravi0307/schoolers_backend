@@ -53,6 +53,44 @@ def create_media(db: Session, school_id: int, data: dict) -> Media:
     return media
 
 
+def validate_student_ids(db: Session, school_id: int, student_ids: list[int]) -> list[int]:
+    """Verify explicit child links before any file is written or row committed."""
+    unique_ids = sorted(set(student_ids or []))
+    if not unique_ids:
+        return unique_ids
+    found = {
+        row[0]
+        for row in db.query(Student.student_id)
+        .filter(
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
+            Student.student_id.in_(unique_ids),
+        )
+        .all()
+    }
+    if found != set(unique_ids):
+        raise AppError("Student association is not valid for this school")
+    return unique_ids
+
+
+def create_media_with_students(
+    db: Session, school_id: int, data: dict, student_ids: list[int]
+) -> Media:
+    """Commit the media row and its child links in one transaction."""
+    media = Media(school_id=school_id, **data)
+    db.add(media)
+    db.flush()
+    for student_id in validate_student_ids(db, school_id, student_ids):
+        db.add(
+            GalleryMediaStudent(
+                media_id=media.media_id, student_id=student_id, school_id=school_id
+            )
+        )
+    db.commit()
+    db.refresh(media)
+    return media
+
+
 def list_media(db: Session, school_id: int, class_id: int | None = None) -> list[Media]:
     q = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
     if class_id:
@@ -141,6 +179,7 @@ def delete_media(db: Session, school_id: int, media_id: int, current_user: Curre
 from datetime import date, datetime, time, timedelta  # noqa: E402
 
 from sqlalchemy import and_, case, func, or_  # noqa: E402
+from sqlalchemy.exc import IntegrityError  # noqa: E402
 
 from common.models import (  # noqa: E402
     AcademicYear,
@@ -182,32 +221,60 @@ def require_child(db: Session, school_id: int, current_user: CurrentUser, studen
     return student_id
 
 
-def _visible_media_query(db: Session, school_id: int):
+PARENT_VISIBLE_ALBUM_VISIBILITY = "parents"
+PARENT_VISIBLE_ALBUM_STATUS = "published"
+
+
+def album_is_parent_visible(album: GalleryAlbum | None) -> bool:
+    """Python mirror of the SQL album predicate used by gallery reads."""
+    return bool(
+        album is not None
+        and album.is_active
+        and album.visibility == PARENT_VISIBLE_ALBUM_VISIBILITY
+        and album.publication_status == PARENT_VISIBLE_ALBUM_STATUS
+    )
+
+
+def _visible_media_query(db: Session, school_id: int | None = None):
+    query = db.query(
+        Media,
+        GalleryAlbum.title.label("album_title"),
+        GalleryAlbum.event_date.label("album_event_date"),
+        GalleryCategory.name.label("category_name"),
+    ).filter(
+        Media.is_active.is_(True),
+        Media.publication_status == "published",
+        Media.visibility == "parents",
+    )
+    if school_id is not None:
+        query = query.filter(Media.school_id == school_id)
     return (
-        db.query(
-            Media,
-            GalleryAlbum.title.label("album_title"),
-            GalleryAlbum.event_date.label("album_event_date"),
-            GalleryCategory.name.label("category_name"),
-        )
-        .filter(
-            Media.school_id == school_id,
-            Media.is_active.is_(True),
-            Media.publication_status == "published",
-            Media.visibility == "parents",
-        )
-        .outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id)
+        query.outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id)
         .outerjoin(GalleryCategory, GalleryAlbum.category_id == GalleryCategory.category_id)
         .filter(
             or_(
                 Media.album_id.is_(None),
                 and_(
                     GalleryAlbum.is_active.is_(True),
-                    GalleryAlbum.publication_status == "published",
-                    GalleryAlbum.visibility == "parents",
+                    GalleryAlbum.publication_status == PARENT_VISIBLE_ALBUM_STATUS,
+                    GalleryAlbum.visibility == PARENT_VISIBLE_ALBUM_VISIBILITY,
                 ),
             )
         )
+    )
+
+
+def visible_media_for_file(db: Session, file_url: str) -> Media | None:
+    """Find the owning row for a stored preview/thumbnail URL.
+
+    Serving bytes must use the same visibility rule as gallery reads, including
+    the album's current state, so a signed URL cannot outlive an album hiding.
+    """
+    return (
+        _visible_media_query(db)
+        .with_entities(Media)
+        .filter(or_(Media.file_url == file_url, Media.thumbnail_url == file_url))
+        .first()
     )
 
 
@@ -233,7 +300,9 @@ def _media_view(row, child_activity_count: int = 0) -> dict:
         "event_date": row.album_event_date,
         "published_at": media.published_at or media.created_at,
         "duration_seconds": media.duration_seconds,
-        "allow_download": bool(media.allow_download),
+        # A legacy text-only row has no bytes to download, regardless of the
+        # stored flag.
+        "allow_download": bool(media.allow_download and media.file_url),
         "child_activity_count": child_activity_count,
     }
 
@@ -274,7 +343,7 @@ def list_parent_media(
     if date_from:
         query = query.filter(Media.created_at >= datetime.combine(date_from, time.min))
     if date_to:
-        query = query.filter(Media.created_at < datetime.combine(date_to + timedelta(days=1), time.min))
+        query = query.filter(Media.created_at <= datetime.combine(date_to, time.max))
     if child_id is not None:
         query = query.join(
             GalleryMediaStudent, GalleryMediaStudent.media_id == Media.media_id
@@ -451,9 +520,10 @@ def list_parent_albums(
         query = query.filter(GalleryAlbum.event_date <= date_to)
 
     total = query.count()
+    published = func.coalesce(GalleryAlbum.published_at, GalleryAlbum.created_at)
     order = {
-        "newest": GalleryAlbum.published_at.desc(),
-        "oldest": GalleryAlbum.published_at.asc(),
+        "newest": published.desc(),
+        "oldest": published.asc(),
         "updated": GalleryAlbum.modified_at.desc(),
     }[sort if sort in ("newest", "oldest", "updated") else "newest"]
     rows = query.order_by(order).offset((page - 1) * page_size).limit(page_size).all()
@@ -467,28 +537,41 @@ def list_parent_albums(
 
 
 def parent_gallery_summary(db: Session, school_id: int) -> dict:
-    visible = _visible_media_query(db, school_id).with_entities(Media)
-    items = visible.all()
     week_ago = datetime.utcnow() - timedelta(days=7)
+    counts = (
+        _visible_media_query(db, school_id)
+        .with_entities(
+            func.count(Media.media_id).label("total"),
+            func.sum(case((Media.media_kind == "image", 1), else_=0)).label("photos"),
+            func.sum(case((Media.media_kind == "video", 1), else_=0)).label("videos"),
+            func.sum(
+                case(
+                    (
+                        func.coalesce(Media.published_at, Media.created_at) >= week_ago,
+                        1,
+                    ),
+                    else_=0,
+                )
+            ).label("recent"),
+        )
+        .one()
+    )
+    total_albums = (
+        db.query(func.count(GalleryAlbum.album_id))
+        .filter(
+            GalleryAlbum.school_id == school_id,
+            GalleryAlbum.is_active.is_(True),
+            GalleryAlbum.publication_status == "published",
+            GalleryAlbum.visibility == "parents",
+        )
+        .scalar()
+        or 0
+    )
     return {
-        "total_photos": sum(1 for row in items if row.media_kind == "image"),
-        "total_videos": sum(1 for row in items if row.media_kind == "video"),
-        "total_albums": (
-            db.query(func.count(GalleryAlbum.album_id))
-            .filter(
-                GalleryAlbum.school_id == school_id,
-                GalleryAlbum.is_active.is_(True),
-                GalleryAlbum.publication_status == "published",
-                GalleryAlbum.visibility == "parents",
-            )
-            .scalar()
-            or 0
-        ),
-        "recently_added": sum(
-            1
-            for row in items
-            if (row.published_at or row.created_at) and (row.published_at or row.created_at) >= week_ago
-        ),
+        "total_photos": int(counts.photos or 0),
+        "total_videos": int(counts.videos or 0),
+        "total_albums": int(total_albums),
+        "recently_added": int(counts.recent or 0),
     }
 
 
@@ -537,7 +620,14 @@ def list_parent_activities(db: Session, school_id: int, student_id: int, page: i
             album_row = parent_album_row(db, school_id, view["album_id"])
             album = _album_view(
                 db,
-                type("AlbumRow", (), {"GalleryAlbum": album_row, "category_name": None})(),
+                type(
+                    "AlbumRow",
+                    (),
+                    {
+                        "GalleryAlbum": album_row,
+                        "category_name": view.get("category_name"),
+                    },
+                )(),
             )
         items.append(
             {
@@ -550,16 +640,8 @@ def list_parent_activities(db: Session, school_id: int, student_id: int, page: i
     return {**result, "items": items}
 
 
-def create_gallery_report(
-    db: Session,
-    school_id: int,
-    media_id: int,
-    user_id: int,
-    reason: str,
-    description: str | None,
-) -> tuple[GalleryMediaReport, bool]:
-    parent_media_row(db, school_id, media_id)
-    existing = (
+def _active_gallery_report(db: Session, school_id: int, media_id: int, user_id: int):
+    return (
         db.query(GalleryMediaReport)
         .filter(
             GalleryMediaReport.school_id == school_id,
@@ -569,6 +651,18 @@ def create_gallery_report(
         )
         .first()
     )
+
+
+def create_gallery_report(
+    db: Session,
+    school_id: int,
+    media_id: int,
+    user_id: int,
+    reason: str,
+    description: str | None,
+) -> tuple[GalleryMediaReport, bool]:
+    parent_media_row(db, school_id, media_id)
+    existing = _active_gallery_report(db, school_id, media_id, user_id)
     if existing:
         return existing, False
     report = GalleryMediaReport(
@@ -579,7 +673,16 @@ def create_gallery_report(
         description=description,
     )
     db.add(report)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two submissions raced. The partial unique index is the final guard;
+        # return the row that won instead of reporting a second active report.
+        db.rollback()
+        winner = _active_gallery_report(db, school_id, media_id, user_id)
+        if winner:
+            return winner, False
+        raise
     db.refresh(report)
     return report, True
 
@@ -596,10 +699,27 @@ def _validate_school_category(db: Session, school_id: int, category_id: int | No
         raise AppError("Category not found")
 
 
+def _validate_school_academic_year(db: Session, school_id: int, year_id: int | None) -> None:
+    if year_id is None:
+        return
+    exists = (
+        db.query(AcademicYear.year_id)
+        .filter(
+            AcademicYear.year_id == year_id,
+            AcademicYear.school_id == school_id,
+            AcademicYear.is_active.is_(True),
+        )
+        .first()
+    )
+    if not exists:
+        raise AppError("Academic year not found")
+
+
 def create_gallery_album(db: Session, school_id: int, data: dict, current_user: CurrentUser) -> GalleryAlbum:
     _validate_school_category(db, school_id, data.get("category_id"))
+    _validate_school_academic_year(db, school_id, data.get("academic_year_id"))
     album = GalleryAlbum(school_id=school_id, created_by=current_user.user_id, **data)
-    if album.publication_status == "published" and not album.published_at:
+    if album.publication_status == "published":
         album.published_at = datetime.utcnow()
     db.add(album)
     db.commit()
@@ -612,9 +732,12 @@ def update_gallery_album(db: Session, school_id: int, album_id: int, data: dict)
     # them and make it impossible to publish a draft through the API.
     album = get_album_for_write(db, school_id, album_id)
     _validate_school_category(db, school_id, data.get("category_id"))
+    if "academic_year_id" in data:
+        _validate_school_academic_year(db, school_id, data["academic_year_id"])
+    was_published = album.publication_status == "published"
     for key, value in data.items():
         setattr(album, key, value)
-    if album.publication_status == "published" and not album.published_at:
+    if album.publication_status == "published" and not was_published:
         album.published_at = datetime.utcnow()
     db.commit()
     db.refresh(album)
@@ -634,20 +757,7 @@ def set_media_students(db: Session, school_id: int, media_id: int, student_ids: 
     media = db.query(Media).filter(Media.media_id == media_id, Media.school_id == school_id).first()
     if not media:
         raise NotFoundError("Media not found")
-    unique_ids = sorted(set(student_ids))
-    if unique_ids:
-        found = {
-            row[0]
-            for row in db.query(Student.student_id)
-            .filter(
-                Student.school_id == school_id,
-                Student.is_active.is_(True),
-                Student.student_id.in_(unique_ids),
-            )
-            .all()
-        }
-        if found != set(unique_ids):
-            raise AppError("Student association is not valid for this school")
+    unique_ids = validate_student_ids(db, school_id, student_ids)
     db.query(GalleryMediaStudent).filter(GalleryMediaStudent.media_id == media_id).delete(
         synchronize_session=False
     )

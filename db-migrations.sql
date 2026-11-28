@@ -981,26 +981,40 @@ FROM schoolers.pilots p
 JOIN schoolers.staff s ON s.staff_id = p.staff_id
 WHERE t.pilot_id = p.pilot_id AND t.driver_name IS NULL;
 
--- Legacy trips have no stored schedule. Seed the snapshot from the timetable
--- once, at migration time; later stop-time edits must not rewrite it again.
-UPDATE schoolers.trips t
-SET scheduled_start = (
-        SELECT rs.stop_time
-        FROM schoolers.route_stops rs
-        WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
-          AND rs.stop_time IS NOT NULL
-        ORDER BY rs.stop_order, rs.stop_id
-        LIMIT 1
-    ),
-    scheduled_end = (
-        SELECT rs.stop_time
-        FROM schoolers.route_stops rs
-        WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
-          AND rs.stop_time IS NOT NULL
-        ORDER BY rs.stop_order DESC, rs.stop_id DESC
-        LIMIT 1
-    )
-WHERE t.scheduled_start IS NULL AND t.scheduled_end IS NULL;
+-- Legacy trip snapshots are seeded once and then pinned behind a marker. A
+-- null time is a legitimate snapshot value, so it must never be used as the
+-- "not migrated yet" signal on later reruns.
+CREATE TABLE IF NOT EXISTS schoolers.trip_history_backfill_markers (
+    marker TEXT PRIMARY KEY,
+    applied_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM schoolers.trip_history_backfill_markers
+         WHERE marker = 'trip_history_snapshot_v1'
+    ) THEN
+        UPDATE schoolers.trips t
+        SET scheduled_start = (
+                SELECT rs.stop_time
+                FROM schoolers.route_stops rs
+                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+                  AND rs.stop_time IS NOT NULL
+                ORDER BY rs.stop_order, rs.stop_id
+                LIMIT 1
+            ),
+            scheduled_end = (
+                SELECT rs.stop_time
+                FROM schoolers.route_stops rs
+                WHERE rs.route_id = t.route_id AND rs.stop_type = t.direction
+                  AND rs.stop_time IS NOT NULL
+                ORDER BY rs.stop_order DESC, rs.stop_id DESC
+                LIMIT 1
+            )
+        WHERE t.scheduled_start IS NULL AND t.scheduled_end IS NULL;
+    END IF;
+END $$;
 
 ALTER TABLE schoolers.trips
     ALTER COLUMN vehicle SET NOT NULL;
@@ -1052,45 +1066,63 @@ ALTER TABLE schoolers.trip_students
         REFERENCES schoolers.route_stops(stop_id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS scheduled_time VARCHAR(15);
 
--- Best-effort backfill for trips created before participation was snapshotted.
--- New trips set these fields at creation from the route's own assignment.
+-- Best-effort, one-time backfill for trips created before participation was
+-- snapshotted. The trip's own route is part of every join: a later assignment
+-- on another route must never rewrite an older trip's snapshot. A null time
+-- stays null when no matching assignment exists.
 --
 -- PostgreSQL does not allow the UPDATE target (`ts`) to be referenced from a
 -- JOIN ... ON inside the FROM clause, so each column is filled with its own
 -- correlated subquery instead of a joined FROM row.
-UPDATE schoolers.trip_students ts
-SET is_rider = COALESCE((
-        SELECT CASE
-            WHEN rs.student_id IS NULL THEN false
-            WHEN t.direction = 'pickup' AND rs.pickup_stop_id IS NOT NULL THEN true
-            WHEN t.direction = 'drop' AND rs.drop_stop_id IS NOT NULL THEN true
-            ELSE false
-        END
-        FROM schoolers.trips t
-        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-        WHERE t.trip_id = ts.trip_id
-    ), false),
-    scheduled_stop_id = (
-        SELECT CASE
-            WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
-            ELSE rs.drop_stop_id
-        END
-        FROM schoolers.trips t
-        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-        WHERE t.trip_id = ts.trip_id
-    ),
-    scheduled_time = (
-        SELECT stop_row.stop_time
-        FROM schoolers.trips t
-        LEFT JOIN schoolers.route_students rs ON rs.student_id = ts.student_id
-        LEFT JOIN schoolers.route_stops stop_row
-            ON stop_row.stop_id = CASE
-                WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
-                ELSE rs.drop_stop_id
-            END
-        WHERE t.trip_id = ts.trip_id
-    )
-WHERE ts.scheduled_time IS NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM schoolers.trip_history_backfill_markers
+         WHERE marker = 'trip_history_snapshot_v1'
+    ) THEN
+        UPDATE schoolers.trip_students ts
+        SET is_rider = COALESCE((
+                SELECT CASE
+                    WHEN rs.student_id IS NULL THEN false
+                    WHEN t.direction = 'pickup' AND rs.pickup_stop_id IS NOT NULL THEN true
+                    WHEN t.direction = 'drop' AND rs.drop_stop_id IS NOT NULL THEN true
+                    ELSE false
+                END
+                FROM schoolers.trips t
+                LEFT JOIN schoolers.route_students rs
+                    ON rs.student_id = ts.student_id AND rs.route_id = t.route_id
+                WHERE t.trip_id = ts.trip_id
+            ), false),
+            scheduled_stop_id = (
+                SELECT CASE
+                    WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+                    ELSE rs.drop_stop_id
+                END
+                FROM schoolers.trips t
+                LEFT JOIN schoolers.route_students rs
+                    ON rs.student_id = ts.student_id AND rs.route_id = t.route_id
+                WHERE t.trip_id = ts.trip_id
+            ),
+            scheduled_time = (
+                SELECT stop_row.stop_time
+                FROM schoolers.trips t
+                LEFT JOIN schoolers.route_students rs
+                    ON rs.student_id = ts.student_id AND rs.route_id = t.route_id
+                LEFT JOIN schoolers.route_stops stop_row
+                    ON stop_row.stop_id = CASE
+                        WHEN t.direction = 'pickup' THEN rs.pickup_stop_id
+                        ELSE rs.drop_stop_id
+                    END
+                   AND stop_row.route_id = t.route_id
+                WHERE t.trip_id = ts.trip_id
+            )
+        WHERE ts.scheduled_time IS NULL;
+
+        INSERT INTO schoolers.trip_history_backfill_markers (marker)
+        VALUES ('trip_history_snapshot_v1')
+        ON CONFLICT DO NOTHING;
+    END IF;
+END $$;
 
 -- One scheduled run per (route, date, leg). Prevents a pilot accidentally
 -- starting two pickup trips for the same route on the same day; a cancelled
@@ -1127,6 +1159,38 @@ CREATE TABLE IF NOT EXISTS schoolers.trip_stop_progress (
 
 CREATE INDEX IF NOT EXISTS trip_stop_progress_trip_idx
     ON schoolers.trip_stop_progress (trip_id);
+
+-- Completed trips recorded before this table existed still have their live
+-- progress rows. Copy them once, keyed by (trip_id, stop_id), without touching
+-- rows already written by the trip-scoped pilot actions.
+INSERT INTO schoolers.trip_stop_progress (
+    trip_id, stop_id, scheduled_time,
+    arrived_at, pickup_completed_at, drop_completed_at,
+    is_completed, created_at, modified_by, modified_at
+)
+SELECT
+    rsp.trip_id,
+    rsp.stop_id,
+    rs.stop_time,
+    rsp.arrived_at,
+    rsp.pickup_completed_at,
+    rsp.drop_completed_at,
+    rsp.is_completed,
+    COALESCE(rsp.modified_at, now()),
+    rsp.modified_by,
+    COALESCE(rsp.modified_at, now())
+FROM schoolers.route_stop_progress rsp
+JOIN schoolers.trips t
+    ON t.trip_id = rsp.trip_id AND t.route_id = rsp.route_id
+JOIN schoolers.route_stops rs
+    ON rs.stop_id = rsp.stop_id
+WHERE rsp.trip_id IS NOT NULL
+ON CONFLICT (trip_id, stop_id) DO NOTHING;
+
+-- Removed stops are retired, not deleted: trip history joins this row for
+-- immutable stop name/order and completed-trip progress must survive removal.
+ALTER TABLE schoolers.route_stops
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
 
 -- ============================================================================
 -- STUDENT ROLL NUMBERS: auto-generated, school-scoped, unique
@@ -1720,12 +1784,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted_offer
 UPDATE schoolers.barter_requests AS duplicate
    SET status = 'rejected', updated_at = now()
  WHERE duplicate.status IN ('pending', 'countered')
+   AND duplicate.requester_user_id IS NOT NULL
    AND EXISTS (
        SELECT 1
          FROM schoolers.barter_requests AS keeper
         WHERE keeper.school_id = duplicate.school_id
           AND keeper.listing_id = duplicate.listing_id
-          AND keeper.requester_user_id IS NOT DISTINCT FROM duplicate.requester_user_id
+          AND keeper.requester_user_id = duplicate.requester_user_id
           AND keeper.status IN ('pending', 'countered', 'accepted')
           AND (
               keeper.status = 'accepted'
@@ -1746,7 +1811,7 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_categories (
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     name VARCHAR(80) NOT NULL,
     is_active BOOLEAN NOT NULL DEFAULT true,
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT uq_gallery_category_school_name UNIQUE (school_id, name)
 );
@@ -1763,14 +1828,19 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_albums (
     visibility VARCHAR(20) NOT NULL DEFAULT 'parents',
     publication_status VARCHAR(20) NOT NULL DEFAULT 'published',
     created_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
-    published_at TIMESTAMP DEFAULT now(),
+    published_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT now(),
     is_active BOOLEAN NOT NULL DEFAULT true,
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT ck_gallery_album_visibility CHECK (visibility IN ('parents', 'private', 'staff')),
     CONSTRAINT ck_gallery_album_publication CHECK (publication_status IN ('published', 'draft', 'archived'))
 );
+
+ALTER TABLE schoolers.gallery_albums ALTER COLUMN published_at DROP DEFAULT;
+UPDATE schoolers.gallery_albums
+   SET published_at = created_at
+ WHERE published_at IS NULL AND publication_status = 'published';
 
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS description VARCHAR(500);
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS thumbnail_url VARCHAR(255);
@@ -1779,21 +1849,36 @@ ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS album_id INTEGER;
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS visibility VARCHAR(20) NOT NULL DEFAULT 'parents';
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS publication_status VARCHAR(20) NOT NULL DEFAULT 'published';
 ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS allow_download BOOLEAN NOT NULL DEFAULT true;
-ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS published_at TIMESTAMP DEFAULT now();
+-- Existing rows must keep their real age; the repository falls back to
+-- created_at and only stamps a publication date on an explicit publish.
+ALTER TABLE schoolers.media ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+ALTER TABLE schoolers.media ALTER COLUMN published_at DROP DEFAULT;
+UPDATE schoolers.media
+   SET published_at = created_at
+ WHERE published_at IS NULL AND publication_status = 'published';
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'media_album_fk') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'media_album_fk'
+    ) THEN
         ALTER TABLE schoolers.media
             ADD CONSTRAINT media_album_fk FOREIGN KEY (album_id)
             REFERENCES schoolers.gallery_albums(album_id) ON DELETE SET NULL;
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_gallery_media_visibility') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'ck_gallery_media_visibility'
+    ) THEN
         ALTER TABLE schoolers.media
             ADD CONSTRAINT ck_gallery_media_visibility
             CHECK (visibility IN ('parents', 'private', 'staff'));
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'ck_gallery_media_publication') THEN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+         WHERE conrelid = 'schoolers.media'::regclass AND conname = 'ck_gallery_media_publication'
+    ) THEN
         ALTER TABLE schoolers.media
             ADD CONSTRAINT ck_gallery_media_publication
             CHECK (publication_status IN ('published', 'draft', 'archived'));
@@ -1806,7 +1891,7 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_media_students (
     student_id INTEGER NOT NULL REFERENCES schoolers.students(student_id) ON DELETE CASCADE,
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     created_at TIMESTAMP DEFAULT now(),
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT uq_gallery_media_student UNIQUE (media_id, student_id)
 );
@@ -1823,10 +1908,45 @@ CREATE TABLE IF NOT EXISTS schoolers.gallery_media_reports (
     reviewed_at TIMESTAMP,
     resolution VARCHAR(500),
     created_at TIMESTAMP DEFAULT now(),
-    modified_by INTEGER,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at TIMESTAMP DEFAULT now(),
     CONSTRAINT ck_gallery_report_status CHECK (status IN ('open', 'in_review', 'resolved', 'dismissed'))
 );
+
+-- Older versions stored audit user ids without the ORM's ON DELETE SET NULL
+-- foreign key. Repair both the columns and any already-provisioned tables.
+DO $$
+DECLARE
+    item RECORD;
+BEGIN
+    FOR item IN
+        SELECT table_name, constraint_name FROM (VALUES
+            ('gallery_categories', 'gallery_categories_modified_by_fkey'),
+            ('gallery_albums', 'gallery_albums_modified_by_fkey'),
+            ('gallery_media_students', 'gallery_media_students_modified_by_fkey'),
+            ('gallery_media_reports', 'gallery_media_reports_modified_by_fkey')
+        ) AS t(table_name, constraint_name)
+    LOOP
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint
+             WHERE conrelid = ('schoolers.' || item.table_name)::regclass
+               AND conname = item.constraint_name
+        ) THEN
+            EXECUTE format(
+                'UPDATE schoolers.%I SET modified_by = NULL '
+                'WHERE modified_by IS NOT NULL AND NOT EXISTS '
+                '(SELECT 1 FROM schoolers.users u WHERE u.user_id = modified_by)',
+                item.table_name
+            );
+            EXECUTE format(
+                'ALTER TABLE schoolers.%I ADD CONSTRAINT %I '
+                'FOREIGN KEY (modified_by) REFERENCES schoolers.users(user_id) '
+                'ON DELETE SET NULL',
+                item.table_name, item.constraint_name
+            );
+        END IF;
+    END LOOP;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_gallery_category_school ON schoolers.gallery_categories (school_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_gallery_album_school_published ON schoolers.gallery_albums (school_id, is_active, event_date);
@@ -1834,3 +1954,23 @@ CREATE INDEX IF NOT EXISTS idx_gallery_media_school_published ON schoolers.media
 CREATE INDEX IF NOT EXISTS idx_gallery_media_album ON schoolers.media (album_id);
 CREATE INDEX IF NOT EXISTS idx_gallery_media_student_school ON schoolers.gallery_media_students (school_id, student_id);
 CREATE INDEX IF NOT EXISTS idx_gallery_report_school_status ON schoolers.gallery_media_reports (school_id, status, created_at);
+
+-- One active report per parent and media item. Deleted users leave NULL
+-- reporter ids, which the partial unique index intentionally permits.
+UPDATE schoolers.gallery_media_reports AS duplicate
+   SET status = 'dismissed', reviewed_at = now()
+ WHERE duplicate.status IN ('open', 'in_review')
+   AND duplicate.reported_by IS NOT NULL
+   AND EXISTS (
+       SELECT 1
+         FROM schoolers.gallery_media_reports AS keeper
+        WHERE keeper.school_id = duplicate.school_id
+          AND keeper.media_id = duplicate.media_id
+          AND keeper.reported_by = duplicate.reported_by
+          AND keeper.status IN ('open', 'in_review')
+          AND keeper.report_id > duplicate.report_id
+   );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_gallery_report_active
+    ON schoolers.gallery_media_reports (school_id, media_id, reported_by)
+    WHERE status IN ('open', 'in_review');

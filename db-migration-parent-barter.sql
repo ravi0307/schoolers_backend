@@ -291,12 +291,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_barter_requests_one_accepted_offer
 UPDATE schoolers.barter_requests AS duplicate
    SET status = 'rejected', updated_at = now()
  WHERE duplicate.status IN ('pending', 'countered')
+   AND duplicate.requester_user_id IS NOT NULL
    AND EXISTS (
        SELECT 1
          FROM schoolers.barter_requests AS keeper
         WHERE keeper.school_id = duplicate.school_id
           AND keeper.listing_id = duplicate.listing_id
-          AND keeper.requester_user_id IS NOT DISTINCT FROM duplicate.requester_user_id
+          AND keeper.requester_user_id = duplicate.requester_user_id
           AND keeper.status IN ('pending', 'countered', 'accepted')
           AND (
               keeper.status = 'accepted'

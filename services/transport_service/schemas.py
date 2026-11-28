@@ -194,6 +194,7 @@ class StopRead(BaseModel):
     drop_order: int | None
     pickup_stop_id: int | None = None
     drop_stop_id: int | None = None
+    is_active: bool = True
 
 
 

@@ -17,10 +17,11 @@ from fastapi.params import File as FileParam, Form as FormParam, Query as QueryP
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from common.config import settings
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import Media, School
+from common.models import School
 from common.parent_notifications import (
     notify_parents_for_parent_ids,
     parents_for_class,
@@ -42,6 +43,7 @@ import thumbnails
 from schemas import (
     GalleryAcademicYearRead,
     GalleryAlbumCreate,
+    GalleryAlbumUpdate,
     GalleryCategoryCreate,
     GalleryCategoryRead,
     GalleryReportCreate,
@@ -84,6 +86,15 @@ def _get_school_name(db: Session, school_id: int) -> str:
 
 def _media_kind_for(content_type: str) -> str:
     return "video" if content_type in ALLOWED_VIDEO_TYPES else "image"
+
+
+def _file_response(path: Path, filename: str) -> FileResponse:
+    """Serve bytes without caching; sandbox legacy SVG on the API origin."""
+    media_type = media_type_for_filename(filename)
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if media_type == "image/svg+xml":
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 # Path shapes minted by older seed/import scripts. New uploads only ever use
@@ -136,51 +147,73 @@ async def upload_media(
 ):
     description = _plain(description)
     album_id = _plain(album_id)
+    class_id = _plain(class_id)
     student_ids = _plain(student_ids, [])
 
     content_type = file.content_type or ""
     data = await file.read()
+    # Reject oversized payloads before decoding them: an attacker should not
+    # be able to spend CPU decompressing a multi-gigabyte raster to learn that
+    # the upload was too large.
+    if len(data) > settings.UPLOAD_MAX_BYTES:
+        raise AppError("Media file must be 5 MB or smaller")
     try:
         validate_media_content(data, content_type)
     except ValueError as exc:
         raise AppError(str(exc)) from exc
     school_name = _get_school_name(db, school_id)
+
+    # Validate every write target before a file exists: a missing album, an
+    # unlinked teacher, or a foreign child must not leave an orphaned upload.
+    album = repo.get_album_for_write(db, school_id, album_id) if album_id is not None else None
+    student_ids = repo.validate_student_ids(db, school_id, student_ids)
+    poster_name = repo.resolve_poster_name(db, current_user)
+
     try:
         filename = save_media(data, content_type, school_id=school_id, school_name=school_name)
     except ValueError as exc:
         raise AppError(str(exc)) from exc
-
-    if album_id is not None:
-        repo.get_album_for_write(db, school_id, album_id)
     media_kind = _media_kind_for(content_type)
     thumbnail_url = (
         thumbnails.generate_thumbnail(data, filename, school_id, school_name)
         if media_kind == "image"
         else None
     )
+    file_url = f"/api/v1/media/files/{filename}"
 
-    media = repo.create_media(
-        db,
-        school_id,
-        {
-            "title": title,
-            "description": description,
-            "posted_by": repo.resolve_poster_name(db, current_user),
-            # Ownership is what later lets this uploader edit or remove the row,
-            # so it is recorded here from the session and never from the client.
-            "uploader_user_id": current_user.user_id,
-            "class_id": class_id,
-            "album_id": album_id,
-            "file_url": f"/api/v1/media/files/{filename}",
-            "media_kind": media_kind,
-            "thumbnail_url": thumbnail_url,
-            "visibility": "parents",
-            "publication_status": "published",
-            "allow_download": True,
-        },
-    )
-    if student_ids:
-        repo.set_media_students(db, school_id, media.media_id, student_ids)
+    try:
+        media = repo.create_media_with_students(
+            db,
+            school_id,
+            {
+                "title": title,
+                "description": description,
+                "posted_by": poster_name,
+                # Ownership is what later lets this uploader edit or remove the
+                # row, so it comes from the session, never from the client.
+                "uploader_user_id": current_user.user_id,
+                "class_id": class_id,
+                "album_id": album_id,
+                "file_url": file_url,
+                "media_kind": media_kind,
+                "thumbnail_url": thumbnail_url,
+                "visibility": "parents",
+                "publication_status": "published",
+                "allow_download": True,
+            },
+            student_ids,
+        )
+    except Exception:
+        db.rollback()
+        delete_stored_media(file_url, school_id=school_id, school_name=school_name, category=media_kind)
+        if thumbnail_url:
+            delete_stored_media(thumbnail_url, school_id=school_id, school_name=school_name, category="images")
+        raise
+
+    # Draft/private albums stay valid upload targets, but their titles and
+    # links must not be pushed to parents while gallery reads hide the item.
+    if album is not None and not repo.album_is_parent_visible(album):
+        return media
 
     if student_ids:
         recipients = []
@@ -245,61 +278,68 @@ def serve_nested_media_file(
     return _serve_media_file(file_path, expires, token, db)
 
 
-def _serve_media_file(file_path, expires, token, db):
-    basename = _safe_media_basename(file_path)
-    parts = Path(file_path).parts
+def _storage_location(file_url: str, media_kind: str | None = None, thumbnail: bool = False):
+    """Validate a stored key and resolve its category directory.
 
-    # Look up the media row to get school context for school-scoped path
-    # resolution. Draft, archived, private and soft-deleted rows have no
-    # browser route to their bytes, even if a filename is guessed.
-    media = (
-        db.query(Media)
-        .filter(
-            Media.file_url == f"/api/v1/media/files/{file_path}",
-            Media.is_active.is_(True),
-            Media.publication_status == "published",
-            Media.visibility == "parents",
-        )
-        .first()
-    )
-    expires = _plain(expires)
-    token = _plain(token)
-    if media and token and not verify_media_signature(token, expires or "", media.media_id, media.school_id):
+    Preview, download and thumbnails all go through here so a nested legacy
+    image key cannot resolve to the videos directory (or vice versa).
+    """
+    if not file_url:
         raise NotFoundError("File not found")
-
-    # A nested key only makes sense when the owning row is available: it is
-    # what ties the path to a school id and prevents guessing files by path.
-    if len(parts) > 1 and not media:
+    prefix = "/api/v1/media/files/"
+    key = file_url[len(prefix):] if file_url.startswith(prefix) else file_url
+    basename = _safe_media_basename(key)
+    if "?" in basename or "#" in basename:
         raise NotFoundError("File not found")
-    if len(parts) == 3 and media and not parts[0].startswith(f"{media.school_id}-"):
-        raise NotFoundError("File not found")
-
-    school_id = media.school_id if media else None
-    school = (
-        db.query(School).filter(School.school_id == school_id).first()
-        if school_id
+    parts = Path(key).parts
+    nested_category = parts[-2] if len(parts) > 1 else None
+    expected_category = (
+        "images"
+        if thumbnail or media_kind == "image"
+        else "videos"
+        if media_kind == "video"
         else None
     )
-    # Map media_kind ("image"/"video") to the category directory name
-    # ("images"/"videos") used when storing files. Older rows may have only
-    # the nested key's category, which is validated against the allowlist by
-    # _safe_media_basename above.
-    category_map = {"image": "images", "video": "videos"}
-    expected_category = category_map.get(media.media_kind) if media else None
-    nested_category = parts[-2] if len(parts) > 1 else None
     if expected_category and nested_category and nested_category != expected_category:
         raise NotFoundError("File not found")
-    category = expected_category or nested_category
+    return basename, expected_category or nested_category or "images", parts
+
+
+def _serve_media_file(file_path, expires, token, db):
+    expires = _plain(expires)
+    token = _plain(token)
+    file_url = f"/api/v1/media/files/{file_path}"
+
+    # Every byte served here needs a visible owning row. That row supplies the
+    # school context and the same album-aware predicate gallery reads use, so
+    # hiding a draft/private album immediately invalidates an issued link.
+    media = repo.visible_media_for_file(db, file_url)
+    if not media:
+        raise NotFoundError("File not found")
+    if token and not verify_media_signature(
+        token, expires or "", media.media_id, media.school_id
+    ):
+        raise NotFoundError("File not found")
+
+    basename, category, parts = _storage_location(
+        file_url,
+        media_kind=media.media_kind,
+        thumbnail=media.thumbnail_url == file_url,
+    )
+    if len(parts) == 3 and not parts[0].startswith(f"{media.school_id}-"):
+        raise NotFoundError("File not found")
+
+    school = db.query(School).filter(School.school_id == media.school_id).first()
     try:
         path = resolve_upload_path(
             basename,
-            school_id=school_id,
+            school_id=media.school_id,
             school_name=school.name if school else None,
             category=category,
         )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
-    return FileResponse(path, media_type=media_type_for_filename(basename))
+    return _file_response(path, basename)
 
 
 @router.patch("/{media_id}", response_model=MediaRead)
@@ -362,6 +402,7 @@ async def update_media(
             )
 
     previous_file_url = media.file_url
+    previous_thumbnail_url = media.thumbnail_url
     original_media_kind = media.media_kind  # Capture before update_media changes it
     updated = repo.update_media(
         db,
@@ -381,7 +422,19 @@ async def update_media(
     # file, so a failure here can never leave a dangling reference.
     if new_file_url is not None:
         school_name = _get_school_name(db, school_id)
-        delete_stored_media(previous_file_url, school_id=school_id, school_name=school_name, category=original_media_kind)
+        delete_stored_media(
+            previous_file_url,
+            school_id=school_id,
+            school_name=school_name,
+            category=original_media_kind,
+        )
+        if previous_thumbnail_url and previous_thumbnail_url != new_file_url:
+            delete_stored_media(
+                previous_thumbnail_url,
+                school_id=school_id,
+                school_name=school_name,
+                category="images",
+            )
     return updated
 
 
@@ -489,6 +542,7 @@ def parent_gallery_media(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent")),
 ):
+    child_id = _plain(child_id)
     if child_id is not None:
         repo.require_child(db, school_id, current_user, child_id)
     return ParentGalleryPage.model_validate(
@@ -597,13 +651,13 @@ def parent_gallery_media_download(
     current_user: CurrentUser = Depends(require_role("parent")),
 ):
     media = repo.parent_media_row(db, school_id, media_id)
-    if not media.allow_download:
+    if not media.allow_download or not media.file_url:
         raise ForbiddenError("Download is not permitted for this media")
+    basename, category, _ = _storage_location(media.file_url, media_kind=media.media_kind)
     school = db.query(School).filter(School.school_id == school_id).first()
-    category = "images" if media.media_kind == "image" else "videos"
     try:
         path = resolve_upload_path(
-            Path(media.file_url).name,
+            basename,
             school_id=school_id,
             school_name=school.name if school else None,
             category=category,
@@ -617,12 +671,15 @@ def parent_gallery_media_download(
         school_id,
         current_user.user_id,
     )
-    suffix = Path(media.file_url).suffix or ".bin"
+    suffix = Path(basename).suffix or ".bin"
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    if media_type_for_filename(basename) == "image/svg+xml":
+        headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
     return FileResponse(
         path,
-        media_type=media_type_for_filename(Path(media.file_url).name),
+        media_type=media_type_for_filename(basename),
         filename=f"gallery-media-{media.media_id}{suffix}",
-        headers={"Cache-Control": "private, no-store"},
+        headers=headers,
     )
 
 
@@ -725,7 +782,7 @@ def create_gallery_album(
     album = repo.create_gallery_album(
         db, school_id, payload.model_dump(), current_user
     )
-    if album.publication_status == "published":
+    if repo.album_is_parent_visible(album):
         _notify_gallery(
             db,
             background_tasks,
@@ -743,21 +800,24 @@ def create_gallery_album(
 @router.patch("/gallery/albums/{album_id}", response_model=ParentAlbumRead)
 def update_gallery_album(
     album_id: int,
-    payload: GalleryAlbumCreate,
+    payload: GalleryAlbumUpdate,
     background_tasks: BackgroundTasks = None,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin", "staff")),
 ):
     repo.get_album_for_write(db, school_id, album_id)
-    if not payload.title.strip():
+    data = payload.model_dump(exclude_unset=True)
+    if "title" in data and (not data["title"] or not data["title"].strip()):
         raise AppError("Album title cannot be empty")
-    if payload.visibility not in ("parents", "private", "staff"):
+    if "visibility" in data and data["visibility"] not in ("parents", "private", "staff"):
         raise AppError("Invalid album visibility")
-    if payload.publication_status not in ("published", "draft", "archived"):
+    if "publication_status" in data and data["publication_status"] not in (
+        "published", "draft", "archived"
+    ):
         raise AppError("Invalid publication status")
-    album = repo.update_gallery_album(db, school_id, album_id, payload.model_dump())
-    if album.publication_status == "published":
+    album = repo.update_gallery_album(db, school_id, album_id, data)
+    if repo.album_is_parent_visible(album):
         _notify_gallery(
             db,
             background_tasks,

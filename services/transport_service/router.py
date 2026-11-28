@@ -803,10 +803,14 @@ def _notify_trip_lifecycle(
     source_type: str,
     background_tasks: BackgroundTasks | None = None,
     reason: str | None = None,
-) -> None:
+) -> list:
     """Tell every affected family about a whole-journey event through the
     existing parent-notification infrastructure. One notification per student,
     deduplicated by the trip/student/event key on the notification row.
+
+    Rows are created but not committed: the caller commits them together with
+    the trip status change so a notification failure cannot leave an alert-less
+    completed or cancelled trip behind.
 
     Only children snapshotted as riders of this trip's own leg are notified.
     The school check is a second boundary for legacy rows created before that
@@ -844,9 +848,7 @@ def _notify_trip_lifecycle(
                 deep_link="/parent/trips",
             )
         )
-    if created:
-        db.commit()
-        schedule_deliveries(background_tasks, created)
+    return created
 
 
 @trips_router.post("/{trip_id}/complete", response_model=AdminTripDetailRead)
@@ -860,15 +862,20 @@ def complete_trip(
     """in_progress -> completed; records ended_at (server time). Pending
     TripStudent outcomes are left pending - finalization stays explicit."""
     _require_own_school(school_id, current_user)
-    trip = repo.transition_trip(db, school_id, trip_id, current_user, "completed")
-    _notify_trip_lifecycle(
+    trip = repo.transition_trip(
+        db, school_id, trip_id, current_user, "completed", commit=False
+    )
+    created = _notify_trip_lifecycle(
         db,
         trip,
         title="Journey completed",
         event_label="journey completed",
         source_type="trip_completed",
-        background_tasks=background_tasks,
     )
+    db.commit()
+    db.refresh(trip)
+    if created:
+        schedule_deliveries(background_tasks, created)
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
 
@@ -886,17 +893,20 @@ def cancel_trip(
     _require_own_school(school_id, current_user)
     trip = repo.transition_trip(
         db, school_id, trip_id, current_user, "cancelled",
-        reason=payload.cancellation_reason,
+        reason=payload.cancellation_reason, commit=False,
     )
-    _notify_trip_lifecycle(
+    created = _notify_trip_lifecycle(
         db,
         trip,
         title="Journey cancelled",
         event_label="journey cancelled",
         source_type="trip_cancelled",
-        background_tasks=background_tasks,
         reason=payload.cancellation_reason,
     )
+    db.commit()
+    db.refresh(trip)
+    if created:
+        schedule_deliveries(background_tasks, created)
     return repo.get_trip_detail(db, school_id, trip.trip_id)
 
 

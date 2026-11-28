@@ -1,11 +1,11 @@
 from datetime import date, datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class MediaCreate(BaseModel):
     class_id: int | None = None
-    title: str
+    title: str = Field(min_length=1, max_length=150)
     file_url: str
     media_kind: str
 
@@ -118,8 +118,8 @@ class ParentActivityPage(BaseModel):
 
 
 class GalleryReportCreate(BaseModel):
-    reason: str
-    description: str | None = None
+    reason: str = Field(min_length=1, max_length=40)
+    description: str | None = Field(default=None, max_length=1000)
 
 
 class GalleryReportRead(BaseModel):
@@ -138,8 +138,8 @@ class GalleryReportRead(BaseModel):
 
 
 class GalleryAlbumCreate(BaseModel):
-    title: str
-    description: str | None = None
+    title: str = Field(min_length=1, max_length=150)
+    description: str | None = Field(default=None, max_length=500)
     category_id: int | None = None
     event_date: date | None = None
     academic_year_id: int | None = None
@@ -147,5 +147,17 @@ class GalleryAlbumCreate(BaseModel):
     publication_status: str = "published"
 
 
+class GalleryAlbumUpdate(BaseModel):
+    """PATCH model: omitted visibility/status must stay untouched."""
+
+    title: str | None = Field(default=None, min_length=1, max_length=150)
+    description: str | None = Field(default=None, max_length=500)
+    category_id: int | None = None
+    event_date: date | None = None
+    academic_year_id: int | None = None
+    visibility: str | None = None
+    publication_status: str | None = None
+
+
 class GalleryCategoryCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=80)

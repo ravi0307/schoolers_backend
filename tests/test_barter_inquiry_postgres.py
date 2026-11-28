@@ -7,8 +7,8 @@ locking every recent thread for the rate check. These tests run the real
 repository functions on two independent PostgreSQL sessions.
 """
 import os
-import shutil
 import threading
+import time
 import unittest
 import uuid
 from contextlib import ExitStack
@@ -41,14 +41,15 @@ DSN = os.environ.get(
 class BarterInquiryPostgresLockTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not shutil.which("psql"):
+        cls.schema = "barter_locks_" + uuid.uuid4().hex[:8]
+        try:
+            import psycopg2
+        except ImportError:
             if EXPLICIT_DATABASE:
                 raise AssertionError(
-                    "SCHOOLERS_TEST_DATABASE_URL is set but psql is not installed"
-                )
-            raise unittest.SkipTest("psql is not installed")
-        cls.schema = "barter_locks_" + uuid.uuid4().hex[:8]
-        import psycopg2
+                    "SCHOOLERS_TEST_DATABASE_URL is set but psycopg2 is not installed"
+                ) from None
+            raise unittest.SkipTest("psycopg2 is not installed") from None
 
         try:
             conn = psycopg2.connect(DSN, connect_timeout=3)
@@ -68,8 +69,12 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         # cannot leave the throwaway schema behind.
         cls.addClassCleanup(cls._drop_schema)
 
-        url = make_url(DSN).set(query={"options": f"-csearch_path={cls.schema}"})
-        cls.engine = create_engine(url)
+        url = make_url(DSN)
+        query = dict(url.query)
+        search_path = f"-csearch_path={cls.schema}"
+        options = query.get("options")
+        query["options"] = f"{options} {search_path}" if options else search_path
+        cls.engine = create_engine(url.set(query=query))
         Base.metadata.create_all(
             cls.engine, tables=[Base.metadata.tables[name] for name in TABLES]
         )
@@ -221,18 +226,21 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
             for gate in gates:
                 stack.enter_context(gate)
             threads = [threading.Thread(target=target, args=(call,)) for call in work]
-            for thread in threads:
-                thread.start()
-            if lock_gate:
-                self.assertTrue(first_acquired.wait(10), "first worker did not lock")
-                self.assertTrue(second_started.wait(10), "second worker did not start")
-                self.assertFalse(
-                    second_acquired.wait(0.5),
-                    "second worker bypassed the lock held by the first",
-                )
-                release_first.set()
-            for thread in threads:
-                thread.join(timeout=30)
+            try:
+                for thread in threads:
+                    thread.start()
+                if lock_gate:
+                    self.assertTrue(first_acquired.wait(10), "first worker did not lock")
+                    self.assertTrue(second_started.wait(10), "second worker did not start")
+                    self._wait_for_db_lock_wait(second_acquired)
+                    release_first.set()
+            finally:
+                # Always release the first worker and join both before the
+                # patches are removed, including when a gate assertion fails.
+                if release_first is not None:
+                    release_first.set()
+                for thread in threads:
+                    thread.join(timeout=30)
         self.assertFalse([t for t in threads if t.is_alive()], "worker session hung")
         unexpected = [
             exc for exc in errors if not isinstance(exc, tuple(allowed_errors))
@@ -240,6 +248,32 @@ class BarterInquiryPostgresLockTests(unittest.TestCase):
         if unexpected:
             raise unexpected[0]
         return results, errors
+
+    @staticmethod
+    def _wait_for_db_lock_wait(second_acquired, timeout=10):
+        """Wait until Postgres reports a second session blocked on a row lock."""
+        import psycopg2
+
+        deadline = time.monotonic() + timeout
+        conn = psycopg2.connect(DSN, connect_timeout=3)
+        try:
+            with conn.cursor() as cur:
+                while time.monotonic() < deadline:
+                    if second_acquired.is_set():
+                        raise AssertionError(
+                            "second worker bypassed the lock held by the first"
+                        )
+                    cur.execute(
+                        "SELECT 1 FROM pg_stat_activity "
+                        "WHERE state = 'active' AND wait_event_type = 'Lock' "
+                        "AND query ILIKE '%FOR UPDATE%' LIMIT 1"
+                    )
+                    if cur.fetchone():
+                        return
+                    time.sleep(0.02)
+        finally:
+            conn.close()
+        raise AssertionError("second worker was never observed blocking in Postgres")
 
     def _messages(self, inquiry_id):
         session = self.Session()

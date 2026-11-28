@@ -665,6 +665,9 @@ class RouteStop(AuditColumnsMixin, Base):
     stop_time = Column(String(15), nullable=False)
     stop_type = Column(String(10), nullable=False)
     stop_order = Column(Integer, nullable=False, default=1)
+    # Removed stops are retired instead of deleted: completed trips join this
+    # row for historical stop order/name and must keep that reference.
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
 
 class RouteStudent(AuditColumnsMixin, Base):
@@ -1401,7 +1404,9 @@ class Media(AuditColumnsMixin, Base):
         String(20), nullable=False, default="published", server_default="published"
     )
     allow_download = Column(Boolean, nullable=False, default=True, server_default="true")
-    published_at = Column(DateTime, server_default=func.now())
+    # Only set when the row actually becomes parent-visible. Legacy rows fall
+    # back to created_at for display and sorting.
+    published_at = Column(DateTime)
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
@@ -1457,7 +1462,7 @@ class GalleryAlbum(AuditColumnsMixin, Base):
         String(20), nullable=False, default="published", server_default="published"
     )
     created_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
-    published_at = Column(DateTime, server_default=func.now())
+    published_at = Column(DateTime)
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
@@ -1512,6 +1517,13 @@ class GalleryMediaReport(AuditColumnsMixin, Base):
 
     __table_args__ = (
         Index("idx_gallery_report_school_status", "school_id", "status", "created_at"),
+        Index(
+            "idx_gallery_report_active",
+            "school_id", "media_id", "reported_by",
+            unique=True,
+            sqlite_where=text("status IN ('open', 'in_review')"),
+            postgresql_where=text("status IN ('open', 'in_review')"),
+        ),
         CheckConstraint(
             "status IN ('open', 'in_review', 'resolved', 'dismissed')",
             name="ck_gallery_report_status",
@@ -1610,6 +1622,20 @@ class BarterRequest(AuditColumnsMixin, Base):
             unique=True,
             sqlite_where=text("status IN ('pending', 'countered', 'accepted')"),
             postgresql_where=text("status IN ('pending', 'countered', 'accepted')"),
+        ),
+        Index(
+            "idx_barter_requests_one_accepted",
+            "listing_id",
+            unique=True,
+            sqlite_where=text("status = 'accepted'"),
+            postgresql_where=text("status = 'accepted'"),
+        ),
+        Index(
+            "idx_barter_requests_one_accepted_offer",
+            "exchange_listing_id",
+            unique=True,
+            sqlite_where=text("status = 'accepted' AND exchange_listing_id IS NOT NULL"),
+            postgresql_where=text("status = 'accepted' AND exchange_listing_id IS NOT NULL"),
         ),
     )
 

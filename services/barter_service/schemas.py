@@ -41,11 +41,28 @@ MAX_PRICE_AMOUNT = Decimal("9999999999.99")
 
 
 def _price_in_range(value) -> bool:
+    """Match the ``NUMERIC(12, 2)`` columns before a value reaches Postgres."""
     try:
         amount = Decimal(str(value))
     except (InvalidOperation, ValueError, TypeError):
         return False
-    return amount.is_finite() and 0 <= amount <= MAX_PRICE_AMOUNT
+    return (
+        amount.is_finite()
+        and amount.as_tuple().exponent >= -2
+        and 0 <= amount <= MAX_PRICE_AMOUNT
+    )
+
+
+def _price_display(amount) -> str:
+    """Format stored cents without general-format rounding surprises."""
+    if amount is None:
+        return "₹0"
+    return f"₹{Decimal(str(amount)).quantize(Decimal('0.01')):.2f}"
+
+
+def _trim_text(value):
+    """Trim before length validation so whitespace cannot satisfy min_length."""
+    return value.strip() if isinstance(value, str) else value
 
 
 def _parse_price_amount(value) -> float | None:
@@ -81,7 +98,7 @@ class BarterCreate(BaseModel):
     """
     title: str = Field(min_length=2, max_length=150)
     price: str | float | None = None
-    icon: str | None = None
+    icon: str | None = Field(default=None, max_length=10)
     listed_by: str | None = None
     description: str | None = None
     category: str | None = None
@@ -89,13 +106,18 @@ class BarterCreate(BaseModel):
     condition: str | None = None
     price_amount: float | None = None
     negotiable: bool = False
-    exchange_item: str | None = None
+    exchange_item: str | None = Field(default=None, max_length=150)
     exchange_preferences: str | None = None
-    pickup_location: str | None = None
+    pickup_location: str | None = Field(default=None, max_length=120)
     availability_notes: str | None = None
     status: str = "active"
     expires_at: datetime | None = None
     image_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _title_text(cls, value):
+        return _trim_text(value)
 
     @field_validator("category")
     @classmethod
@@ -149,7 +171,7 @@ class BarterCreate(BaseModel):
             # is only fatal when the listing is published.
             if self.status == "active" and amount is None:
                 raise ValueError("a published sale listing needs an asking price")
-            self.price = self.price or (f"₹{amount:g}" if amount is not None else "₹0")
+            self.price = self.price or _price_display(amount)
         elif self.listing_type == "free":
             self.price = "Free"
             self.price_amount = None
@@ -197,23 +219,37 @@ def normalize_legacy_update_payload(payload) -> dict:
 
 class BarterUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=2, max_length=150)
+    price: str | float | None = None
+    icon: str | None = Field(default=None, max_length=10)
     description: str | None = None
     category: str | None = None
     listing_type: str | None = None
     condition: str | None = None
     price_amount: float | None = None
     negotiable: bool | None = None
-    exchange_item: str | None = None
+    exchange_item: str | None = Field(default=None, max_length=150)
     exchange_preferences: str | None = None
-    pickup_location: str | None = None
+    pickup_location: str | None = Field(default=None, max_length=120)
     availability_notes: str | None = None
     expires_at: datetime | None = None
     image_ids: list[int] | None = None
+
+    @field_validator("title", "icon", mode="before")
+    @classmethod
+    def _trim_text_fields(cls, value):
+        return _trim_text(value)
 
     @field_validator("price_amount")
     @classmethod
     def _price_range(cls, value):
         if value is not None and not _price_in_range(value):
+            raise ValueError("price is outside the supported range")
+        return value
+
+    @field_validator("price")
+    @classmethod
+    def _legacy_price(cls, value):
+        if value is not None and _parse_price_amount(value) is None:
             raise ValueError("price is outside the supported range")
         return value
 
@@ -315,14 +351,21 @@ class RequestCreate(BaseModel):
     @field_validator("offered_price")
     @classmethod
     def _price(cls, value):
-        if value is not None and value < 0:
-            raise ValueError("offered price cannot be negative")
+        if value is not None and not _price_in_range(value):
+            raise ValueError("offered price is outside the supported range")
         return value
 
 
 class CounterUpdate(BaseModel):
     counter_price: float = Field(gt=0)
     message: str | None = None
+
+    @field_validator("counter_price")
+    @classmethod
+    def _price(cls, value):
+        if not _price_in_range(value) or value < Decimal("0.01"):
+            raise ValueError("counter price must be at least 0.01 and have at most two decimals")
+        return value
 
 
 class BarterRequestRead(_DictModel):
@@ -390,9 +433,19 @@ class InquiryCreate(BaseModel):
     listing_id: int
     body: str = Field(min_length=1, max_length=2000)
 
+    @field_validator("body", mode="before")
+    @classmethod
+    def _body_text(cls, value):
+        return _trim_text(value)
+
 
 class InquiryReply(BaseModel):
     body: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("body", mode="before")
+    @classmethod
+    def _body_text(cls, value):
+        return _trim_text(value)
 
 
 class InquiryRead(_DictModel):

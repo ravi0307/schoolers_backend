@@ -389,7 +389,7 @@ def _route_response(route: Route, db: Session) -> dict:
         )
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == route.route_id)
+        .filter(RouteStop.route_id == route.route_id, RouteStop.is_active.is_(True))
         .all()
     )
     progress_rows = {
@@ -728,7 +728,7 @@ def complete_route(
     # All stops must be completed before completing the route.
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == route_id)
+        .filter(RouteStop.route_id == route_id, RouteStop.is_active.is_(True))
         .all()
     )
     progress_rows = {
@@ -853,7 +853,7 @@ def get_route_journey_detail(
         return None
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == route_id)
+        .filter(RouteStop.route_id == route_id, RouteStop.is_active.is_(True))
         .order_by(RouteStop.stop_order, RouteStop.stop_id)
         .all()
     )
@@ -1011,7 +1011,7 @@ def list_routes_with_journey(
         prog = progress_map.get(route.route_id, {})
         stops = (
             db.query(RouteStop)
-            .filter(RouteStop.route_id == route.route_id)
+            .filter(RouteStop.route_id == route.route_id, RouteStop.is_active.is_(True))
             .all()
         )
         total = len(stops)
@@ -1089,7 +1089,11 @@ def _stop_group(stops: list[RouteStop]) -> dict:
 def get_stop_group(db: Session, route_id: int, name: str) -> dict | None:
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == route_id, RouteStop.name == name)
+        .filter(
+            RouteStop.route_id == route_id,
+            RouteStop.name == name,
+            RouteStop.is_active.is_(True),
+        )
         .order_by(RouteStop.stop_order, RouteStop.stop_id)
         .all()
     )
@@ -1114,7 +1118,7 @@ def stops_for_routes(db: Session, route_ids: set[int]) -> dict[int, list[dict]]:
         return {}
     rows = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id.in_(route_ids))
+        .filter(RouteStop.route_id.in_(route_ids), RouteStop.is_active.is_(True))
         .order_by(RouteStop.route_id, RouteStop.stop_order, RouteStop.stop_id)
         .all()
     )
@@ -1127,7 +1131,7 @@ def stops_for_routes(db: Session, route_ids: set[int]) -> dict[int, list[dict]]:
 def list_stops(db: Session, route_id: int) -> list[dict]:
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == route_id)
+        .filter(RouteStop.route_id == route_id, RouteStop.is_active.is_(True))
         .order_by(RouteStop.stop_order, RouteStop.stop_id)
         .all()
     )
@@ -1135,13 +1139,19 @@ def list_stops(db: Session, route_id: int) -> list[dict]:
 
 
 def get_stop(db: Session, stop_id: int) -> RouteStop | None:
-    return db.query(RouteStop).filter(RouteStop.stop_id == stop_id).first()
+    return db.query(RouteStop).filter(
+        RouteStop.stop_id == stop_id, RouteStop.is_active.is_(True)
+    ).first()
 
 
 def update_stop(db: Session, stop: RouteStop, data: dict) -> dict:
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == stop.route_id, RouteStop.name == stop.name)
+        .filter(
+            RouteStop.route_id == stop.route_id,
+            RouteStop.name == stop.name,
+            RouteStop.is_active.is_(True),
+        )
         .all()
     )
     by_type = {item.stop_type: item for item in stops}
@@ -1177,9 +1187,14 @@ def update_stop(db: Session, stop: RouteStop, data: dict) -> dict:
 
 
 def remove_stop(db: Session, stop_id: int) -> None:
+    """Retire a stop instead of deleting it.
+
+    TripStopProgress rows for completed trips reference route_stops; a hard
+    delete would cascade away their recorded arrival/pickup/drop timestamps.
+    """
     stop = db.query(RouteStop).filter(RouteStop.stop_id == stop_id).first()
     if stop:
-        db.delete(stop)
+        stop.is_active = False
         db.commit()
 
 
@@ -1541,7 +1556,7 @@ def get_parent_vehicle_status(
 
     stops = (
         db.query(RouteStop)
-        .filter(RouteStop.route_id == route.route_id)
+        .filter(RouteStop.route_id == route.route_id, RouteStop.is_active.is_(True))
         .order_by(RouteStop.stop_order, RouteStop.stop_id)
         .all()
     )
@@ -2837,11 +2852,20 @@ def create_trip(db: Session, school_id: int, current_user, data: dict) -> dict:
     return get_trip_detail(db, school_id, trip.trip_id)
 
 
-def apply_transition(db: Session, trip: Trip, target: str, actor: int, reason: str | None = None) -> Trip:
+def apply_transition(
+    db: Session,
+    trip: Trip,
+    target: str,
+    actor: int,
+    reason: str | None = None,
+    commit: bool = True,
+) -> Trip:
     """The single place a trip changes status.
 
     Enforces the lifecycle matrix and stamps the appropriate audit/time/reason
     fields. `actor` is the authenticated user's user_id, never client-supplied.
+    Lifecycle routes pass ``commit=False`` so the status and its parent
+    notifications commit together (or roll back together).
     """
     previous = trip.status
     allowed = _LIFECYCLE_TRANSITIONS.get(previous, set())
@@ -2861,8 +2885,9 @@ def apply_transition(db: Session, trip: Trip, target: str, actor: int, reason: s
         trip.cancelled_at = utcnow()
         trip.cancelled_by = actor
         trip.cancellation_reason = reason
-    db.commit()
-    db.refresh(trip)
+    if commit:
+        db.commit()
+        db.refresh(trip)
     return trip
 
 
@@ -2874,6 +2899,7 @@ def transition_trip(
     target: str,
     reason: str | None = None,
     allow_pilot: bool = True,
+    commit: bool = True,
 ) -> Trip:
     """Resolve, authorize and apply a status transition in one step."""
     trip = _get_trip(db, school_id, trip_id)
@@ -2886,21 +2912,13 @@ def transition_trip(
             if trip.direction == "pickup"
             else TripStudent.drop_status
         )
-        assigned_stop_column = (
-            RouteStudent.pickup_stop_id
-            if trip.direction == "pickup"
-            else RouteStudent.drop_stop_id
-        )
+        # The trip snapshot decides who must be recorded. A live route
+        # assignment added or removed after creation cannot change the rule.
         pending = (
             db.query(TripStudent.student_id)
-            .join(
-                RouteStudent,
-                (RouteStudent.route_id == trip.route_id)
-                & (RouteStudent.student_id == TripStudent.student_id),
-            )
             .filter(
                 TripStudent.trip_id == trip.trip_id,
-                assigned_stop_column.isnot(None),
+                TripStudent.is_rider.is_(True),
                 status_column == "pending",
             )
             .first()
@@ -2908,7 +2926,9 @@ def transition_trip(
         if pending is not None:
             activity = "pickup" if trip.direction == "pickup" else "drop"
             raise AppError(f"Cannot complete trip while required {activity} activities are pending")
-    return apply_transition(db, trip, target, current_user.user_id, reason=reason)
+    return apply_transition(
+        db, trip, target, current_user.user_id, reason=reason, commit=commit
+    )
 
 
 def _validate_stop_for_trip(db: Session, trip: Trip, stop_id: int, required_type: str) -> int:

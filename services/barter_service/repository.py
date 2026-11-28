@@ -7,6 +7,7 @@ school cannot read, mutate or transact on another school's data even by
 passing a different id in the request.
 """
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import func, or_
@@ -33,16 +34,28 @@ try:  # the service runs with its own directory on PYTHONPATH
     from uploads import validate_image_bytes
 
     from schemas import (
-        CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES, _price_in_range,
+        CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES,
+        _parse_price_amount, _price_display, _price_in_range,
     )
 except ModuleNotFoundError:  # imported from the repository root by tests
     from services.barter_service.uploads import validate_image_bytes
 
     from services.barter_service.schemas import (
-        CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES, _price_in_range,
+        CATEGORIES, CONDITIONS, LISTING_STATUSES, LISTING_TYPES,
+        _parse_price_amount, _price_display, _price_in_range,
     )
 
 PAGE_SIZE_CAP = 100
+MIN_COUNTER_PRICE = Decimal("0.01")
+REDACTED_TITLE = "Unavailable listing"
+LISTING_STATUS_DRAFT = "draft"
+LISTING_TEXT_LIMITS = {
+    "title": 150,
+    "icon": 10,
+    "exchange_item": 150,
+    "pickup_location": 120,
+}
+INQUIRY_BODY_LIMIT = 2000
 
 TERMINAL_STATUSES = {"completed", "withdrawn", "expired"}
 ACTIVE_STATUSES = {"active", "reserved", "draft"}
@@ -113,15 +126,23 @@ def _listing_row(db: Session, school_id: int, listing_id: int) -> BarterListing:
     return listing
 
 
+def _listing_is_visible(listing: BarterListing) -> bool:
+    return bool(
+        listing.is_active
+        and listing.status == "active"
+        and (listing.expires_at is None or listing.expires_at > _now())
+    )
+
+
 def _visible_listing(db: Session, school_id: int, listing_id: int) -> BarterListing:
     listing = _listing_row(db, school_id, listing_id)
-    if (
-        not listing.is_active
-        or listing.status != "active"
-        or (listing.expires_at is not None and listing.expires_at <= _now())
-    ):
+    if not _listing_is_visible(listing):
         raise NotFoundError("Listing is not available")
     return listing
+
+
+def _listing_has_expired(listing: BarterListing) -> bool:
+    return listing.expires_at is not None and listing.expires_at <= _now()
 
 
 def _owns(listing: BarterListing, user_id: int, parent_name: str | None = None) -> bool:
@@ -176,28 +197,31 @@ def _images_for(db: Session, school_id: int, listing_id: int) -> list[dict]:
 
 
 def _image_for_attachment(db: Session, school_id: int, user_id: int, listing_id: int, image_id: int):
-    """Resolve one image the uploader may attach to this listing."""
-    return (
-        db.query(BarterImage)
-        .filter(
-            BarterImage.image_id == image_id,
-            BarterImage.school_id == school_id,
-            BarterImage.uploader_user_id == user_id,
-            BarterImage.is_active.is_(True),
-            or_(
-                BarterImage.listing_id.is_(None),
-                BarterImage.listing_id == listing_id,
-            ),
-        )
-        .first()
+    """Lock and re-read one image before deciding it may be claimed.
+
+    A listing lock serializes replacements on that listing, but two different
+    listings can race to claim the same detached image. Locking the image row
+    here makes the check-and-claim atomic; callers hold their listing lock for
+    the rest of the transaction.
+    """
+    query = db.query(BarterImage).filter(
+        BarterImage.image_id == image_id,
+        BarterImage.school_id == school_id,
+        BarterImage.uploader_user_id == user_id,
+        BarterImage.is_active.is_(True),
+        or_(
+            BarterImage.listing_id.is_(None),
+            BarterImage.listing_id == listing_id,
+        ),
     )
+    return _lock(query.populate_existing(), db).first()
 
 
 def _attach_images(
     db: Session, school_id: int, user_id: int, listing_id: int, image_ids: list[int]
 ) -> None:
     """Attach the desired image set, leaving images already attached intact."""
-    desired = list(dict.fromkeys(image_ids or []))
+    desired = sorted(dict.fromkeys(image_ids or []))
     if not desired:
         return
     attached_ids = {image["image_id"] for image in _images_for(db, school_id, listing_id)}
@@ -207,7 +231,7 @@ def _attach_images(
         if image_id in attached_ids:
             continue
         image = _image_for_attachment(db, school_id, user_id, listing_id, image_id)
-        if not image:
+        if not image or image.listing_id not in (None, listing_id):
             raise ForbiddenError("Image is not available for this listing")
         image.listing_id = listing_id
 
@@ -217,7 +241,7 @@ def _price_string(listing_type: str, amount) -> str:
         return "Free"
     if listing_type == "exchange":
         return "Exchange"
-    return f"₹{amount:g}" if amount is not None else "₹0"
+    return _price_display(amount)
 
 
 def _valid_price(amount) -> bool:
@@ -228,6 +252,53 @@ def _valid_price(amount) -> bool:
 def _valid_published_price(amount) -> bool:
     """Drafts may omit a price; a public sale listing may not."""
     return amount is not None and _valid_price(amount)
+
+
+def _valid_offer_price(amount) -> bool:
+    """Purchase offers may be zero, but must still fit NUMERIC(12, 2)."""
+    return amount is not None and _valid_price(amount)
+
+
+def _valid_counter_price(amount) -> bool:
+    """Counters must be a positive, cent-precision NUMERIC(12, 2) amount."""
+    return (
+        amount is not None
+        and _valid_price(amount)
+        and Decimal(str(amount)) >= MIN_COUNTER_PRICE
+    )
+
+
+def _validate_listing_text(data: dict, *, require_title: bool = True) -> None:
+    """Apply the database column limits to direct repository callers too."""
+    if require_title or "title" in data:
+        if not isinstance(data.get("title"), str):
+            raise AppError("Title is required")
+        title = data["title"].strip()
+        if not 2 <= len(title) <= LISTING_TEXT_LIMITS["title"]:
+            raise AppError("Title must be between 2 and 150 characters")
+    for field, limit in LISTING_TEXT_LIMITS.items():
+        if field == "title":
+            continue
+        value = data.get(field)
+        if isinstance(value, str) and len(value.strip()) > limit:
+            raise AppError(f"{field} must be at most {limit} characters")
+
+
+def _clean_inquiry_body(body) -> str:
+    """Reject whitespace-only messages before they consume a rate slot."""
+    if not isinstance(body, str):
+        raise AppError("Message body is required")
+    cleaned = body.strip()
+    if not cleaned or len(cleaned) > INQUIRY_BODY_LIMIT:
+        raise AppError("Message must be between 1 and 2000 characters")
+    return cleaned
+
+
+def _display_price(listing: BarterListing) -> str:
+    """Prefer the stored numeric amount so displays match filters and sorts."""
+    if (listing.listing_type or "sale") == "sale" and listing.price_amount is not None:
+        return _price_display(listing.price_amount)
+    return listing.price
 
 
 def _listing_dict(
@@ -255,7 +326,7 @@ def _listing_dict(
         "listing_id": listing.listing_id,
         "school_id": listing.school_id,
         "title": listing.title,
-        "price": listing.price,
+        "price": _display_price(listing),
         "icon": listing.icon,
         "listed_by": listing.listed_by,
         "seller_name": listing.listed_by,
@@ -392,13 +463,63 @@ def list_listings(
     }
 
 
+def legacy_active_listings(db: Session, school_id: int, current_user) -> list[dict]:
+    """Return the full unpaginated catalogue for the legacy ``GET /barter``."""
+    parent = _parent(db, school_id, current_user)
+    rows = (
+        db.query(BarterListing)
+        .filter(
+            BarterListing.school_id == school_id,
+            BarterListing.is_active.is_(True),
+            BarterListing.status == "active",
+            or_(BarterListing.expires_at.is_(None), BarterListing.expires_at > _now()),
+        )
+        .order_by(BarterListing.created_at.desc(), BarterListing.listing_id.desc())
+        .all()
+    )
+    favourite_ids = {
+        row.listing_id
+        for row in db.query(BarterFavourite.listing_id)
+        .filter(
+            BarterFavourite.school_id == school_id,
+            BarterFavourite.user_id == current_user.user_id,
+        )
+        .all()
+    }
+    school_name = _school_name(db, school_id)
+    return [
+        _listing_dict(db, school_id, row, current_user.user_id, parent.name, favourite_ids, school_name)
+        for row in rows
+    ]
+
+
 def get_listing(db: Session, school_id: int, current_user, listing_id: int) -> dict:
     parent = _parent(db, school_id, current_user)
     listing = _visible_listing(db, school_id, listing_id)
     if not _owns(listing, current_user.user_id, parent.name):
-        listing.views = (listing.views or 0) + 1
-        db.commit()
+        # Increment in the database so two readers cannot overwrite each
+        # other's count with the same stale loaded value.
+        updated = (
+            db.query(BarterListing)
+            .filter(
+                BarterListing.school_id == school_id,
+                BarterListing.listing_id == listing_id,
+            )
+            .update(
+                {BarterListing.views: func.coalesce(BarterListing.views, 0) + 1},
+                synchronize_session=False,
+            )
+        )
+        if not updated:
+            raise NotFoundError("Listing is not available")
+        db.flush()
         db.refresh(listing)
+        # The seller may have withdrawn or hidden the item while the increment
+        # waited. The first visibility check does not authorize this later row.
+        if not _listing_is_visible(listing):
+            db.rollback()
+            raise NotFoundError("Listing is not available")
+        db.commit()
     return _listing_dict(db, school_id, listing, current_user.user_id, parent.name)
 
 
@@ -470,6 +591,7 @@ def create_listing(db: Session, school_id: int, current_user, data: dict) -> dic
     amount = data.get("price_amount")
     condition = data.get("condition")
     category = data.get("category")
+    _validate_listing_text(data)
 
     # Repeat the business rules here as well as in the schema so direct
     # repository callers cannot publish an invalid listing.
@@ -531,9 +653,10 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
     )
     if listing.status == "completed":
         raise ForbiddenError("Completed listings cannot be modified")
+    _validate_listing_text(data, require_title=False)
 
     fields = (
-        "title", "description", "category", "condition", "negotiable",
+        "title", "icon", "description", "category", "condition", "negotiable",
         "exchange_item", "exchange_preferences", "pickup_location",
         "availability_notes", "expires_at",
     )
@@ -542,6 +665,13 @@ def update_listing(db: Session, school_id: int, current_user, listing_id: int, d
             setattr(listing, key, data[key].strip() if isinstance(data[key], str) else data[key])
     if "listing_type" in data:
         listing.listing_type = data["listing_type"]
+    if data.get("price") is not None:
+        legacy_amount = _parse_price_amount(data["price"])
+        if not _valid_price(legacy_amount):
+            raise AppError("Asking price must be between 0 and 9999999999.99")
+        listing.price_amount = legacy_amount
+        if listing.listing_type == "sale":
+            listing.price = _price_string("sale", legacy_amount)
     if "price_amount" in data:
         if not _valid_price(data["price_amount"]):
             raise AppError("Asking price must be between 0 and 9999999999.99")
@@ -590,7 +720,7 @@ def _locked_listing_row(db: Session, school_id: int, listing_id: int) -> BarterL
         db.query(BarterListing).filter(
             BarterListing.school_id == school_id,
             BarterListing.listing_id == listing_id,
-        ),
+        ).populate_existing(),
         db,
     ).first()
     if not listing:
@@ -598,7 +728,113 @@ def _locked_listing_row(db: Session, school_id: int, listing_id: int) -> BarterL
     return listing
 
 
-def _cancel_accepted_deal(db: Session, school_id: int, request: BarterRequest) -> bool:
+def _locked_request_row(db: Session, school_id: int, request_id: int | None):
+    if request_id is None:
+        return None
+    return _lock(
+        db.query(BarterRequest).filter(
+            BarterRequest.school_id == school_id,
+            BarterRequest.request_id == request_id,
+        ).populate_existing(),
+        db,
+    ).first()
+
+
+def _locked_transaction_row(db: Session, school_id: int, transaction_id: int | None):
+    if transaction_id is None:
+        return None
+    return _lock(
+        db.query(BarterTransaction).filter(
+            BarterTransaction.school_id == school_id,
+            BarterTransaction.transaction_id == transaction_id,
+        ).populate_existing(),
+        db,
+    ).first()
+
+
+def _lock_deal_rows(
+    db: Session,
+    school_id: int,
+    *,
+    listing_ids=(),
+    request_ids=(),
+    transaction_ids=(),
+) -> dict:
+    """Lock deal rows in one order: listings, requests, then transactions.
+
+    Accept, status changes, withdrawal and confirmation all follow this order,
+    so two transactions that touch the same deal cannot wait on each other in
+    opposite directions.
+    """
+    rows = {}
+    for listing_id in sorted(set(listing_ids)):
+        rows[(BarterListing, listing_id)] = _locked_listing_row(db, school_id, listing_id)
+    for request_id in sorted(set(request_ids)):
+        rows[(BarterRequest, request_id)] = _locked_request_row(db, school_id, request_id)
+    for transaction_id in sorted(set(transaction_ids)):
+        rows[(BarterTransaction, transaction_id)] = _locked_transaction_row(
+            db, school_id, transaction_id
+        )
+    return rows
+
+
+def _accepted_deal_probe_rows(db: Session, school_id: int, listing_id: int) -> list[BarterRequest]:
+    """Discover deal ids without locking; callers lock them in canonical order."""
+    return (
+        db.query(BarterRequest)
+        .filter(
+            BarterRequest.school_id == school_id,
+            BarterRequest.status == "accepted",
+            or_(
+                BarterRequest.listing_id == listing_id,
+                BarterRequest.exchange_listing_id == listing_id,
+            ),
+        )
+        .all()
+    )
+
+
+def _transaction_ids_for_requests(db: Session, school_id: int, request_ids) -> list[int]:
+    if not request_ids:
+        return []
+    return [
+        row.transaction_id
+        for row in db.query(BarterTransaction.transaction_id)
+        .filter(
+            BarterTransaction.school_id == school_id,
+            BarterTransaction.request_id.in_(set(request_ids)),
+        )
+        .all()
+    ]
+
+
+def _deal_lock_context_for_listing(db: Session, school_id: int, listing_id: int):
+    """Lock a listing and every deal touching it in listing -> request -> order."""
+    probes = _accepted_deal_probe_rows(db, school_id, listing_id)
+    deal_ids = sorted({row.request_id for row in probes})
+    listing_ids = {listing_id} | {
+        row.exchange_listing_id for row in probes if row.exchange_listing_id
+    }
+    locked = _lock_deal_rows(
+        db,
+        school_id,
+        listing_ids=listing_ids,
+        request_ids=deal_ids,
+        transaction_ids=_transaction_ids_for_requests(db, school_id, deal_ids),
+    )
+    return locked, deal_ids
+
+
+def _transaction_for_request(locked: dict, school_id: int, request_id: int):
+    for (model, _row_id), row in locked.items():
+        if model is BarterTransaction and row and row.request_id == request_id:
+            return row
+    return None
+
+
+def _cancel_accepted_deal(
+    db: Session, school_id: int, request: BarterRequest, *, locked: dict | None = None
+) -> bool:
     """Release every reservation held by an accepted deal.
 
     Used when a seller reopens or withdraws a reserved item and when the buyer
@@ -607,50 +843,61 @@ def _cancel_accepted_deal(db: Session, school_id: int, request: BarterRequest) -
     """
     if request.status != "accepted":
         return False
-    transaction = _lock(
-        db.query(BarterTransaction).filter(
-            BarterTransaction.school_id == school_id,
-            BarterTransaction.request_id == request.request_id,
-        ),
-        db,
-    ).first()
+    listing_ids = {request.listing_id}
+    if request.exchange_listing_id:
+        listing_ids.add(request.exchange_listing_id)
+    if locked is None:
+        locked = _lock_deal_rows(
+            db,
+            school_id,
+            listing_ids=listing_ids,
+            request_ids=[request.request_id],
+            transaction_ids=_transaction_ids_for_requests(db, school_id, [request.request_id]),
+        )
+        request = locked.get((BarterRequest, request.request_id)) or request
+    listings = {
+        listing_id: locked.get((BarterListing, listing_id))
+        for listing_id in sorted(listing_ids)
+    }
+    transaction = _transaction_for_request(locked, school_id, request.request_id)
     if transaction and transaction.status == "completed":
         return False
     if transaction and transaction.status == "pending":
         transaction.status = "cancelled"
     request.status = "withdrawn"
 
-    listing_ids = {request.listing_id}
-    if request.exchange_listing_id:
-        listing_ids.add(request.exchange_listing_id)
-    for listing_id in listing_ids:
-        listing = _locked_listing_row(db, school_id, listing_id)
-        if listing.status == "reserved":
+    for listing_id in sorted(listings):
+        listing = listings[listing_id]
+        if listing and listing.status == "reserved":
             listing.status = "active"
             listing.is_active = True
     return True
 
 
-def _cancel_deals_for_listing(db: Session, school_id: int, listing_id: int) -> None:
-    deals = _lock(
-        db.query(BarterRequest).filter(
-            BarterRequest.school_id == school_id,
-            BarterRequest.status == "accepted",
-            or_(
-                BarterRequest.listing_id == listing_id,
-                BarterRequest.exchange_listing_id == listing_id,
-            ),
-        ),
-        db,
-    ).all()
-    for deal in deals:
-        _cancel_accepted_deal(db, school_id, deal)
+def _cancel_deals_for_listing(
+    db: Session, school_id: int, listing_id: int, *, locked: dict | None = None,
+    deal_ids=None,
+) -> None:
+    if locked is None:
+        locked, deal_ids = _deal_lock_context_for_listing(db, school_id, listing_id)
+    for request_id in sorted(set(deal_ids or [])):
+        deal = locked.get((BarterRequest, request_id))
+        if deal:
+            _cancel_accepted_deal(db, school_id, deal, locked=locked)
 
 
 def set_listing_status(db: Session, school_id: int, current_user, listing_id: int, status: str) -> dict:
-    listing, parent = _owned_listing(db, school_id, current_user, listing_id)
+    parent = _parent(db, school_id, current_user)
     if status not in LISTING_STATUSES:
         raise AppError("Unknown listing status")
+    locked, deal_ids = _deal_lock_context_for_listing(db, school_id, listing_id)
+    listing = locked.get((BarterListing, listing_id))
+    if not listing:
+        raise NotFoundError("Listing not found")
+    if not _owns(listing, current_user.user_id, parent.name):
+        raise ForbiddenError("Only the listing owner can do that")
+    # The status was re-read under the deal lock, so a concurrent acceptance
+    # cannot be missed between the first read and this transition.
     if listing.status == "completed":
         raise ForbiddenError("Completed listings cannot be modified")
     if status not in STATUS_TRANSITIONS.get(listing.status or "active", set()):
@@ -666,7 +913,9 @@ def set_listing_status(db: Session, school_id: int, current_user, listing_id: in
         # Reopening or withdrawing cancels any deal that had reserved this item
         # or that used it as the offered side of an exchange. Leaving the old
         # accepted request in place would block every future acceptance.
-        _cancel_deals_for_listing(db, school_id, listing.listing_id)
+        _cancel_deals_for_listing(
+            db, school_id, listing.listing_id, locked=locked, deal_ids=deal_ids
+        )
     listing.status = status
     listing.is_active = status in ACTIVE_STATUSES
     db.commit()
@@ -675,10 +924,18 @@ def set_listing_status(db: Session, school_id: int, current_user, listing_id: in
 
 
 def delete_listing(db: Session, school_id: int, current_user, listing_id: int) -> None:
-    listing, _parent_row = _owned_listing(db, school_id, current_user, listing_id)
+    parent = _parent(db, school_id, current_user)
+    locked, deal_ids = _deal_lock_context_for_listing(db, school_id, listing_id)
+    listing = locked.get((BarterListing, listing_id))
+    if not listing:
+        raise NotFoundError("Listing not found")
+    if not _owns(listing, current_user.user_id, parent.name):
+        raise ForbiddenError("Only the listing owner can do that")
     if listing.status == "completed":
         raise ForbiddenError("Completed listings are kept as transaction history")
-    _cancel_deals_for_listing(db, school_id, listing.listing_id)
+    _cancel_deals_for_listing(
+        db, school_id, listing.listing_id, locked=locked, deal_ids=deal_ids
+    )
     listing.status = "withdrawn"
     listing.is_active = False
     db.commit()
@@ -823,7 +1080,7 @@ def create_request(db: Session, school_id: int, current_user, data: dict) -> dic
 
     offered_price = data.get("offered_price")
     exchange_listing_id = data.get("exchange_listing_id")
-    if request_type in ("purchase", "offer") and (offered_price is None or offered_price < 0):
+    if request_type in ("purchase", "offer") and not _valid_offer_price(offered_price):
         raise AppError("Enter a valid offered price")
     if request_type in ("exchange", "request"):
         offered_price = None
@@ -911,42 +1168,83 @@ def _request_row(db: Session, school_id: int, request_id: int) -> BarterRequest:
     return row
 
 
-def _accepted_deal_conflict(
-    db: Session, school_id: int, listing_id: int, offered_id: int | None, request_id: int
-) -> BarterRequest | None:
-    """Find a deal that already promised either side of this exchange."""
-    conditions = [BarterRequest.listing_id == listing_id]
-    if offered_id:
-        conditions.extend((
-            BarterRequest.listing_id == offered_id,
-            BarterRequest.exchange_listing_id == offered_id,
-        ))
-    return _lock(
-        db.query(BarterRequest).filter(
+def _deal_locks_for_request(db: Session, school_id: int, probe: BarterRequest) -> dict:
+    """Lock listings first, then every request touching them.
+
+    Accepting two competing requests used to lock the individual request rows
+    first, then wait for the same listing in opposite orders. Taking all the
+    shared rows in one canonical order removes that deadlock path.
+    """
+    listing_ids = {probe.listing_id}
+    if probe.exchange_listing_id:
+        listing_ids.add(probe.exchange_listing_id)
+    request_ids = {
+        row.request_id
+        for row in db.query(BarterRequest.request_id)
+        .filter(
             BarterRequest.school_id == school_id,
-            BarterRequest.status == "accepted",
-            BarterRequest.request_id != request_id,
-            or_(*conditions),
-        ),
+            BarterRequest.status.in_(("pending", "countered", "accepted")),
+            or_(
+                BarterRequest.listing_id.in_(listing_ids),
+                BarterRequest.exchange_listing_id.in_(listing_ids),
+            ),
+        )
+        .all()
+    }
+    request_ids.add(probe.request_id)
+    return _lock_deal_rows(
         db,
-    ).first()
+        school_id,
+        listing_ids=listing_ids,
+        request_ids=request_ids,
+        transaction_ids=_transaction_ids_for_requests(db, school_id, request_ids),
+    )
 
 
-def _reject_competing_requests(db: Session, school_id: int, accepted: BarterRequest) -> None:
+def _deal_has_accepted_conflict(locked: dict, row: BarterRequest, listing_ids: set[int]) -> bool:
+    for (model, _request_id), other in locked.items():
+        if (
+            model is not BarterRequest
+            or not other
+            or other.request_id == row.request_id
+            or other.status != "accepted"
+        ):
+            continue
+        if other.listing_id in listing_ids or (
+            other.exchange_listing_id and other.exchange_listing_id in listing_ids
+        ):
+            return True
+    return False
+
+
+def _reject_competing_requests(locked: dict, row: BarterRequest, listing_ids: set[int]) -> None:
     """Leave exactly one live request on each item involved in a deal."""
-    reserved_ids = {accepted.listing_id}
-    if accepted.exchange_listing_id:
-        reserved_ids.add(accepted.exchange_listing_id)
-    active = ("pending", "countered")
-    db.query(BarterRequest).filter(
-        BarterRequest.school_id == school_id,
-        BarterRequest.request_id != accepted.request_id,
-        BarterRequest.status.in_(active),
-        or_(
-            BarterRequest.listing_id.in_(reserved_ids),
-            BarterRequest.exchange_listing_id.in_(reserved_ids),
-        ),
-    ).update({"status": "rejected"}, synchronize_session=False)
+    for (model, _request_id), other in locked.items():
+        if (
+            model is not BarterRequest
+            or not other
+            or other.request_id == row.request_id
+            or other.status not in ("pending", "countered")
+        ):
+            continue
+        if other.listing_id in listing_ids or (
+            other.exchange_listing_id and other.exchange_listing_id in listing_ids
+        ):
+            other.status = "rejected"
+
+
+def _deal_participants_exist(db: Session, school_id: int, row: BarterRequest) -> bool:
+    user_ids = {row.owner_user_id, row.requester_user_id} - {None}
+    if len(user_ids) != 2:
+        return False
+    existing = {
+        item.user_id
+        for item in db.query(User.user_id).filter(
+            User.school_id == school_id,
+            User.user_id.in_(user_ids),
+        ).all()
+    }
+    return existing == user_ids
 
 
 def respond_request(
@@ -958,15 +1256,14 @@ def respond_request(
     expected_revision: int | None = None,
 ) -> dict:
     _parent(db, school_id, current_user)
-    row = _lock(
-        db.query(BarterRequest).filter(
-            BarterRequest.school_id == school_id,
-            BarterRequest.request_id == request_id,
-        ).populate_existing(),
-        db,
-    ).first()
+    probe = _request_row(db, school_id, request_id)
+    locked = _deal_locks_for_request(db, school_id, probe)
+    row = locked.get((BarterRequest, request_id))
+    listing = locked.get((BarterListing, probe.listing_id))
     if not row:
         raise NotFoundError("Request not found")
+    if not listing:
+        raise ConflictError("The listing is no longer available")
 
     owner = row.owner_user_id == current_user.user_id
     requester = row.requester_user_id == current_user.user_id
@@ -1001,11 +1298,10 @@ def respond_request(
         if expected_revision is not None and (row.revision or 0) != expected_revision:
             raise ConflictError("This offer has changed; review the latest terms")
 
-        listing = _locked_listing_row(db, school_id, row.listing_id)
         if (
             listing.status != "active"
             or not listing.is_active
-            or (listing.expires_at is not None and listing.expires_at <= _now())
+            or _listing_has_expired(listing)
         ):
             raise ConflictError("The listing is no longer available")
         allowed_types = REQUEST_TYPE_FOR_LISTING.get(listing.listing_type or "sale", set())
@@ -1014,27 +1310,42 @@ def respond_request(
                 f"A {listing.listing_type} listing no longer accepts {row.request_type} requests"
             )
 
+        listing_ids = {listing.listing_id}
         offered = None
         if row.request_type == "exchange":
             if not row.exchange_listing_id:
                 raise ConflictError("This exchange has no offered listing")
-            offered = _locked_listing_row(db, school_id, row.exchange_listing_id)
+            offered = locked.get((BarterListing, row.exchange_listing_id))
             if (
-                offered.status != "active"
+                not offered
+                or offered.status != "active"
                 or not offered.is_active
-                or (offered.expires_at is not None and offered.expires_at <= _now())
+                or _listing_has_expired(offered)
             ):
                 raise ConflictError("The offered exchange item is no longer available")
+            listing_ids.add(offered.listing_id)
 
-        if _accepted_deal_conflict(
-            db, school_id, listing.listing_id,
-            offered.listing_id if offered else None, row.request_id,
-        ):
+        if not _deal_participants_exist(db, school_id, row):
+            raise ConflictError("Deal participants are no longer available")
+        if _deal_has_accepted_conflict(locked, row, listing_ids):
             raise ConflictError("An item in this exchange has already been reserved")
 
         accepted_price = row.counter_price if row.status == "countered" else row.offered_price
         if accepted_price is None:
             accepted_price = row.offered_price
+        if listing.listing_type == "sale":
+            price_validator = _valid_counter_price if row.status == "countered" else _valid_offer_price
+            if not price_validator(accepted_price):
+                raise AppError("The accepted price is invalid")
+        else:
+            accepted_price = None
+
+        # Both listing locks and all related request locks are held now. A
+        # wait for either lock could have consumed the expiry window, so check
+        # expiry again immediately before writing the reservation.
+        if _listing_has_expired(listing) or (offered and _listing_has_expired(offered)):
+            raise ConflictError("The listing is no longer available")
+
         row.status = "accepted"
         listing.status = "reserved"
         listing.is_active = False
@@ -1049,16 +1360,16 @@ def respond_request(
                 seller_id=row.owner_user_id,
                 buyer_id=row.requester_user_id,
                 transaction_type=TRANSACTION_TYPE_FOR_LISTING.get(listing.listing_type or "sale", "sale"),
-                final_price=accepted_price if listing.listing_type == "sale" else None,
+                final_price=accepted_price,
                 status="pending",
             )
         )
-        _reject_competing_requests(db, school_id, row)
+        _reject_competing_requests(locked, row, listing_ids)
     elif action == "reject":
         row.status = "rejected"
     elif action == "withdraw":
         if row.status == "accepted":
-            _cancel_accepted_deal(db, school_id, row)
+            _cancel_accepted_deal(db, school_id, row, locked=locked)
         else:
             row.status = "withdrawn"
     elif action == "counter":
@@ -1076,20 +1387,29 @@ def respond_request(
 
 def counter_request(db: Session, school_id: int, current_user, request_id: int, data: dict) -> dict:
     _parent(db, school_id, current_user)
-    row = _lock(
-        db.query(BarterRequest).filter(
-            BarterRequest.school_id == school_id,
-            BarterRequest.request_id == request_id,
-        ).populate_existing(),
-        db,
-    ).first()
+    probe = _request_row(db, school_id, request_id)
+    # Lock the listing before the request: acceptance and status changes use
+    # the same order, so concurrent deal edits cannot wait on each other in
+    # opposite directions.
+    locked = _lock_deal_rows(
+        db, school_id, listing_ids={probe.listing_id}, request_ids={probe.request_id}
+    )
+    row = locked.get((BarterRequest, request_id))
+    listing = locked.get((BarterListing, probe.listing_id))
     if not row:
         raise NotFoundError("Request not found")
+    if not listing:
+        raise ConflictError("The listing is no longer available")
     if row.owner_user_id != current_user.user_id:
         raise ForbiddenError("Only the listing owner can counter an offer")
     if row.status not in ("pending", "countered"):
         raise ConflictError("This request is no longer active")
-    row.counter_price = data["counter_price"]
+    if listing.listing_type != "sale":
+        raise AppError("Only sale listings can have a counter price")
+    price = data.get("counter_price")
+    if not _valid_counter_price(price):
+        raise AppError("Counter price must be at least 0.01 and have at most two decimals")
+    row.counter_price = price
     row.revision = (row.revision or 0) + 1
     row.status = "countered"
     row.message = data.get("message") or row.message
@@ -1111,7 +1431,7 @@ def _transaction_dict(
         "transaction_id": row.transaction_id,
         "school_id": row.school_id,
         "listing_id": row.listing_id,
-        "item_title": titles.get(row.listing_id) or "Unavailable listing",
+        "item_title": titles.get(row.listing_id) or REDACTED_TITLE,
         "transaction_type": row.transaction_type,
         "my_role": "seller" if is_seller else "buyer",
         "other_parent_name": user_names.get(row.buyer_id if is_seller else row.seller_id) or "Parent",
@@ -1165,7 +1485,13 @@ def _transaction_context(db: Session, school_id: int, rows: list[BarterTransacti
     titles = {
         row.listing_id: row.title
         for row in db.query(BarterListing)
-        .filter(BarterListing.school_id == school_id, BarterListing.listing_id.in_(listing_ids))
+        .filter(
+            BarterListing.school_id == school_id,
+            BarterListing.listing_id.in_(listing_ids),
+            # A cancelled deal keeps its history, but a later draft rename is
+            # private and must not appear in that history.
+            BarterListing.status != "draft",
+        )
         .all()
     } if listing_ids else {}
     return names, titles
@@ -1193,9 +1519,9 @@ def get_transaction(db: Session, school_id: int, current_user, transaction_id: i
 
 def confirm_transaction(db: Session, school_id: int, current_user, transaction_id: int, party: str) -> dict:
     _parent(db, school_id, current_user)
-    # Use the same lock order as every other deal mutation: request, then
-    # transaction, then listing. The unlocked probe only discovers the request
-    # id; the request is locked before the transaction it belongs to.
+    # The unlocked probe only discovers ids; every row that can be touched is
+    # then locked in the same listing -> request -> transaction order used by
+    # acceptance, status changes and withdrawal.
     probe = (
         db.query(BarterTransaction)
         .filter(
@@ -1206,23 +1532,28 @@ def confirm_transaction(db: Session, school_id: int, current_user, transaction_i
     )
     if not probe:
         raise NotFoundError("Transaction not found")
-    request = None
-    if probe.request_id:
-        request = _lock(
-            db.query(BarterRequest).filter(
+    listing_ids = {probe.listing_id} if probe.listing_id else set()
+    request_ids = {probe.request_id} if probe.request_id else set()
+    if request_ids:
+        request_probe = (
+            db.query(BarterRequest.exchange_listing_id)
+            .filter(
                 BarterRequest.school_id == school_id,
                 BarterRequest.request_id == probe.request_id,
-            ).populate_existing(),
-            db,
-        ).first()
-
-    row = _lock(
-        db.query(BarterTransaction).filter(
-            BarterTransaction.school_id == school_id,
-            BarterTransaction.transaction_id == transaction_id,
-        ).populate_existing(),
+            )
+            .first()
+        )
+        if request_probe and request_probe.exchange_listing_id:
+            listing_ids.add(request_probe.exchange_listing_id)
+    locked = _lock_deal_rows(
         db,
-    ).first()
+        school_id,
+        listing_ids=listing_ids,
+        request_ids=request_ids,
+        transaction_ids={transaction_id},
+    )
+    row = locked.get((BarterTransaction, transaction_id))
+    request = locked.get((BarterRequest, probe.request_id)) if probe.request_id else None
     # Check participation before status dispatch so a same-school parent who
     # is not a party cannot distinguish pending, cancelled and completed rows.
     if row is None or current_user.user_id not in (row.seller_id, row.buyer_id):
@@ -1249,19 +1580,8 @@ def confirm_transaction(db: Session, school_id: int, current_user, transaction_i
     if row.seller_confirmed_at and row.buyer_confirmed_at:
         row.status = "completed"
         row.completed_at = _now()
-        listing_ids = set()
-        if row.listing_id:
-            listing_ids.add(row.listing_id)
-        if request and request.exchange_listing_id:
-            listing_ids.add(request.exchange_listing_id)
         for listing_id in sorted(listing_ids):
-            listing = _lock(
-                db.query(BarterListing).filter(
-                    BarterListing.school_id == school_id,
-                    BarterListing.listing_id == listing_id,
-                ).populate_existing(),
-                db,
-            ).first()
+            listing = locked.get((BarterListing, listing_id))
             if listing:
                 listing.status = "completed"
                 listing.is_active = False
@@ -1346,8 +1666,8 @@ def list_favourites(db: Session, school_id: int, current_user) -> list[dict]:
         {
             "favourite_id": favourite.favourite_id,
             "listing_id": listing.listing_id,
-            "title": listing.title,
-            "price": listing.price,
+            "title": REDACTED_TITLE if listing.status == LISTING_STATUS_DRAFT else listing.title,
+            "price": _display_price(listing),
             "listing_type": listing.listing_type or "sale",
             "status": listing.status or "active",
             "created_at": _iso(favourite.created_at),
@@ -1473,12 +1793,19 @@ def _inquiry_dict(db: Session, school_id: int, row: BarterInquiry, current_user_
     )
     other_id = row.recipient_user_id if row.sender_user_id == current_user_id else row.sender_user_id
     other_name = _display_names(db, school_id, {other_id}).get(other_id, "Parent")
-    messages = row.messages or []
+    messages = [
+        {**message, "body": _clean_inquiry_body(message.get("body"))}
+        for message in (row.messages or [])
+        if isinstance(message, dict)
+    ]
+    item_title = listing.title if listing else REDACTED_TITLE
+    if listing and listing.status == LISTING_STATUS_DRAFT:
+        item_title = REDACTED_TITLE
     return {
         "inquiry_id": row.inquiry_id,
         "school_id": row.school_id,
         "listing_id": row.listing_id,
-        "item_title": listing.title if listing else "Unavailable listing",
+        "item_title": item_title,
         "other_parent_name": other_name,
         "status": row.status,
         "messages": messages,
@@ -1575,8 +1902,9 @@ def create_inquiry(db: Session, school_id: int, current_user, data: dict) -> dic
         ),
         db,
     ).first()
+    body = _clean_inquiry_body(data.get("body"))
     _check_inquiry_rate(db, school_id, current_user.user_id)
-    message = _new_message(current_user.user_id, data["body"])
+    message = _new_message(current_user.user_id, body)
     if existing:
         existing.messages = list(existing.messages or []) + [message]
         existing.updated_at = _now()
@@ -1640,6 +1968,7 @@ def reply_inquiry(db: Session, school_id: int, current_user, inquiry_id: int, bo
     row = _inquiry_row(db, school_id, current_user, inquiry_id)
     if row.status != "open":
         raise ConflictError("This inquiry is closed")
+    body = _clean_inquiry_body(body)
     _check_inquiry_rate(db, school_id, current_user.user_id)
     row.messages = list(row.messages or []) + [_new_message(current_user.user_id, body)]
     row.updated_at = _now()

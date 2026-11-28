@@ -23,7 +23,7 @@ from common.body_limits import (
 )
 from common.config import settings
 from common.exceptions import AppError
-from common.storage import ALLOWED_IMAGE_TYPES
+from common.storage import ALLOWED_IMAGE_TYPES, MAX_IMAGE_PIXELS
 
 MAX_READ_CHUNK_BYTES = 64 * 1024
 
@@ -41,6 +41,13 @@ _DECODER_ERRORS = (
 )
 
 _SVG_DOCTYPE = re.compile(br"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
+_SVG_DOCTYPE_TEXT = re.compile(r"<!DOCTYPE|<!ENTITY", re.IGNORECASE)
+# XML parsers accept more than UTF-8. Decode the likely encodings before
+# parsing so an encoded DOCTYPE cannot slip past the raw-byte check.
+_SVG_TEXT_ENCODINGS = (
+    "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be",
+    "utf-32", "utf-32-le", "utf-32-be",
+)
 
 
 def _size_error() -> AppError:
@@ -96,20 +103,40 @@ def _decodes_as_raster(content_type: str, data: bytes) -> bool:
             if image.format != expected_format:
                 return False
             image.verify()
-        # verify() checks file structure but may not decode pixel data; load()
-        # completes the decode and rejects truncated image streams.
+        # verify() checks file structure but may not decode pixel data. Reopen
+        # and bound the decoded dimensions before load(): a small compressed
+        # file can otherwise expand into hundreds of megabytes in the worker.
         with Image.open(BytesIO(data)) as image:
-            image.load()
             width, height = image.size
+            if width <= 0 or height <= 0:
+                return False
+            if width * height > MAX_IMAGE_PIXELS:
+                raise AppError("Image dimensions are too large")
+            # load() completes the decode and rejects truncated image streams.
+            image.load()
     except _DECODER_ERRORS:
         return False
-    return width > 0 and height > 0
+    return True
+
+
+def _has_svg_doctype(data: bytes) -> bool:
+    """Detect a DTD in raw bytes or in any encoding the XML parser accepts."""
+    if _SVG_DOCTYPE.search(data):
+        return True
+    for encoding in _SVG_TEXT_ENCODINGS:
+        try:
+            decoded = data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+        if _SVG_DOCTYPE_TEXT.search(decoded):
+            return True
+    return False
 
 
 def _is_svg(data: bytes) -> bool:
     # Entity declarations allow expansion attacks; the upload cap alone is not
     # enough to bound the expanded document. Reject them before parsing.
-    if _SVG_DOCTYPE.search(data):
+    if _has_svg_doctype(data):
         return False
     try:
         root = ElementTree.fromstring(data)

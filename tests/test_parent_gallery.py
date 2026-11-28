@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+import common.storage as storage
 from common.dependencies import CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import (
@@ -39,6 +40,7 @@ from common.models import (
 from common.storage import save_media, signed_media_url, verify_media_signature
 
 ROOT = Path(__file__).resolve().parents[1]
+_MISSING = object()
 
 TABLES = [
     School.__table__,
@@ -73,32 +75,35 @@ def staff_user() -> CurrentUser:
 class ParentGalleryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Register cleanup before touching global import state so a failed
+        # setup still restores the exact previous module entries.
+        names = ("router", "schemas", "repository", "thumbnails")
+        cls._saved = {name: sys.modules.get(name, _MISSING) for name in names}
+        cls.addClassCleanup(cls._restore_import_state)
         sys.path.insert(0, str(ROOT / "services" / "media_service"))
-        cls._saved = {
-            name: sys.modules.pop(name, None)
-            for name in ("router", "schemas", "repository", "thumbnails")
-        }
-        try:
-            import router  # noqa: F401
-            from schemas import GalleryAlbumCreate, GalleryReportCreate
+        for name in names:
+            sys.modules.pop(name, None)
+        import router  # noqa: F401
+        from schemas import GalleryAlbumCreate, GalleryAlbumUpdate, GalleryReportCreate
 
-            cls.router = router
-            cls.GalleryAlbumCreate = GalleryAlbumCreate
-            cls.GalleryReportCreate = GalleryReportCreate
-        except Exception:
-            for name, mod in cls._saved.items():
-                if mod is not None:
-                    sys.modules[name] = mod
-            raise
+        cls.router = router
+        cls.GalleryAlbumCreate = GalleryAlbumCreate
+        cls.GalleryAlbumUpdate = GalleryAlbumUpdate
+        cls.GalleryReportCreate = GalleryReportCreate
         cls.engine = create_engine("sqlite://")
         cls.Session = sessionmaker(bind=cls.engine)
 
     @classmethod
-    def tearDownClass(cls):
+    def _restore_import_state(cls):
         for name, mod in cls._saved.items():
-            if mod is not None:
+            if mod is _MISSING:
+                sys.modules.pop(name, None)
+            else:
                 sys.modules[name] = mod
         sys.path.pop(0)
+
+    @classmethod
+    def tearDownClass(cls):
         cls.engine.dispose()
 
     def setUp(self):
@@ -640,10 +645,11 @@ class ParentGalleryTests(unittest.TestCase):
             f"/parent/gallery?albumId={album.album_id}",
         )
 
+        update_payload = self.GalleryAlbumUpdate(title="New Sports Album")
         for _ in range(2):
             self.router.update_gallery_album(
                 album_id=album.album_id,
-                payload=payload,
+                payload=update_payload,
                 background_tasks=None,
                 db=self.db,
                 school_id=1,
@@ -655,17 +661,44 @@ class ParentGalleryTests(unittest.TestCase):
             .all()
         )
         self.assertEqual(len(updates), 1, "duplicate update notifications are suppressed")
+        persisted = self.db.query(GalleryAlbum).filter(GalleryAlbum.album_id == album.album_id).one()
+        self.assertEqual(persisted.visibility, "parents")
+        self.assertEqual(persisted.publication_status, "published")
+
+    def test_hidden_albums_do_not_notify_parents(self):
+        for visibility, status in (("private", "published"), ("parents", "draft")):
+            with self.subTest(visibility=visibility, status=status):
+                payload = self.GalleryAlbumCreate(
+                    title=f"Hidden {visibility} {status}",
+                    visibility=visibility,
+                    publication_status=status,
+                )
+                self.router.create_gallery_album(
+                    payload=payload,
+                    background_tasks=None,
+                    db=self.db,
+                    school_id=1,
+                    current_user=staff_user(),
+                )
+        notifications = self.db.query(ParentNotification).all()
+        self.assertEqual(notifications, [])
 
     # -- Signed preview URLs ---------------------------------------------
 
     def test_signed_urls_are_scoped_and_expire(self):
-        url = signed_media_url(1, 1, "/api/v1/media/files/media_1.jpg", expires_in=60)
+        with patch.object(storage.time, "time", return_value=1_000):
+            url = signed_media_url(1, 1, "/api/v1/media/files/media_1.jpg", expires_in=60)
         query = parse_qs(urlparse(url).query)
         expires = query["expires"][0]
         token = query["token"][0]
-        self.assertTrue(verify_media_signature(token, expires, 1, 1))
-        self.assertFalse(verify_media_signature(token, expires, 1, 2))
-        self.assertFalse(verify_media_signature(token, "0", 1, 1))
+        with patch.object(storage.time, "time", return_value=1_030):
+            self.assertTrue(verify_media_signature(token, expires, 1, 1))
+            self.assertFalse(verify_media_signature(token, expires, 1, 2))
+            self.assertFalse(verify_media_signature("tökén", expires, 1, 1))
+        # The same token and timestamp must fail once the controlled clock
+        # moves past expiry — not just when the timestamp is tampered with.
+        with patch.object(storage.time, "time", return_value=1_061):
+            self.assertFalse(verify_media_signature(token, expires, 1, 1))
         self.assertEqual(urlparse(url).path, "/api/v1/media/files/media_1.jpg")
 
     # -- Migration parity -------------------------------------------------
