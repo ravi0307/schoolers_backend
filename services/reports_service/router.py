@@ -17,6 +17,7 @@ from schemas import (
     ReportDashboard,
     StudentReportPage,
     StaffReportPage,
+    TeacherDashboardRead,
 )
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -113,6 +114,29 @@ def school_overview(
     if is_school_admin(current_user.role) and current_user.school_id != school_id:
         raise ForbiddenError("Not allowed to view another school's report")
     return repo.school_overview(db, school_id)
+
+
+@router.get("/teachers/me/dashboard", response_model=TeacherDashboardRead)
+def teacher_dashboard(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """The signed-in teacher's complete dashboard snapshot.
+
+    Identity and scope come only from the JWT: there is no teacher id, class
+    id or school id in the path or query, so this cannot be pointed at another
+    teacher's responsibilities. Every sub-query is school-scoped and every
+    class/subject is resolved through the teacher's own assignments.
+    """
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This teacher account isn't linked to a teacher record")
+    snapshot = repo.teacher_dashboard(
+        db, school_id, current_user.linked_person_id
+    )
+    if snapshot is None:
+        raise ForbiddenError("This account isn't linked to an active teacher record")
+    return snapshot
 
 
 @router.get("/class/{class_id}/attendance-trend", response_model=list[ClassAttendanceTrendPoint])
