@@ -3,12 +3,15 @@ from fastapi.responses import PlainTextResponse, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.authz import is_master_like
 from common.authz import is_master_like, is_school_admin
-from common.dependencies import require_role, require_examinations_enabled, CurrentUser
+from common.dependencies import (
+    require_role, require_school_scope, require_examinations_enabled, CurrentUser,
+)
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import Mark
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
+from common import teacher_scope
+from common.teacher_notifications import notify_teacher
 import bulk
 import repository as repo
 
@@ -45,6 +48,8 @@ def _content_disposition(kind: str, name: str, suffix: str) -> str:
 from schemas import (
     MarkUpsert, MarkRead, SessionMarkCreate, SessionMarkUpdate,
     WithholdPayload, UnwithholdPayload, CorrectMarkPayload, MarkReadV2,
+    MarkCorrectionRequestCreate, MarkCorrectionRequestDecision,
+    MarkCorrectionRequestRead,
     StudentResultsRead, ExaminationResultsRead, CorrectionRead,
     SessionRosterRead,
     ExamResultsOverviewRead, ExamResultsListingRead,
@@ -129,13 +134,19 @@ def get_class_marks(
     ):
         raise NotFoundError("Class not found")
 
-    # A teacher only sees (and can therefore only edit) marks for the
-    # subjects they're actually assigned to teach in this class.
+    # A teacher normally sees marks for the subjects they teach in this class.
+    # A Class Teacher may instead see the whole class read-only: subject
+    # teachers own their marks, but the coordinator needs a monitoring view.
+    # This is deliberately read-only — every write endpoint below still checks
+    # the teacher's own subject assignment before changing a mark.
     subject_ids = None
     if current_user.role == "teacher":
-        if not current_user.linked_person_id:
-            raise ForbiddenError("This teacher account isn't linked to a teacher record")
-        subject_ids = repo.get_subject_ids_for_class(db, current_user.linked_person_id, class_id)
+        actor = teacher_scope.require_teacher_actor(current_user)
+        subject_ids = repo.get_subject_ids_for_class(db, actor, class_id)
+        # A Class Teacher gets the whole class even when also teaching a
+        # subject here; a Subject Teacher stays limited to their own subjects.
+        if teacher_scope.is_class_teacher(db, actor, class_id):
+            subject_ids = None
     return repo.get_for_class(db, class_id, subject_ids, term)
 
 
@@ -184,8 +195,13 @@ def _session_and_exam(db: Session, school_id: int, session_id: int):
 def _require_session_grader(db: Session, current_user: CurrentUser, session) -> None:
     """Teacher assigned to the session's class+subject, or own-school admin."""
     if current_user.role == "teacher":
+        full_session, exam = repo.get_session_with_exam(db, session.session_id)
+        if full_session is None or exam is None:
+            raise NotFoundError("Examination session not found")
         if not current_user.linked_person_id or not repo.teacher_assigned(
-            db, current_user.linked_person_id, session.class_id, session.subject_id
+            db, current_user.linked_person_id,
+            full_session.class_id, full_session.subject_id,
+            academic_year_id=exam.year_id, on_date=full_session.date,
         ):
             raise ForbiddenError("You don't teach this examination session")
 
@@ -343,6 +359,99 @@ def unwithhold_marks(
     if len(rows) != len(set(payload.mark_ids)):
         raise NotFoundError("Mark not found")
     return repo.unwithhold_marks(db, [m.mark_id for m in rows])
+
+
+# ---- Teacher-requested / admin-approved mark corrections --------------------
+@router.post("/correction-requests", status_code=201, response_model=MarkCorrectionRequestRead)
+def create_mark_correction_request(
+    payload: MarkCorrectionRequestCreate,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """A teacher proposes a published-mark change; the mark is not modified."""
+    require_examinations_enabled(db, current_user.school_id)
+    actor = teacher_scope.require_teacher_actor(current_user)
+    mark = repo.get_mark_in_school(db, school_id, payload.mark_id)
+    if mark is None:
+        raise NotFoundError("Mark not found")
+
+    row = repo.create_mark_correction_request(
+        db,
+        school_id=school_id,
+        mark=mark,
+        payload=payload.model_dump(exclude_unset=True),
+        reason=payload.reason,
+        user_id=current_user.user_id,
+        staff_id=actor,
+    )
+    notify_teacher(
+        db,
+        school_id=school_id,
+        recipient_user_id=current_user.user_id,
+        category="marks",
+        title="Mark correction requested",
+        message=f"Your correction request #{row.request_id} is awaiting approval.",
+        source_module="marks",
+        source_type="mark_correction_request",
+        source_event_key=f"marks:correction:{row.request_id}:requested",
+        deep_link="/teacher/academics/marks",
+    )
+    db.commit()
+    return row
+
+
+@router.get("/correction-requests", response_model=list[MarkCorrectionRequestRead])
+def list_mark_correction_requests(
+    status: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    """Admins see the school queue; teachers see only their own requests."""
+    require_examinations_enabled(db, current_user.school_id)
+    requested_by = None if is_school_admin(current_user.role) else current_user.user_id
+    return repo.list_mark_correction_requests(db, school_id, status, requested_by)
+
+
+@router.post(
+    "/correction-requests/{request_id}/decide",
+    response_model=MarkCorrectionRequestRead,
+)
+def decide_mark_correction_request(
+    request_id: int,
+    payload: MarkCorrectionRequestDecision,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Approval is the only path that writes the requested mark value."""
+    require_examinations_enabled(db, current_user.school_id)
+    row = repo.decide_mark_correction_request(
+        db,
+        school_id=school_id,
+        request_id=request_id,
+        approve=payload.approve,
+        user_id=current_user.user_id,
+        decision_note=payload.decision_note,
+    )
+    if row.requested_by is not None:
+        notify_teacher(
+            db,
+            school_id=school_id,
+            recipient_user_id=row.requested_by,
+            category="marks",
+            title=f"Mark correction {row.status}",
+            message=f"Your mark correction request #{row.request_id} was {row.status}.",
+            source_module="marks",
+            source_type="mark_correction_request",
+            source_event_key=f"marks:correction:{row.request_id}:{row.status}",
+            deep_link="/teacher/academics/marks",
+        )
+    # The repository now only flushes so the notification and the decision
+    # commit together. Commit even when there is no teacher to notify.
+    db.commit()
+    return row
 
 
 @router.post("/{mark_id}/correct", response_model=MarkReadV2)

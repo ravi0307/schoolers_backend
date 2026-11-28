@@ -22,6 +22,15 @@ class MediaRead(BaseModel):
     # stored key for management; browser previews must carry a signature.
     preview_url: str | None = None
     media_kind: str | None
+    # Workflow metadata. Draft uploads are invisible to parents until an
+    # authorized admin approves them.
+    description: str | None = None
+    album_id: int | None = None
+    # Legacy rows may carry NULL here; read models treat NULL as published for
+    # parents rather than inventing a historical workflow state.
+    visibility: str | None = "parents"
+    publication_status: str | None = "published"
+    published_at: datetime | None = None
     # Exposed so the UI can decide which items the signed-in user may manage.
     # It is a user id, not staff_id: teachers manage their own uploads by
     # account. Legacy rows are NULL and therefore stay admin-only.

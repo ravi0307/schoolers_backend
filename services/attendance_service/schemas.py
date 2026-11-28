@@ -34,6 +34,40 @@ class ClassAttendanceSummary(BaseModel):
     total: int
 
 
+class AttendanceSessionOne(BaseModel):
+    student_id: int
+    status: Literal["Present", "Absent", "Unmarked"]
+
+
+class AttendanceSessionCreate(BaseModel):
+    class_id: int
+    date: date
+    subject_id: int | None = None
+    entries: list[AttendanceSessionOne]
+
+
+class AttendanceSheetRow(BaseModel):
+    student_id: int
+    student_name: str
+    roll_number: str | None = None
+    status: str
+    workflow_status: str
+    marked_by: int | None = None
+    session_id: int | None = None
+    date: date
+
+
+class AttendanceCorrectionCreate(BaseModel):
+    attendance_id: int
+    requested_status: Literal["Present", "Absent", "Unmarked"]
+    reason: str
+
+
+class AttendanceCorrectionDecision(BaseModel):
+    approve: bool
+    decision_note: str | None = None
+
+
 class StaffAttendanceMarkOne(BaseModel):
     staff_id: int
     status: Literal["Present", "Absent", "On leave", "Half day"]

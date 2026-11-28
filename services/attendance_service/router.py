@@ -5,12 +5,16 @@ from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.authz import is_school_admin
-from common.dependencies import require_role, CurrentUser
-from common.exceptions import ForbiddenError, NotFoundError
+from common.dependencies import require_role, require_school_scope, CurrentUser
+from common.exceptions import ConflictError, ForbiddenError, NotFoundError
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
+from common import teacher_scope
+from common.teacher_notifications import notify_teacher
 import repository as repo
 from schemas import (
     AttendanceMarkBulk, AttendanceRead, ClassAttendanceSummary,
+    AttendanceCorrectionCreate, AttendanceCorrectionDecision, AttendanceSessionCreate,
+    AttendanceSheetRow,
     StaffAttendanceMarkBulk, StaffAttendanceRead,
 )
 
@@ -126,6 +130,194 @@ def class_summary(
             raise ForbiddenError("You can only view summaries for classes you teach")
 
     return repo.class_summary(db, class_id, on_date)
+
+
+# ---- Teacher Portal attendance workflow ------------------------------------
+def _teacher_write_scope(db: Session, current_user: CurrentUser, class_id: int, subject_id: int | None, school_id: int) -> int | None:
+    if is_school_admin(current_user.role):
+        if not repo.class_in_school(db, class_id, school_id):
+            raise NotFoundError("Class not found")
+        return None
+    actor = teacher_scope.require_teacher_actor(current_user)
+    if not repo.class_in_school(db, class_id, school_id):
+        raise NotFoundError("Class not found")
+    if not teacher_scope.can_mark_attendance(db, actor, class_id, subject_id):
+        raise ForbiddenError("You are not assigned to mark attendance for this class")
+    return actor
+
+
+@router.post("/sessions", status_code=201)
+def save_attendance_session(
+    payload: AttendanceSessionCreate,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    """Create or update a draft sheet. Unmarked is a real, distinct state."""
+    actor = _teacher_write_scope(db, current_user, payload.class_id, payload.subject_id, school_id)
+    for entry in payload.entries:
+        if not repo.student_in_class(db, entry.student_id, payload.class_id):
+            raise NotFoundError(f"Student {entry.student_id} is not in this class")
+
+    session = repo.get_or_create_session(
+        db,
+        school_id=school_id,
+        class_id=payload.class_id,
+        subject_id=payload.subject_id,
+        attendance_date=payload.date,
+        staff_id=actor or current_user.linked_person_id,
+    )
+    rows = repo.save_session_draft(
+        db, session, [e.model_dump() for e in payload.entries],
+        actor or session.responsible_staff_id, current_user.user_id,
+    )
+    return {"session_id": session.session_id, "workflow_status": session.workflow_status, "rows": rows}
+
+
+@router.post("/sessions/{session_id}/submit")
+def submit_attendance_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    session = db.query(repo.AttendanceSession).filter(
+        repo.AttendanceSession.session_id == session_id,
+        repo.AttendanceSession.school_id == school_id,
+    ).first()
+    if session is None:
+        raise NotFoundError("Attendance session not found")
+    if not is_school_admin(current_user.role):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if session.responsible_staff_id != actor:
+            raise ForbiddenError("You can only submit your own attendance sheet")
+    result = repo.submit_session(db, session, current_user.user_id)
+    notify_teacher(
+        db,
+        school_id=school_id,
+        recipient_user_id=current_user.user_id,
+        category="attendance",
+        title="Attendance submitted",
+        message=f"Attendance for {session.attendance_date.isoformat()} was submitted.",
+        source_module="attendance",
+        source_type="attendance_session",
+        source_event_key=f"attendance:session:{session_id}:submitted",
+        deep_link="/teacher/academics/attendance",
+    )
+    db.commit()
+    return result
+
+
+@router.get("/classes/{class_id}/sheet", response_model=list[AttendanceSheetRow])
+def class_attendance_sheet(
+    class_id: int,
+    on_date: date = Query(..., alias="date"),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    if is_school_admin(current_user.role):
+        if not repo.class_in_school(db, class_id, school_id):
+            raise NotFoundError("Class not found")
+    else:
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if not teacher_scope.can_monitor_class(db, actor, class_id):
+            raise ForbiddenError("You can only monitor classes assigned to you")
+    return repo.class_date_sheet(db, class_id, on_date)
+
+
+@router.post("/corrections", status_code=201)
+def create_attendance_correction(
+    payload: AttendanceCorrectionCreate,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    actor = teacher_scope.require_teacher_actor(current_user)
+    attendance = db.query(repo.Attendance).filter(
+        repo.Attendance.attendance_id == payload.attendance_id,
+    ).first()
+    if attendance is None or not repo.class_in_school(db, attendance.class_id, school_id):
+        raise NotFoundError("Attendance record not found")
+    if not teacher_scope.can_monitor_class(db, actor, attendance.class_id):
+        raise ForbiddenError("You cannot request corrections for this class")
+    row = repo.create_attendance_correction_request(
+        db,
+        school_id=school_id,
+        attendance=attendance,
+        requested_status=payload.requested_status,
+        reason=payload.reason,
+        user_id=current_user.user_id,
+        staff_id=actor,
+    )
+    notify_teacher(
+        db,
+        school_id=school_id,
+        recipient_user_id=current_user.user_id,
+        category="attendance",
+        title="Correction request submitted",
+        message=f"Your attendance correction request #{row.request_id} is awaiting approval.",
+        source_module="attendance",
+        source_type="attendance_correction",
+        source_event_key=f"attendance:correction:{row.request_id}:requested",
+        deep_link="/teacher/academics/attendance",
+    )
+    db.commit()
+    return {"request_id": row.request_id, "status": row.status}
+
+
+@router.get("/corrections")
+def list_attendance_corrections(
+    status: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    requested_by = None if is_school_admin(current_user.role) else current_user.user_id
+    rows = repo.list_attendance_correction_requests(db, school_id, status, requested_by)
+    return [
+        {
+            "request_id": row.request_id,
+            "attendance_id": row.attendance_id,
+            "student_id": row.student_id,
+            "requested_status": row.requested_status,
+            "reason": row.reason,
+            "status": row.status,
+            "requested_by": row.requested_by,
+            "decided_by": row.decided_by,
+            "decision_note": row.decision_note,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@router.post("/corrections/{request_id}/decide")
+def decide_attendance_correction(
+    request_id: int,
+    payload: AttendanceCorrectionDecision,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    row = repo.decide_attendance_correction_request(
+        db, school_id, request_id, payload.approve, current_user.user_id, payload.decision_note
+    )
+    if row.requested_by is not None:
+        notify_teacher(
+            db,
+            school_id=school_id,
+            recipient_user_id=row.requested_by,
+            category="attendance",
+            title=f"Correction request {row.status}",
+            message=f"Your attendance correction request #{row.request_id} was {row.status}.",
+            source_module="attendance",
+            source_type="attendance_correction",
+            source_event_key=f"attendance:correction:{row.request_id}:{row.status}",
+            deep_link="/teacher/academics/attendance",
+        )
+        db.commit()
+    return {"request_id": row.request_id, "status": row.status}
 
 
 # ---- Staff attendance -------------------------------------------------------

@@ -9,6 +9,7 @@ from common.database import get_db
 from common.dependencies import require_role, require_examinations_enabled, require_school_scope, CurrentUser
 from common.email import send_student_added_email
 from common.exceptions import AppError, NotFoundError, ForbiddenError
+from common import teacher_scope
 import repository as repo
 from schemas import (
     TeacherCreate, TeacherUpdate, TeacherRead,
@@ -24,6 +25,8 @@ from schemas import (
     PromotionBatchDetail,
     PaginatedPromotionBatches,
     IndividualPromotionRequest,
+    ClassTeacherAssignmentCreate,
+    TeacherPermissionCreate,
 )
 
 router = APIRouter(tags=["people"])
@@ -91,6 +94,10 @@ def assign_teaching_load(
         "class_id": tcs.class_id,
         "subject_id": tcs.subject_id,
         "is_class_teacher": tcs.is_class_teacher,
+        "academic_year_id": tcs.academic_year_id,
+        "valid_from": tcs.valid_from,
+        "valid_to": tcs.valid_to,
+        "is_active": tcs.is_active,
     }
 
 
@@ -115,9 +122,133 @@ def teaching_load(
             "class_id": tcs.class_id,
             "subject_id": tcs.subject_id,
             "is_class_teacher": tcs.is_class_teacher,
+            "academic_year_id": tcs.academic_year_id,
+            "valid_from": tcs.valid_from,
+            "valid_to": tcs.valid_to,
+            "is_active": tcs.is_active,
         }
         for tcs in repo.teaching_load(db, teacher_id)
     ]
+
+
+@router.get("/teachers/me/responsibilities")
+def my_responsibilities(
+    academic_year_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    staff_id = teacher_scope.require_teacher_actor(current_user)
+    return teacher_scope.responsibilities(
+        db, staff_id, current_user.school_id, academic_year_id
+    )
+
+
+@router.get("/teachers/{teacher_id}/responsibilities")
+def teacher_responsibilities(
+    teacher_id: int,
+    academic_year_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    if current_user.role == "teacher":
+        if current_user.linked_person_id != teacher_id:
+            raise ForbiddenError("Teachers can only view their own responsibilities")
+    elif not repo.get_teacher(db, school_id, teacher_id):
+        raise NotFoundError("Teacher not found")
+    return teacher_scope.responsibilities(db, teacher_id, school_id, academic_year_id)
+
+
+@router.post("/teacher-responsibilities/class", status_code=201)
+def assign_class_teacher(
+    payload: ClassTeacherAssignmentCreate,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    row = repo.create_class_teacher_assignment(
+        db, school_id, payload.model_dump(), current_user.user_id
+    )
+    return {
+        "assignment_id": row.assignment_id,
+        "school_id": row.school_id,
+        "staff_id": row.staff_id,
+        "teacher_id": row.staff_id,
+        "class_id": row.class_id,
+        "academic_year_id": row.academic_year_id,
+        "responsibility_type": row.responsibility_type,
+        "valid_from": row.valid_from,
+        "valid_to": row.valid_to,
+        "is_active": row.is_active,
+    }
+
+
+@router.get("/teacher-responsibilities/class")
+def list_class_teachers(
+    staff_id: int | None = Query(default=None),
+    class_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    if current_user.role == "teacher":
+        staff_id = teacher_scope.require_teacher_actor(current_user)
+    rows = repo.list_class_teacher_assignments(db, school_id, staff_id, class_id)
+    return [
+        {
+            "assignment_id": row.assignment_id,
+            "school_id": row.school_id,
+            "staff_id": row.staff_id,
+            "class_id": row.class_id,
+            "academic_year_id": row.academic_year_id,
+            "responsibility_type": row.responsibility_type,
+            "valid_from": row.valid_from,
+            "valid_to": row.valid_to,
+            "is_active": row.is_active,
+        }
+        for row in rows
+    ]
+
+
+@router.patch("/teacher-responsibilities/class/{assignment_id}")
+def deactivate_class_teacher(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    if not repo.deactivate_class_teacher_assignment(db, school_id, assignment_id):
+        raise NotFoundError("Class teacher assignment not found")
+    return {"assignment_id": assignment_id, "is_active": False}
+
+
+@router.put("/teacher-permissions/{teacher_id}/{permission_key}")
+def grant_teacher_permission(
+    teacher_id: int,
+    permission_key: str,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    if permission_key not in {"school_broadcast", "approve_leave", "manage_timetable"}:
+        raise AppError("Unknown teacher permission", status_code=400)
+    row = repo.grant_teacher_permission(
+        db, school_id, teacher_id, permission_key, current_user.user_id
+    )
+    return {"staff_id": teacher_id, "permission_key": row.permission_key, "is_active": True}
+
+
+@router.delete("/teacher-permissions/{teacher_id}/{permission_key}")
+def revoke_teacher_permission(
+    teacher_id: int,
+    permission_key: str,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    if not repo.revoke_teacher_permission(db, school_id, teacher_id, permission_key):
+        raise NotFoundError("Teacher permission not found")
+    return {"staff_id": teacher_id, "permission_key": permission_key, "is_active": False}
 
 
 # ---- Staff ----

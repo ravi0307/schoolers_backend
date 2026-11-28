@@ -2,7 +2,7 @@ from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Sequence
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from common.exceptions import NotFoundError, ForbiddenError
@@ -28,6 +28,7 @@ from common.models import (
     Staff,
     Student,
     TeacherClassSubject,
+    TeacherNotification,
     User,
 )
 from common.parent_notifications import (
@@ -1068,6 +1069,140 @@ def unread_notification_count(
         )
         .count()
     )
+
+
+# ---- Teacher-owned notification inbox ---------------------------------------
+# Unlike parent notifications there is no child scope and no client-supplied
+# recipient: the JWT user id is the only ownership key.
+
+
+def _teacher_notification_scope(db: Session, school_id: int, user_id: int):
+    return db.query(TeacherNotification).filter(
+        TeacherNotification.school_id == school_id,
+        TeacherNotification.recipient_user_id == user_id,
+        TeacherNotification.is_active.is_(True),
+    )
+
+
+def _teacher_notification_view(row: TeacherNotification) -> dict:
+    return {
+        "notification_id": row.notification_id,
+        "category": row.category,
+        "title": row.title,
+        "message": row.message,
+        "priority": row.priority,
+        "source_module": row.source_module,
+        "source_type": row.source_type,
+        "source_event_key": row.source_event_key,
+        "created_at": row.created_at,
+        "read_at": row.read_at,
+        "deep_link": row.deep_link,
+    }
+
+
+def _get_owned_teacher_notification(db, school_id, notification_id, user_id):
+    row = _teacher_notification_scope(db, school_id, user_id).filter(
+        TeacherNotification.notification_id == notification_id
+    ).first()
+    if row is None:
+        raise NotFoundError("Notification not found")
+    return row
+
+
+def list_teacher_notifications(
+    db: Session,
+    school_id: int,
+    user_id: int,
+    *,
+    category: str | None = None,
+    priority: str | None = None,
+    read_status: str | None = None,
+    search: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    sort: str = "newest",
+    page: int = 1,
+    page_size: int = 10,
+) -> dict:
+    query = _teacher_notification_scope(db, school_id, user_id)
+    if category:
+        query = query.filter(TeacherNotification.category == category)
+    if priority:
+        query = query.filter(TeacherNotification.priority == priority)
+    if read_status == "read":
+        query = query.filter(TeacherNotification.read_at.is_not(None))
+    elif read_status == "unread":
+        query = query.filter(TeacherNotification.read_at.is_(None))
+    if date_from:
+        query = query.filter(
+            TeacherNotification.created_at >= datetime.combine(date_from, datetime.min.time())
+        )
+    if date_to:
+        query = query.filter(
+            TeacherNotification.created_at <= datetime.combine(date_to, datetime.max.time())
+        )
+    needle = (search or "").strip().lower()
+    if needle:
+        query = query.filter(
+            or_(
+                TeacherNotification.title.ilike(f"%{needle}%"),
+                TeacherNotification.message.ilike(f"%{needle}%"),
+            )
+        )
+    total = query.order_by(None).with_entities(func.count()).scalar() or 0
+    pagination = _pagination(page, page_size, total)
+    start = (pagination["page"] - 1) * pagination["page_size"]
+    descending = sort != "oldest"
+    created_at = (
+        TeacherNotification.created_at.desc()
+        if descending else TeacherNotification.created_at.asc()
+    )
+    notification_id = (
+        TeacherNotification.notification_id.desc()
+        if descending else TeacherNotification.notification_id.asc()
+    )
+    rows = (
+        query.order_by(created_at, notification_id)
+        .offset(start)
+        .limit(pagination["page_size"])
+        .all()
+    )
+    return {
+        **pagination,
+        "items": [_teacher_notification_view(row) for row in rows],
+    }
+
+
+def get_teacher_notification(db: Session, school_id: int, notification_id: int, user_id: int) -> dict:
+    return _teacher_notification_view(
+        _get_owned_teacher_notification(db, school_id, notification_id, user_id)
+    )
+
+
+def set_teacher_notification_read(
+    db: Session, school_id: int, notification_id: int, user_id: int, *, read: bool
+) -> dict:
+    row = _get_owned_teacher_notification(db, school_id, notification_id, user_id)
+    row.read_at = _now() if read else None
+    db.commit()
+    db.refresh(row)
+    return _teacher_notification_view(row)
+
+
+def mark_all_teacher_notifications_read(
+    db: Session, school_id: int, user_id: int
+) -> dict:
+    updated = _teacher_notification_scope(db, school_id, user_id).filter(
+        TeacherNotification.read_at.is_(None),
+    ).update({"read_at": _now()}, synchronize_session=False)
+    db.commit()
+    return {"updated": updated}
+
+
+def unread_teacher_notification_count(db: Session, school_id: int, user_id: int) -> int:
+    return _teacher_notification_scope(db, school_id, user_id).filter(
+        TeacherNotification.read_at.is_(None)
+    ).count()
 
 
 def communication_feed(
