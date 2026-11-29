@@ -50,6 +50,15 @@ def _class_name(db: Session, school_id: int, class_id: int) -> str | None:
     )
 
 
+def class_in_school(db: Session, class_id: int, school_id: int) -> bool:
+    return (
+        db.query(SchoolClass.class_id)
+        .filter(SchoolClass.class_id == class_id, SchoolClass.school_id == school_id)
+        .first()
+        is not None
+    )
+
+
 def _academic_year(db: Session, school_id: int, year_id: int | None):
     if year_id is None:
         return None
@@ -246,11 +255,24 @@ def school_overview(db: Session, school_id: int) -> dict:
     }
 
 
-def class_attendance_trend(db: Session, class_id: int, days: int = 14) -> list[dict]:
-    rows = (
+def class_attendance_trend(
+    db: Session, class_id: int, days: int = 14, school_id: int | None = None
+) -> list[dict]:
+    """Daily attendance trend for one class, optionally bound to a school.
+
+    Callers that know the caller's tenancy must pass ``school_id``; the join
+    makes a guessed class id from another school return no rows even if a
+    router-level check is ever bypassed.
+    """
+    q = (
         db.query(Attendance.date, Attendance.status, func.count())
+        .join(SchoolClass, SchoolClass.class_id == Attendance.class_id)
         .filter(Attendance.class_id == class_id)
-        .group_by(Attendance.date, Attendance.status)
+    )
+    if school_id is not None:
+        q = q.filter(SchoolClass.school_id == school_id)
+    rows = (
+        q.group_by(Attendance.date, Attendance.status)
         .order_by(Attendance.date.desc())
         .limit(days * 2)
         .all()

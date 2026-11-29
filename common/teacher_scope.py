@@ -10,7 +10,7 @@ the JWT, never client-supplied ids.
 """
 from datetime import date
 
-from sqlalchemy import or_
+from sqlalchemy import inspect, or_
 from sqlalchemy.orm import Session
 
 from common.models import (
@@ -114,6 +114,60 @@ def is_class_teacher(
         .first()
     )
     return legacy is not None
+
+
+def has_class_teacher_responsibility(
+    db: Session,
+    staff_id: int | None,
+    class_id: int,
+    school_id: int | None = None,
+    academic_year_id: int | None = None,
+    on_date: date | None = None,
+) -> bool:
+    """School/year/date-safe class-teacher check for authorization callers.
+
+    ``is_class_teacher`` is intentionally broad for legacy reads; this variant
+    additionally binds the explicit assignment to the caller's school and year
+    and tolerates databases created before ``class_teacher_assignments``
+    existed. The legacy class pointer is consulted only when no explicit
+    assignment record exists for this staff/class — a deactivated or expired
+    responsibility must not be resurrected by that pointer.
+    """
+    if not staff_id:
+        return False
+
+    has_assignments = inspect(db.get_bind()).has_table(
+        ClassTeacherAssignment.__tablename__
+    )
+    if has_assignments:
+        if class_teacher_assignments(
+            db, staff_id, school_id=school_id, class_id=class_id,
+            academic_year_id=academic_year_id, on_date=on_date,
+        ):
+            return True
+        explicit = db.query(ClassTeacherAssignment.assignment_id).filter(
+            ClassTeacherAssignment.staff_id == staff_id,
+            ClassTeacherAssignment.class_id == class_id,
+        )
+        if school_id is not None:
+            explicit = explicit.filter(
+                ClassTeacherAssignment.school_id == school_id
+            )
+        if explicit.first() is not None:
+            return False
+
+    if school_id is None:
+        return False
+    return (
+        db.query(SchoolClass.class_id)
+        .filter(
+            SchoolClass.class_id == class_id,
+            SchoolClass.school_id == school_id,
+            SchoolClass.class_teacher_staff_id == staff_id,
+        )
+        .first()
+        is not None
+    )
 
 
 def teaching_assignments(

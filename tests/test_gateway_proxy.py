@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gateway.main import ROUTE_MAP  # noqa: E402
 from gateway.proxy_headers import (  # noqa: E402
     HOP_BY_HOP_HEADERS,
     RESPONSE_STRIP_HEADERS,
@@ -78,6 +79,18 @@ class GatewayProxyHeaderTests(unittest.TestCase):
     def test_response_strip_set_covers_encoding_and_hop_by_hop(self):
         self.assertIn("content-encoding", RESPONSE_STRIP_HEADERS)
         self.assertTrue(HOP_BY_HOP_HEADERS.issubset(RESPONSE_STRIP_HEADERS))
+
+
+class GatewayRouteMapTests(unittest.TestCase):
+    """Teacher self-service routes must reach the people service.
+
+    The frontend calls /api/v1/teacher/me/students (singular). Without an
+    explicit registry entry the gateway returns 404 before the scoped endpoint
+    or its authorization checks ever run.
+    """
+
+    def test_singular_teacher_segment_routes_to_people(self):
+        self.assertEqual(ROUTE_MAP.get("teacher"), "people")
 
 
 if __name__ == "__main__":

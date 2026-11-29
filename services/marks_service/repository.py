@@ -1,13 +1,13 @@
 from datetime import date
 
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
 from common import teacher_scope
 from common.models import (
-    Mark, MarkCorrection, MarkCorrectionRequest, SchoolClass, Student, Subject,
+    Mark, MarkCorrection, MarkCorrectionRequest, SchoolClass, Staff, Student, Subject,
     TeacherClassSubject, ParentStudent, Examination, ExaminationSession,
     AcademicPeriod, GradeLevel, StudentSubject, ClassEnrollment,
 )
@@ -19,14 +19,22 @@ def get_for_student(
     student_id: int,
     published_only: bool = False,
     include_withheld: bool = True,
+    subject_ids: list[int] | None = None,
 ) -> list[Mark]:
     """Parent/student views pass published_only=True (and usually exclude
-    withheld); staff views keep the defaults and see drafts with badges."""
+    withheld); staff views keep the defaults and see drafts with badges.
+
+    ``subject_ids`` is a server-side filter used for subject teachers: they
+    may read only the subjects they actually teach, never a student's full
+    mark history. Published/withheld rules stay exactly as before.
+    """
     q = db.query(Mark).filter(Mark.student_id == student_id)
     if published_only:
         q = q.filter(Mark.workflow_status == "published")
     if not include_withheld:
         q = q.filter(Mark.is_withheld.is_(False))
+    if subject_ids is not None:
+        q = q.filter(Mark.subject_id.in_(subject_ids))
     return q.all()
 
 
@@ -62,17 +70,44 @@ def class_in_school(db: Session, class_id: int, school_id: int) -> bool:
     ).first() is not None
 
 
+def _staff_school_id(db: Session, staff_id: int) -> int | None:
+    if inspect(db.get_bind()).has_table(Staff.__tablename__):
+        row = db.query(Staff.school_id).filter(Staff.staff_id == staff_id).first()
+        return row[0] if row else None
+    return None
+
+
 def teacher_teaches_student(db: Session, teacher_id: int, student_id: int) -> bool:
-    """A teacher may read a student's marks once they teach any subject in
-    that student's class."""
+    """A teacher may read a student's marks when they currently teach a
+    subject in that class or hold a current class-teacher responsibility.
+
+    Active/effective dates and school ownership are checked through
+    ``common.teacher_scope``; the legacy class pointer is only a fallback when
+    no explicit assignment record exists for this teacher and class.
+    """
     student = db.query(Student).filter(Student.student_id == student_id).first()
     if not student:
         return False
-    exists = db.query(TeacherClassSubject).filter(
-        TeacherClassSubject.staff_id == teacher_id,
-        TeacherClassSubject.class_id == student.class_id,
-    ).first()
-    return exists is not None
+    school_class = None
+    if inspect(db.get_bind()).has_table(SchoolClass.__tablename__):
+        school_class = db.query(SchoolClass).filter(
+            SchoolClass.class_id == student.class_id
+        ).first()
+        if school_class is None or school_class.school_id != student.school_id:
+            return False
+        staff_school = _staff_school_id(db, teacher_id)
+        if staff_school is not None and staff_school != school_class.school_id:
+            return False
+
+    if teacher_scope.teaching_assignments(
+        db, teacher_id, class_id=student.class_id
+    ):
+        return True
+    if school_class is not None and teacher_scope.has_class_teacher_responsibility(
+        db, teacher_id, student.class_id, school_class.school_id
+    ):
+        return True
+    return False
 
 
 def teacher_can_grade(db: Session, teacher_id: int, student_id: int, subject_id: int) -> bool:
@@ -90,12 +125,16 @@ def teacher_can_grade(db: Session, teacher_id: int, student_id: int, subject_id:
 
 
 def get_subject_ids_for_class(db: Session, teacher_id: int, class_id: int) -> list[int]:
-    """The set of subject ids a teacher is assigned to teach in one class."""
-    rows = db.query(TeacherClassSubject.subject_id).filter(
-        TeacherClassSubject.staff_id == teacher_id,
-        TeacherClassSubject.class_id == class_id,
-    ).all()
-    return [row[0] for row in rows]
+    """Subjects this teacher is *currently* assigned to teach in one class.
+
+    Deactivated or expired rows must not grant a read-side subject filter.
+    """
+    return [
+        row.subject_id
+        for row in teacher_scope.teaching_assignments(
+            db, teacher_id, class_id=class_id
+        )
+    ]
 
 
 def get_for_class(
@@ -799,12 +838,17 @@ def mark_read_views(db: Session, school_id: int | None, marks: list) -> list[dic
     return views
 
 
-def _visible_marks_query(db: Session, student_id: int):
-    return db.query(Mark).filter(
+def _visible_marks_query(
+    db: Session, student_id: int, subject_ids: list[int] | None = None
+):
+    q = db.query(Mark).filter(
         Mark.student_id == student_id,
         Mark.workflow_status == "published",
         Mark.is_withheld.is_(False),
     )
+    if subject_ids is not None:
+        q = q.filter(Mark.subject_id.in_(subject_ids))
+    return q
 
 
 def _exam_context(db: Session, exam, sessions):
@@ -866,17 +910,18 @@ def _summarize_marks_rows(rows: list) -> dict:
 
 def student_results(db: Session, school_id: int, student_id: int,
                     year_id: int | None = None, exam_id: int | None = None,
-                    period_id: int | None = None) -> dict:
+                    period_id: int | None = None,
+                    subject_ids: list[int] | None = None) -> dict:
     from common.models import Examination as ExamModel
 
     names = _subject_names(db, school_id)
     session_rows = (
-        _visible_marks_query(db, student_id)
+        _visible_marks_query(db, student_id, subject_ids)
         .filter(Mark.examination_session_id.is_not(None))
         .all()
     )
     legacy_rows = (
-        _visible_marks_query(db, student_id)
+        _visible_marks_query(db, student_id, subject_ids)
         .filter(Mark.examination_session_id.is_(None))
         .order_by(Mark.term)
         .all()
