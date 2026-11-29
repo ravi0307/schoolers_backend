@@ -7,7 +7,7 @@ attendance table carries a matching UNIQUE constraint; these tests exercise
 both the insert path and the re-mark (conflict) path, plus reads.
 """
 import unittest
-from datetime import date
+from datetime import date, timedelta
 import sys
 
 from pydantic import ValidationError
@@ -15,12 +15,15 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import Session, sessionmaker
 
 from common.dependencies import CurrentUser
-from common.exceptions import ForbiddenError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 from common.models import Base, Attendance, SchoolClass, Student, TeacherClassSubject
 import services.attendance_service.repository as repo
 from services.attendance_service.schemas import AttendanceMarkOne
 
-TABLES = ["attendance", "classes", "students", "teacher_class_subjects"]
+TABLES = [
+    "attendance", "classes", "students", "teacher_class_subjects",
+    "class_teacher_assignments",
+]
 
 
 def seed(db: Session):
@@ -29,6 +32,7 @@ def seed(db: Session):
             Student(student_id=1, school_id=1, class_id=1, admission_no="A1", name="Alice"),
             Student(student_id=2, school_id=1, class_id=1, admission_no="A2", name="Bob"),
             Student(student_id=3, school_id=1, class_id=2, admission_no="A3", name="Carol"),
+            Student(student_id=4, school_id=1, class_id=1, admission_no="A4", name="Dave"),
             SchoolClass(class_id=1, school_id=1, name="Class 1"),
             SchoolClass(class_id=2, school_id=2, name="Class 2"),
             SchoolClass(class_id=3, school_id=1, name="Class 3", class_teacher_staff_id=99),
@@ -52,7 +56,7 @@ class AttendanceMarkingTests(unittest.TestCase):
 
     def setUp(self):
         self.db: Session = self.Session()
-        for name in TABLES:
+        for name in reversed(TABLES):
             self.db.execute(Base.metadata.tables[name].delete())
         self.db.commit()
         seed(self.db)
@@ -78,7 +82,7 @@ class AttendanceMarkingTests(unittest.TestCase):
             [
                 {"student_id": 1, "status": "Present"},
                 {"student_id": 2, "status": "Absent"},
-                {"student_id": 3, "status": "Present"},
+                {"student_id": 4, "status": "Present"},
             ],
             marked_by=1,
         )
@@ -86,6 +90,7 @@ class AttendanceMarkingTests(unittest.TestCase):
         self.assertEqual(len(by_student), 3)
         self.assertEqual(by_student[1].status, "Present")
         self.assertEqual(by_student[2].status, "Absent")
+        self.assertEqual(by_student[4].status, "Present")
         self.assertEqual(by_student[1].marked_by, 1)
         self.assertEqual(by_student[1].class_id, 1)
         self.assertEqual(by_student[1].date, date(2026, 9, 16))
@@ -134,7 +139,7 @@ class AttendanceMarkingTests(unittest.TestCase):
             [
                 {"student_id": 1, "status": "Present"},
                 {"student_id": 2, "status": "Absent"},
-                {"student_id": 3, "status": "Present"},
+                {"student_id": 4, "status": "Present"},
             ],
             marked_by=1,
         )
@@ -149,6 +154,27 @@ class AttendanceMarkingTests(unittest.TestCase):
         rows = repo.get_for_student(self.db, 1, None, None)
         self.assertEqual([r.date for r in rows], [date(2026, 9, 16), date(2026, 9, 15)])
         self.assertEqual(rows[0].status, "Present")
+
+    def test_repository_rejects_duplicate_cross_class_and_future_rows(self):
+        with self.assertRaises(ConflictError):
+            self._mark(
+                1, date(2026, 9, 16),
+                [{"student_id": 1, "status": "Present"},
+                 {"student_id": 1, "status": "Absent"}],
+                marked_by=1,
+            )
+        with self.assertRaises(NotFoundError):
+            self._mark(
+                1, date(2026, 9, 16),
+                [{"student_id": 3, "status": "Present"}],
+                marked_by=1,
+            )
+        with self.assertRaises(AppError):
+            self._mark(
+                1, date.today() + timedelta(days=1),
+                [{"student_id": 1, "status": "Present"}],
+                marked_by=1,
+            )
 
     def test_status_is_restricted_to_present_or_absent(self):
         for status in ("Present", "Absent"):
@@ -190,19 +216,21 @@ class AttendanceMarkingTests(unittest.TestCase):
 
         # A class teacher may only read summaries for the classes they teach.
         teacher = CurrentUser(user_id=1, role="teacher", school_id=1, linked_person_id=99)
-        self.assertEqual(class_summary(3, date(2026, 9, 16), self.db, teacher)["class_id"], 3)
+        self.assertEqual(
+            class_summary(3, date(2026, 9, 16), self.db, 1, teacher)["class_id"], 3
+        )
         with self.assertRaises(ForbiddenError):
-            class_summary(2, date(2026, 9, 16), self.db, teacher)
+            class_summary(2, date(2026, 9, 16), self.db, 1, teacher)
 
         # An admin is bound to their own school.
         admin = CurrentUser(user_id=2, role="admin", school_id=1, linked_person_id=None)
         with self.assertRaises(ForbiddenError):
-            class_summary(2, date(2026, 9, 16), self.db, admin)
+            class_summary(2, date(2026, 9, 16), self.db, 1, admin)
 
         # An unlinked teacher account is rejected outright.
         ghost = CurrentUser(user_id=3, role="teacher", school_id=1, linked_person_id=None)
         with self.assertRaises(ForbiddenError):
-            class_summary(3, date(2026, 9, 16), self.db, ghost)
+            class_summary(3, date(2026, 9, 16), self.db, 1, ghost)
 
 
 if __name__ == "__main__":

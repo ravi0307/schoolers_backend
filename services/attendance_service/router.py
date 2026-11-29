@@ -6,13 +6,15 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.authz import is_school_admin
 from common.dependencies import require_role, require_school_scope, CurrentUser
-from common.exceptions import ConflictError, ForbiddenError, NotFoundError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
+from common.models import SchoolNotification
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 from common import teacher_scope
 from common.teacher_notifications import notify_teacher
 import repository as repo
 from schemas import (
-    AttendanceMarkBulk, AttendanceRead, ClassAttendanceSummary,
+    AttendanceHistoryRead, AttendanceMarkBulk, AttendanceRangeRead, AttendanceRead,
+    ClassAttendanceSummary,
     AttendanceCorrectionCreate, AttendanceCorrectionDecision, AttendanceSessionCreate,
     AttendanceSheetRow,
     StaffAttendanceMarkBulk, StaffAttendanceRead,
@@ -25,36 +27,38 @@ router = APIRouter(prefix="/attendance", tags=["attendance"])
 def mark_attendance(
     payload: AttendanceMarkBulk,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
     background_tasks: BackgroundTasks = None,
 ):
-    # The class must belong to the caller's school; a teacher must additionally
-    # be assigned to the class. Never trust the class/student ids in the body.
-    if is_school_admin(current_user.role):
-        if current_user.school_id is not None and not repo.class_in_school(
-            db, payload.class_id, current_user.school_id
+    # Identity comes from the JWT; class/student ids in the body are only
+    # targets. A subject assignment never grants an attendance write.
+    if not repo.class_in_school(db, payload.class_id, school_id):
+        raise ForbiddenError("This class is not in your school")
+
+    actor = None
+    if not is_school_admin(current_user.role):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        academic_year_id = repo.academic_year_for_date(db, school_id, payload.date)
+        if not teacher_scope.can_mark_attendance(
+            db, actor, payload.class_id, school_id=school_id,
+            on_date=payload.date, academic_year_id=academic_year_id,
         ):
-            raise ForbiddenError("This class is not in your school")
-    else:
-        if not current_user.linked_person_id:
-            raise ForbiddenError("This teacher account isn't linked to a teacher record")
-        if not repo.teacher_teaches_class(db, current_user.linked_person_id, payload.class_id):
-            raise ForbiddenError("You can only mark attendance for classes you teach")
+            raise ForbiddenError("Only the class teacher can mark this attendance")
 
-    # Every student on the sheet must actually be enrolled in that class.
-    for entry in payload.entries:
-        if not repo.student_in_class(db, entry.student_id, payload.class_id):
-            raise NotFoundError(f"Student {entry.student_id} is not in this class")
-
-    marked_by = current_user.linked_person_id if current_user.role == "teacher" else None
+    # Enrollment, duplicate rows, protected states and dates are validated
+    # inside the repository too, so a direct repository caller cannot bypass
+    # the HTTP boundary.
     result = repo.mark_bulk(
         db, payload.class_id, payload.date,
-        [e.model_dump() for e in payload.entries], marked_by,
+        [e.model_dump() for e in payload.entries],
+        actor if actor is not None else current_user.linked_person_id,
     )
 
     # One notification per student per status. Re-marking a row with the same
     # status is a no-op; changing Present -> Absent is a real correction and
-    # produces a distinct, idempotent record.
+    # produces a distinct, idempotent record. The bulk write is staged (not
+    # committed) so notifications and marks become durable together.
     created = []
     for entry in payload.entries:
         created.extend(
@@ -76,8 +80,8 @@ def mark_attendance(
                 deep_link="/parent/attendance",
             )
         )
+    db.commit()
     if created:
-        db.commit()
         schedule_deliveries(background_tasks, created)
     return result
 
@@ -88,10 +92,13 @@ def get_attendance(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin")),
 ):
     if not repo.student_exists(db, student_id):
         raise NotFoundError("Student not found")
+    if not repo.student_in_school(db, student_id, school_id):
+        raise ForbiddenError("This student is not in your school")
 
     if current_user.role == "parent":
         if not current_user.linked_person_id or not repo.is_parent_of(
@@ -99,14 +106,9 @@ def get_attendance(
         ):
             raise ForbiddenError("You can only view attendance for your own children")
     elif current_user.role == "teacher":
-        if not current_user.linked_person_id or not repo.teacher_teaches_student(
-            db, current_user.linked_person_id, student_id
-        ):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if not repo.teacher_teaches_student(db, actor, student_id):
             raise ForbiddenError("You can only view attendance for students you teach")
-    elif current_user.school_id is not None and not repo.student_in_school(
-        db, student_id, current_user.school_id
-    ):
-        raise ForbiddenError("This student is not in your school")
 
     return repo.get_for_student(db, student_id, date_from, date_to)
 
@@ -116,34 +118,82 @@ def class_summary(
     class_id: int,
     on_date: date = Query(..., alias="date"),
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
 ):
-    if is_school_admin(current_user.role):
-        if current_user.school_id is not None and not repo.class_in_school(
-            db, class_id, current_user.school_id
-        ):
-            raise ForbiddenError("This class is not in your school")
-    else:
-        if not current_user.linked_person_id:
-            raise ForbiddenError("This teacher account isn't linked to a teacher record")
-        if not repo.teacher_teaches_class(db, current_user.linked_person_id, class_id):
-            raise ForbiddenError("You can only view summaries for classes you teach")
+    if not is_school_admin(current_user.role):
+        teacher_scope.require_teacher_actor(current_user)
+    if not repo.class_in_school(db, class_id, school_id):
+        raise ForbiddenError("This class is not in your school")
+    _teacher_report_scope(db, current_user, class_id, school_id, on_date)
 
     return repo.class_summary(db, class_id, on_date)
 
 
 # ---- Teacher Portal attendance workflow ------------------------------------
-def _teacher_write_scope(db: Session, current_user: CurrentUser, class_id: int, subject_id: int | None, school_id: int) -> int | None:
-    if is_school_admin(current_user.role):
-        if not repo.class_in_school(db, class_id, school_id):
-            raise NotFoundError("Class not found")
-        return None
-    actor = teacher_scope.require_teacher_actor(current_user)
+def _require_class(db: Session, class_id: int, school_id: int) -> None:
     if not repo.class_in_school(db, class_id, school_id):
         raise NotFoundError("Class not found")
-    if not teacher_scope.can_mark_attendance(db, actor, class_id, subject_id):
-        raise ForbiddenError("You are not assigned to mark attendance for this class")
+
+
+def _teacher_write_scope(
+    db: Session,
+    current_user: CurrentUser,
+    class_id: int,
+    subject_id: int | None,
+    school_id: int,
+    on_date: date,
+) -> int | None:
+    """Resolve the authenticated writer. Subject-scoped sheets are not legal."""
+    if subject_id is not None:
+        raise ForbiddenError("Attendance sheets are class-scoped only")
+    _require_class(db, class_id, school_id)
+    if is_school_admin(current_user.role):
+        return None
+    actor = teacher_scope.require_teacher_actor(current_user)
+    academic_year_id = repo.academic_year_for_date(db, school_id, on_date)
+    if not teacher_scope.can_mark_attendance(
+        db, actor, class_id, school_id=school_id,
+        on_date=on_date, academic_year_id=academic_year_id,
+    ):
+        raise ForbiddenError("Only the class teacher can mark this attendance")
     return actor
+
+
+def _teacher_read_scope(
+    db: Session, current_user: CurrentUser, class_id: int, school_id: int
+) -> None:
+    """Subject teachers get the roster; they never receive a write grant."""
+    _require_class(db, class_id, school_id)
+    if not is_school_admin(current_user.role):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if not teacher_scope.can_monitor_class(db, actor, class_id):
+            raise ForbiddenError("You can only monitor classes assigned to you")
+
+
+def _teacher_report_scope(
+    db: Session, current_user: CurrentUser, class_id: int, school_id: int, on_date: date
+) -> None:
+    """Attendance reports are Class Teacher/Admin only, unlike the class roster."""
+    _require_class(db, class_id, school_id)
+    if is_school_admin(current_user.role):
+        return
+    actor = teacher_scope.require_teacher_actor(current_user)
+    academic_year_id = repo.academic_year_for_date(db, school_id, on_date)
+    if not teacher_scope.can_mark_attendance(
+        db, actor, class_id, school_id=school_id,
+        on_date=on_date, academic_year_id=academic_year_id,
+    ):
+        raise ForbiddenError("You can only view attendance reports for classes you coordinate")
+
+
+def _validate_range(date_from: date, date_to: date) -> None:
+    if date_to < date_from:
+        raise AppError("date_to must not be before date_from")
+    if date_to > date.today():
+        raise AppError("Attendance date cannot be in the future")
+    if (date_to - date_from).days > 366:
+        raise AppError("Date range is too long")
 
 
 @router.post("/sessions", status_code=201)
@@ -153,17 +203,17 @@ def save_attendance_session(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
 ):
-    """Create or update a draft sheet. Unmarked is a real, distinct state."""
-    actor = _teacher_write_scope(db, current_user, payload.class_id, payload.subject_id, school_id)
-    for entry in payload.entries:
-        if not repo.student_in_class(db, entry.student_id, payload.class_id):
-            raise NotFoundError(f"Student {entry.student_id} is not in this class")
-
+    """Create or update a class-owned draft sheet. Unmarked is a real state."""
+    repo.validate_attendance_date(payload.date)
+    actor = _teacher_write_scope(
+        db, current_user, payload.class_id, payload.subject_id,
+        school_id, payload.date,
+    )
     session = repo.get_or_create_session(
         db,
         school_id=school_id,
         class_id=payload.class_id,
-        subject_id=payload.subject_id,
+        subject_id=None,
         attendance_date=payload.date,
         staff_id=actor or current_user.linked_person_id,
     )
@@ -187,10 +237,15 @@ def submit_attendance_session(
     ).first()
     if session is None:
         raise NotFoundError("Attendance session not found")
+    _require_class(db, session.class_id, school_id)
     if not is_school_admin(current_user.role):
         actor = teacher_scope.require_teacher_actor(current_user)
-        if session.responsible_staff_id != actor:
-            raise ForbiddenError("You can only submit your own attendance sheet")
+        academic_year_id = repo.academic_year_for_date(db, school_id, session.attendance_date)
+        if not teacher_scope.can_mark_attendance(
+            db, actor, session.class_id, school_id=school_id,
+            on_date=session.attendance_date, academic_year_id=academic_year_id,
+        ):
+            raise ForbiddenError("Only the class teacher can submit this attendance sheet")
     result = repo.submit_session(db, session, current_user.user_id)
     notify_teacher(
         db,
@@ -216,16 +271,52 @@ def class_attendance_sheet(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
 ):
-    if is_school_admin(current_user.role):
-        if not repo.class_in_school(db, class_id, school_id):
-            raise NotFoundError("Class not found")
-    else:
-        actor = teacher_scope.require_teacher_actor(current_user)
-        if not repo.class_in_school(db, class_id, school_id):
-            raise NotFoundError("Class not found")
-        if not teacher_scope.can_monitor_class(db, actor, class_id):
-            raise ForbiddenError("You can only monitor classes assigned to you")
+    _teacher_read_scope(db, current_user, class_id, school_id)
     return repo.class_date_sheet(db, class_id, on_date)
+
+
+@router.get("/classes/{class_id}/range", response_model=AttendanceRangeRead)
+def class_attendance_range(
+    class_id: int,
+    date_from: date = Query(...),
+    date_to: date = Query(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    _validate_range(date_from, date_to)
+    _teacher_report_scope(db, current_user, class_id, school_id, date_to)
+    return repo.class_attendance_range(db, class_id, date_from, date_to)
+
+
+@router.get("/history", response_model=list[AttendanceHistoryRead])
+def attendance_history(
+    student_id: int = Query(...),
+    class_id: int | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin")),
+):
+    if date_from is not None and date_to is not None:
+        _validate_range(date_from, date_to)
+    if not repo.student_exists(db, student_id) or not repo.student_in_school(
+        db, student_id, school_id
+    ):
+        raise NotFoundError("Student not found")
+    class_ids = None
+    if not is_school_admin(current_user.role):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if not repo.teacher_teaches_student(db, actor, student_id):
+            raise ForbiddenError("You can only view history for students you teach")
+        class_ids = repo.teacher_read_class_ids(db, actor, school_id)
+    if class_id is not None:
+        _teacher_read_scope(db, current_user, class_id, school_id)
+    return repo.attendance_history(
+        db, school_id, student_id=student_id, class_id=class_id,
+        class_ids=class_ids, date_from=date_from, date_to=date_to,
+    )
 
 
 @router.post("/corrections", status_code=201)
@@ -235,14 +326,24 @@ def create_attendance_correction(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher")),
 ):
+    # Only the class teacher owns the attendance workflow. A Subject Teacher
+    # with a roster assignment cannot request a correction on a direct call.
     actor = teacher_scope.require_teacher_actor(current_user)
     attendance = db.query(repo.Attendance).filter(
         repo.Attendance.attendance_id == payload.attendance_id,
     ).first()
-    if attendance is None or not repo.class_in_school(db, attendance.class_id, school_id):
+    if (
+        attendance is None
+        or not repo.class_in_school(db, attendance.class_id, school_id)
+        or not repo.student_in_school(db, attendance.student_id, school_id)
+    ):
         raise NotFoundError("Attendance record not found")
-    if not teacher_scope.can_monitor_class(db, actor, attendance.class_id):
-        raise ForbiddenError("You cannot request corrections for this class")
+    academic_year_id = repo.academic_year_for_date(db, school_id, attendance.date)
+    if not teacher_scope.can_mark_attendance(
+        db, actor, attendance.class_id, school_id=school_id,
+        on_date=attendance.date, academic_year_id=academic_year_id,
+    ):
+        raise ForbiddenError("Only the class teacher can request an attendance correction")
     row = repo.create_attendance_correction_request(
         db,
         school_id=school_id,
@@ -264,6 +365,16 @@ def create_attendance_correction(
         source_event_key=f"attendance:correction:{row.request_id}:requested",
         deep_link="/teacher/academics/attendance",
     )
+    # The school-wide inbox is the admin's queue. It shares the request's
+    # transaction so a failed notification never hides a staged correction.
+    db.add(SchoolNotification(
+        school_id=school_id,
+        type="Attendance",
+        message=(
+            f"Attendance correction request #{row.request_id} for student "
+            f"{attendance.student_id} is awaiting approval."
+        ),
+    ))
     db.commit()
     return {"request_id": row.request_id, "status": row.status}
 
@@ -275,7 +386,12 @@ def list_attendance_corrections(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
 ):
-    requested_by = None if is_school_admin(current_user.role) else current_user.user_id
+    requested_by = None
+    if not is_school_admin(current_user.role):
+        # Teachers see only requests raised by their own user account; a
+        # Subject Teacher can never create one in the first place.
+        teacher_scope.require_teacher_actor(current_user)
+        requested_by = current_user.user_id
     rows = repo.list_attendance_correction_requests(db, school_id, status, requested_by)
     return [
         {
@@ -318,7 +434,9 @@ def decide_attendance_correction(
             source_event_key=f"attendance:correction:{row.request_id}:{row.status}",
             deep_link="/teacher/academics/attendance",
         )
-        db.commit()
+    # The repository deliberately stages its decision so this commit keeps the
+    # mark change, request status and requester notification atomic.
+    db.commit()
     return {"request_id": row.request_id, "status": row.status}
 
 

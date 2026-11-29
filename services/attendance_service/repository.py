@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import date, time
 
 from sqlalchemy.orm import Session
@@ -6,11 +7,66 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from common import teacher_scope
 from common.models import (
-    Attendance, AttendanceSession, AttendanceHistory, AttendanceCorrectionRequest,
-    ParentStudent, SchoolClass, Staff, StaffAttendance, Student,
-    TeacherClassSubject,
+    AcademicYear, Attendance, AttendanceSession, AttendanceHistory,
+    AttendanceCorrectionRequest, ParentStudent, SchoolClass, Staff,
+    StaffAttendance, Student, TeacherClassSubject,
 )
-from common.exceptions import ConflictError, ForbiddenError, NotFoundError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
+
+MARKABLE_STATUSES = ("Present", "Absent")
+FINAL_STATUSES = ("Present", "Absent", "Unmarked")
+# Sentinel for "years are configured, but none covers this date". It keeps
+# yearless/legacy responsibility eligible without matching a real year row.
+UNRESOLVED_ACADEMIC_YEAR_ID = 0
+
+
+def validate_entries(entries: list[dict], *, allow_unmarked: bool) -> None:
+    """Reject malformed, duplicate or unsupported bulk rows before any write."""
+    if not entries:
+        raise AppError("At least one student is required")
+    student_ids = [entry.get("student_id") for entry in entries]
+    if any(not isinstance(student_id, int) or student_id <= 0 for student_id in student_ids):
+        raise AppError("Invalid student id in attendance sheet")
+    if len(set(student_ids)) != len(student_ids):
+        raise ConflictError("A student appears more than once in this sheet")
+    allowed = FINAL_STATUSES if allow_unmarked else MARKABLE_STATUSES
+    for entry in entries:
+        if entry.get("status") not in allowed:
+            raise AppError(f"Unsupported attendance status: {entry.get('status')}")
+
+
+def validate_attendance_date(the_date: date) -> None:
+    """Attendance is a record of what happened, never a future promise."""
+    if the_date > date.today():
+        raise AppError("Attendance date cannot be in the future")
+
+
+def academic_year_for_date(db: Session, school_id: int, on_date: date) -> int | None:
+    """Resolve the school year covering an attendance date.
+
+    Assignments without a year remain eligible under the existing rules. A
+    database created before academic years existed simply has no year to bind.
+    When years exist but none covers the date, the sentinel keeps year-specific
+    assignments from matching while yearless/legacy responsibility still works.
+    """
+    if not inspect(db.connection()).has_table(AcademicYear.__tablename__):
+        return None
+    row = (
+        db.query(AcademicYear.year_id)
+        .filter(
+            AcademicYear.school_id == school_id,
+            AcademicYear.start_date <= on_date,
+            AcademicYear.end_date >= on_date,
+        )
+        .order_by(AcademicYear.start_date.desc(), AcademicYear.year_id.desc())
+        .first()
+    )
+    if row is not None:
+        return row[0]
+    configured = db.query(AcademicYear.year_id).filter(
+        AcademicYear.school_id == school_id
+    ).first()
+    return UNRESOLVED_ACADEMIC_YEAR_ID if configured is not None else None
 
 
 def mark_bulk(db: Session, class_id: int, the_date: date, entries: list[dict], marked_by: int | None) -> list[Attendance]:
@@ -18,34 +74,60 @@ def mark_bulk(db: Session, class_id: int, the_date: date, entries: list[dict], m
 
     Legacy rows stay editable. A row already submitted or locked through the
     Teacher Portal workflow is immutable here: use the correction request flow
-    instead. This is what stops a Class Teacher from silently replacing marks
-    submitted by a Subject Teacher.
+    instead. Enrollment, duplicate ids and cross-class rows are checked inside
+    the repository as well as at the HTTP boundary.
     """
-    student_ids = [e["student_id"] for e in entries]
-    protected = db.query(Attendance).filter(
-        Attendance.student_id.in_(student_ids),
-        Attendance.date == the_date,
-        Attendance.workflow_status.in_(["submitted", "locked"]),
-    ).all()
-    if protected:
-        raise ForbiddenError("Submitted attendance is locked; use a correction request")
+    validate_attendance_date(the_date)
+    validate_entries(entries, allow_unmarked=False)
+    student_ids = [entry["student_id"] for entry in entries]
+    for student_id in student_ids:
+        if not student_in_active_class(db, student_id, class_id):
+            raise NotFoundError(f"Student {student_id} is not in this class")
 
-    results = []
-    for e in entries:
-        stmt = pg_insert(Attendance).values(
-            student_id=e["student_id"], class_id=class_id, date=the_date,
-            status=e["status"], marked_by=marked_by,
-        ).on_conflict_do_update(
-            index_elements=["student_id", "date"],
-            set_={"status": e["status"], "class_id": class_id, "marked_by": marked_by},
-        )
-        db.execute(stmt)
-    db.commit()
-    return db.query(Attendance).filter(Attendance.class_id == class_id, Attendance.date == the_date).all()
+    existing = {
+        row.student_id: row
+        for row in db.query(Attendance).filter(
+            Attendance.student_id.in_(student_ids),
+            Attendance.date == the_date,
+        ).with_for_update().all()
+    }
+    for student_id, row in existing.items():
+        if row.class_id != class_id:
+            raise ForbiddenError("This attendance row belongs to another class")
+        if row.workflow_status in ("submitted", "locked"):
+            raise ForbiddenError("Submitted attendance is locked; use a correction request")
+
+    try:
+        for entry in entries:
+            stmt = pg_insert(Attendance).values(
+                student_id=entry["student_id"], class_id=class_id, date=the_date,
+                status=entry["status"], marked_by=marked_by,
+            ).on_conflict_do_update(
+                index_elements=["student_id", "date"],
+                set_={"status": entry["status"], "class_id": class_id, "marked_by": marked_by},
+                where=and_(
+                    Attendance.class_id == class_id,
+                    Attendance.workflow_status.notin_(["submitted", "locked"]),
+                ),
+            )
+            result = db.execute(stmt)
+            if result.rowcount == 0:
+                raise ConflictError("Attendance changed during save; retry")
+        # Stage the bulk write so the route can commit it together with the
+        # parent notifications it creates. No row becomes durable without its
+        # notification records.
+        db.flush()
+        result = db.query(Attendance).populate_existing().filter(
+            Attendance.class_id == class_id, Attendance.date == the_date
+        ).all()
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
 
 def get_for_student(db: Session, student_id: int, date_from: date | None, date_to: date | None) -> list[Attendance]:
-    q = db.query(Attendance).filter(Attendance.student_id == student_id)
+    q = db.query(Attendance).populate_existing().filter(Attendance.student_id == student_id)
     if date_from:
         q = q.filter(Attendance.date >= date_from)
     if date_to:
@@ -84,6 +166,15 @@ def student_in_class(db: Session, student_id: int, class_id: int) -> bool:
     ).first() is not None
 
 
+def student_in_active_class(db: Session, student_id: int, class_id: int) -> bool:
+    """Only the current, active roster may be marked."""
+    return db.query(Student.student_id).filter(
+        Student.student_id == student_id,
+        Student.class_id == class_id,
+        Student.is_active.is_(True),
+    ).first() is not None
+
+
 def _staff_school_id(db: Session, staff_id: int) -> int | None:
     if inspect(db.connection()).has_table(Staff.__tablename__):
         row = db.query(Staff.school_id).filter(Staff.staff_id == staff_id).first()
@@ -117,6 +208,19 @@ def teacher_teaches_class(db: Session, teacher_id: int, class_id: int) -> bool:
     ):
         return True
     return False
+
+
+def teacher_read_class_ids(db: Session, staff_id: int | None, school_id: int) -> list[int]:
+    """Classes whose attendance records this teacher is allowed to read."""
+    if not staff_id:
+        return []
+    return [
+        row.class_id
+        for row in db.query(SchoolClass.class_id).filter(
+            SchoolClass.school_id == school_id
+        ).all()
+        if teacher_scope.can_monitor_class(db, staff_id, row.class_id)
+    ]
 
 
 def teacher_teaches_student(db: Session, teacher_id: int, student_id: int) -> bool:
@@ -218,6 +322,8 @@ def save_session_draft(
 ) -> list[Attendance]:
     # Serialize saves and submissions of the same sheet. A concurrent submit
     # cannot flip the session after we decide it is still editable.
+    validate_attendance_date(session.attendance_date)
+    validate_entries(entries, allow_unmarked=True)
     locked_session = (
         db.query(AttendanceSession)
         .filter(AttendanceSession.session_id == session.session_id)
@@ -229,13 +335,38 @@ def save_session_draft(
     if locked_session.workflow_status != "draft":
         raise ConflictError("This attendance sheet is already submitted")
     session = locked_session
+    if session.scope_key != "class":
+        raise ForbiddenError("Only class-owned attendance sheets are editable")
 
+    try:
+        existing_rows = _save_draft_rows(db, session, entries, staff_id, user_id)
+    except Exception:
+        db.rollback()
+        raise
+    db.commit()
+    return existing_rows
+
+
+def _save_draft_rows(
+    db: Session,
+    session: AttendanceSession,
+    entries: list[dict],
+    staff_id: int,
+    user_id: int,
+) -> list[Attendance]:
+    roster_ids = {student.student_id for student in students_for_class(db, session.class_id)}
     for entry in entries:
+        if entry["student_id"] not in roster_ids:
+            raise NotFoundError(
+                f"Student {entry['student_id']} is not in this class"
+            )
         existing = db.query(Attendance).filter(
             Attendance.student_id == entry["student_id"],
             Attendance.date == session.attendance_date,
-        ).first()
+        ).with_for_update().populate_existing().first()
         if existing is not None:
+            if existing.class_id != session.class_id:
+                raise ForbiddenError("This attendance row belongs to another class")
             if existing.workflow_status in ("submitted", "locked"):
                 raise ConflictError("Submitted attendance is locked; use a correction request")
             if existing.workflow_status == "draft" and existing.session_id not in (None, session.session_id):
@@ -248,6 +379,7 @@ def save_session_draft(
         # so a submit that commits after the check above cannot be rewritten
         # back to draft. A skipped write is surfaced instead of being ignored.
         write_guard = and_(
+            Attendance.class_id == session.class_id,
             Attendance.workflow_status.notin_(["submitted", "locked"]),
             or_(
                 Attendance.session_id.is_(None),
@@ -281,7 +413,9 @@ def save_session_draft(
             current = db.query(Attendance).filter(
                 Attendance.student_id == entry["student_id"],
                 Attendance.date == session.attendance_date,
-            ).first()
+            ).populate_existing().first()
+            if current is not None and current.class_id != session.class_id:
+                raise ForbiddenError("This attendance row changed class during save")
             if current is not None and current.workflow_status in ("submitted", "locked"):
                 raise ConflictError("Submitted attendance is locked; use a correction request")
             if current is not None and (
@@ -294,9 +428,8 @@ def save_session_draft(
         row = db.query(Attendance).filter(
             Attendance.student_id == entry["student_id"],
             Attendance.date == session.attendance_date,
-        ).first()
+        ).populate_existing().first()
         _record_change(db, row, session.school_id, old_status, entry["status"], user_id, "draft saved")
-    db.commit()
     return session_rows(db, session.session_id)
 
 
@@ -311,39 +444,48 @@ def submit_session(db: Session, session: AttendanceSession, user_id: int) -> dic
         raise NotFoundError("Attendance session not found")
     if locked.workflow_status != "draft":
         raise ConflictError("This attendance sheet is already submitted")
+    if locked.scope_key != "class":
+        raise ForbiddenError("Only class-owned attendance sheets can be submitted")
     session = locked
 
-    rows = session_rows(db, session.session_id)
-    for row in rows:
-        if row.status == "Unmarked":
-            raise ConflictError("Every student must be marked before submission")
+    try:
+        rows = session_rows(db, session.session_id)
+        for row in rows:
+            if row.status == "Unmarked":
+                raise ConflictError("Every student must be marked before submission")
 
-    # A submitted sheet must resolve the whole active class roster. Saving one
-    # row cannot leave the remaining students permanently Unmarked.
-    roster_ids = {student.student_id for student in students_for_class(db, session.class_id)}
-    saved_ids = {row.student_id for row in rows}
-    if roster_ids - saved_ids:
-        raise ConflictError("Every student in the class must be marked before submission")
+        # A submitted sheet must resolve the whole active class roster. Saving
+        # one row cannot leave the remaining students permanently Unmarked.
+        roster_ids = {student.student_id for student in students_for_class(db, session.class_id)}
+        saved_ids = {row.student_id for row in rows}
+        if roster_ids - saved_ids:
+            raise ConflictError("Every student in the class must be marked before submission")
 
-    session.workflow_status = "submitted"
-    session.submitted_at = func.now()
-    session.submitted_by = user_id
-    db.query(Attendance).filter(Attendance.session_id == session.session_id).update(
-        {"workflow_status": "submitted", "updated_by_user": user_id},
-        synchronize_session=False,
-    )
-    db.commit()
-    return {
-        "session_id": session.session_id,
-        "workflow_status": session.workflow_status,
-        "submitted_at": session.submitted_at,
-        "submitted_rows": len(rows),
-    }
+        session.workflow_status = "submitted"
+        session.submitted_at = func.now()
+        session.submitted_by = user_id
+        db.query(Attendance).filter(Attendance.session_id == session.session_id).update(
+            {"workflow_status": "submitted", "updated_by_user": user_id},
+            synchronize_session=False,
+        )
+        db.flush()
+        result = {
+            "session_id": session.session_id,
+            "workflow_status": session.workflow_status,
+            "submitted_at": session.submitted_at,
+            "submitted_rows": len(rows),
+        }
+    except Exception:
+        db.rollback()
+        raise
+    # The route commits after creating the teacher inbox notification.
+    return result
 
 
 def session_rows(db: Session, session_id: int) -> list[Attendance]:
     return (
         db.query(Attendance)
+        .populate_existing()
         .filter(Attendance.session_id == session_id)
         .order_by(Attendance.student_id)
         .all()
@@ -362,7 +504,7 @@ def students_for_class(db: Session, class_id: int) -> list[Student]:
 def class_date_sheet(db: Session, class_id: int, the_date: date) -> list[dict]:
     rows = {
         row.student_id: row
-        for row in db.query(Attendance).filter(
+        for row in db.query(Attendance).populate_existing().filter(
             Attendance.class_id == class_id, Attendance.date == the_date
         ).all()
     }
@@ -374,6 +516,7 @@ def class_date_sheet(db: Session, class_id: int, the_date: date) -> list[dict]:
                 "student_id": student.student_id,
                 "student_name": student.name,
                 "roll_number": student.roll_number,
+                "admission_no": student.admission_no,
                 "status": row.status if row else "Unmarked",
                 "workflow_status": row.workflow_status if row else "unmarked",
                 "marked_by": row.marked_by if row else None,
@@ -382,6 +525,98 @@ def class_date_sheet(db: Session, class_id: int, the_date: date) -> list[dict]:
             }
         )
     return result
+
+
+def attendance_history(
+    db: Session,
+    school_id: int,
+    *,
+    student_id: int | None = None,
+    class_id: int | None = None,
+    class_ids: list[int] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+) -> list[dict]:
+    """Append-only status transitions, joined back to the owning class/date."""
+    q = (
+        db.query(AttendanceHistory, Attendance.class_id, Attendance.date)
+        .join(Attendance, Attendance.attendance_id == AttendanceHistory.attendance_id)
+        .filter(AttendanceHistory.school_id == school_id)
+    )
+    if student_id is not None:
+        q = q.filter(AttendanceHistory.student_id == student_id)
+    if class_id is not None:
+        q = q.filter(Attendance.class_id == class_id)
+    if class_ids is not None:
+        q = q.filter(Attendance.class_id.in_(class_ids))
+    if date_from is not None:
+        q = q.filter(Attendance.date >= date_from)
+    if date_to is not None:
+        q = q.filter(Attendance.date <= date_to)
+    rows = q.order_by(
+        Attendance.date.desc(), AttendanceHistory.history_id.desc()
+    ).all()
+    return [
+        {
+            "history_id": history.history_id,
+            "attendance_id": history.attendance_id,
+            "student_id": history.student_id,
+            "class_id": owning_class_id,
+            "date": attendance_date,
+            "old_status": history.old_status,
+            "new_status": history.new_status,
+            "changed_by": history.changed_by,
+            "reason": history.reason,
+            "created_at": history.created_at,
+        }
+        for history, owning_class_id, attendance_date in rows
+    ]
+
+
+def class_attendance_range(
+    db: Session, class_id: int, date_from: date, date_to: date
+) -> dict:
+    """Monthly-style per-student attendance roll-up for the active roster."""
+    students = students_for_class(db, class_id)
+    by_student = defaultdict(list)
+    for row in db.query(Attendance).filter(
+        Attendance.class_id == class_id,
+        Attendance.date >= date_from,
+        Attendance.date <= date_to,
+    ).all():
+        by_student[row.student_id].append(row)
+
+    day_count = (date_to - date_from).days + 1
+    student_rows = []
+    for student in students:
+        rows = by_student.get(student.student_id, [])
+        marked = [row for row in rows if row.status in ("Present", "Absent")]
+        present = sum(row.status == "Present" for row in marked)
+        absent = sum(row.status == "Absent" for row in marked)
+        marked_days = len(marked)
+        student_rows.append(
+            {
+                "student_id": student.student_id,
+                "student_name": student.name,
+                "roll_number": student.roll_number,
+                "admission_no": student.admission_no,
+                "present": present,
+                "absent": absent,
+                "unmarked_days": max(0, day_count - marked_days),
+                "marked_days": marked_days,
+                "percentage": round(100 * present / marked_days) if marked_days else 0,
+            }
+        )
+
+    return {
+        "class_id": class_id,
+        "date_from": date_from,
+        "date_to": date_to,
+        "present": sum(row["present"] for row in student_rows),
+        "absent": sum(row["absent"] for row in student_rows),
+        "marked_days": sum(row["marked_days"] for row in student_rows),
+        "students": student_rows,
+    }
 
 
 def create_attendance_correction_request(
@@ -394,17 +629,59 @@ def create_attendance_correction_request(
     user_id: int,
     staff_id: int | None,
 ) -> AttendanceCorrectionRequest:
+    """Stage a correction request without changing the attendance row.
+
+    The row is locked so two concurrent requests for the same attendance cannot
+    both pass the pending check. The route commits this together with the admin
+    notification; a notification failure must never leave an invisible request.
+    """
+    cleaned_reason = reason.strip() if reason else ""
+    if len(cleaned_reason) < 3:
+        raise AppError("Give a reason for the correction")
+    if len(cleaned_reason) > 500:
+        raise AppError("Correction reason is too long")
+    if requested_status not in MARKABLE_STATUSES:
+        raise AppError("A correction must resolve to Present or Absent")
+    if not student_in_school(db, attendance.student_id, school_id):
+        raise NotFoundError("Attendance record not found")
+
+    locked = (
+        db.query(Attendance)
+        .filter(Attendance.attendance_id == attendance.attendance_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if locked is None:
+        raise NotFoundError("Attendance record not found")
+    if locked.workflow_status not in ("submitted", "locked"):
+        raise ConflictError("Only submitted attendance can be corrected")
+    if locked.status == requested_status:
+        raise ConflictError("Attendance is already marked as requested")
+
+    pending = db.query(AttendanceCorrectionRequest).filter(
+        AttendanceCorrectionRequest.school_id == school_id,
+        AttendanceCorrectionRequest.attendance_id == locked.attendance_id,
+        AttendanceCorrectionRequest.status == "pending",
+    ).first()
+    if pending is not None:
+        raise ConflictError("A correction request is already pending for this row")
+
     row = AttendanceCorrectionRequest(
         school_id=school_id,
-        attendance_id=attendance.attendance_id,
-        student_id=attendance.student_id,
+        attendance_id=locked.attendance_id,
+        student_id=locked.student_id,
         requested_status=requested_status,
-        reason=reason,
+        reason=cleaned_reason,
         requested_by=user_id,
         requested_by_staff=staff_id,
     )
     db.add(row)
-    db.commit()
+    try:
+        db.flush()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(row)
     return row
 
@@ -446,28 +723,48 @@ def decide_attendance_correction_request(
         raise NotFoundError("Attendance correction request not found")
     if row.status != "pending":
         raise ConflictError("This correction request was already decided")
-    row.status = "approved" if approve else "rejected"
-    row.decided_by = user_id
-    row.decided_at = func.now()
-    row.decision_note = decision_note
 
-    if approve:
-        attendance = db.query(Attendance).filter(
-            Attendance.attendance_id == row.attendance_id,
-            Attendance.class_id.isnot(None),
-        ).first()
-        if attendance is None:
-            raise NotFoundError("Attendance row not found")
-        old_status = attendance.status
-        attendance.status = row.requested_status
-        attendance.workflow_status = "locked"
-        attendance.updated_by_user = user_id
-        _record_change(
-            db, attendance, school_id, old_status, row.requested_status,
-            user_id, f"correction approved: {row.reason}",
-        )
-    db.commit()
-    db.refresh(row)
+    try:
+        if approve:
+            # School ownership is re-checked on the target row: a tampered or
+            # cross-school request id can never approve another school's mark.
+            attendance = (
+                db.query(Attendance)
+                .join(Student, Student.student_id == Attendance.student_id)
+                .filter(
+                    Attendance.attendance_id == row.attendance_id,
+                    Student.school_id == school_id,
+                )
+                .with_for_update()
+                .first()
+            )
+            if attendance is None:
+                raise NotFoundError("Attendance row not found")
+            if attendance.workflow_status not in ("submitted", "locked"):
+                raise ConflictError("Only submitted attendance can be corrected")
+            if row.requested_status not in MARKABLE_STATUSES:
+                raise AppError("A correction must resolve to Present or Absent")
+
+            old_status = attendance.status
+            attendance.status = row.requested_status
+            attendance.workflow_status = "locked"
+            attendance.updated_by_user = user_id
+            _record_change(
+                db, attendance, school_id, old_status, row.requested_status,
+                user_id, f"correction approved: {row.reason}",
+            )
+
+        row.status = "approved" if approve else "rejected"
+        row.decided_by = user_id
+        row.decided_at = func.now()
+        row.decision_note = decision_note
+        # Stage the decision so the route can commit it with the recipient's
+        # notification; a notification failure must not leave a decided request.
+        db.flush()
+        db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise
     return row
 
 
