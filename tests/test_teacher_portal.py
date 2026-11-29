@@ -438,6 +438,11 @@ class TeacherPortalTests(unittest.TestCase):
             payload, self.db, 1, self.teacher7
         )
         self.assertEqual(created["status"], "pending")
+        listed = self.attendance_router.list_attendance_corrections(
+            status="pending", db=self.db, school_id=1, current_user=self.admin1
+        )
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["date"], row.date.isoformat())
         notice = self.db.query(SchoolNotification).one()
         self.assertEqual(notice.school_id, 1)
         self.assertEqual(notice.type, "Attendance")
