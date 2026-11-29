@@ -702,6 +702,18 @@ def list_attendance_correction_requests(
     return q.order_by(AttendanceCorrectionRequest.created_at.desc()).all()
 
 
+def attendance_dates_by_id(db: Session, attendance_ids: list[int]) -> dict[int, date]:
+    """Resolve correction target dates in one query for the response payload."""
+    if not attendance_ids:
+        return {}
+    return {
+        attendance_id: on_date
+        for attendance_id, on_date in db.query(
+            Attendance.attendance_id, Attendance.date
+        ).filter(Attendance.attendance_id.in_(attendance_ids)).all()
+    }
+
+
 def decide_attendance_correction_request(
     db: Session,
     school_id: int,

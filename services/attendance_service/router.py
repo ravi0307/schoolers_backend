@@ -393,11 +393,15 @@ def list_attendance_corrections(
         teacher_scope.require_teacher_actor(current_user)
         requested_by = current_user.user_id
     rows = repo.list_attendance_correction_requests(db, school_id, status, requested_by)
+    dates = repo.attendance_dates_by_id(db, [row.attendance_id for row in rows])
     return [
         {
             "request_id": row.request_id,
             "attendance_id": row.attendance_id,
             "student_id": row.student_id,
+            # The mark's date, not the request timestamp. Admins must see which
+            # day a pending decision will change before they approve or reject.
+            "date": dates[row.attendance_id].isoformat() if row.attendance_id in dates else None,
             "requested_status": row.requested_status,
             "reason": row.reason,
             "status": row.status,
