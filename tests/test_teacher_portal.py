@@ -122,9 +122,11 @@ class TeacherPortalTests(unittest.TestCase):
         today = date.today()
         self.db.add_all([
             School(school_id=1, name="Green Valley", address="A", pincode="1",
-                   city="C", state="S", primary_contact="P", primary_email="a@x.io"),
+                   city="C", state="S", primary_contact="P", primary_email="a@x.io",
+                   examinations_enabled=True),
             School(school_id=2, name="Other School", address="B", pincode="2",
-                   city="D", state="S", primary_contact="Q", primary_email="b@x.io"),
+                   city="D", state="S", primary_contact="Q", primary_email="b@x.io",
+                   examinations_enabled=True),
             Staff(staff_id=7, school_id=1, name="Deepa Iyer", role="Teacher",
                   person_type="teacher"),
             Staff(staff_id=8, school_id=1, name="Arun Rao", role="Teacher",
@@ -251,7 +253,7 @@ class TeacherPortalTests(unittest.TestCase):
         with self.assertRaises(ForbiddenError):
             self.marks_router.upsert_mark(
                 student_id=4, subject_id=3,
-                payload=self.marks_router.MarkUpsert(score=99),
+                payload=self.marks_router.MarkUpsert(term="Term 1", score=99),
                 db=self.db, current_user=self.teacher99,
             )
 

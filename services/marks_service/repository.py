@@ -5,11 +5,12 @@ from sqlalchemy import func, inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
-from common import teacher_scope
+from common import teacher_scope, marks_policy
 from common.models import (
     Mark, MarkCorrection, MarkCorrectionRequest, SchoolClass, Staff, Student, Subject,
     TeacherClassSubject, ParentStudent, Examination, ExaminationSession,
-    AcademicPeriod, GradeLevel, StudentSubject, ClassEnrollment,
+    AcademicPeriod, AcademicYear, ExaminationType,
+    GradeLevel, StudentSubject, ClassEnrollment,
 )
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 
@@ -281,16 +282,20 @@ def resolve_grade_level(db: Session, scale_id: int, label: str):
     )
 
 
-def default_term_for_exam(db: Session, exam) -> str:
-    if exam.period_id is not None:
-        period = (
-            db.query(AcademicPeriod)
-            .filter(AcademicPeriod.period_id == exam.period_id)
-            .first()
-        )
-        if period is not None:
-            return period.name
-    return "Term 1"
+def default_term_for_exam(db: Session, exam) -> str | None:
+    """The examination's linked academic period name, or no default.
+
+    Session-less legacy writes name their term explicitly. Inventing "Term 1"
+    here would attach a mark to a period the school never configured.
+    """
+    if exam.period_id is None:
+        return None
+    period = (
+        db.query(AcademicPeriod)
+        .filter(AcademicPeriod.period_id == exam.period_id)
+        .first()
+    )
+    return period.name if period is not None else None
 
 
 def validate_session_payload(db: Session, session, exam, payload: dict) -> dict:
@@ -363,7 +368,9 @@ def create_session_mark(
         is not None
     ):
         raise ConflictError("A mark already exists for this student and session")
-    term = payload.get("term") or default_term_for_exam(db, exam)
+    # With no linked period, use the examination's own configured name rather
+    # than inventing a "Term 1" label. Explicit payload terms still win.
+    term = payload.get("term") or default_term_for_exam(db, exam) or exam.name
     mark = Mark(
         student_id=student_id,
         subject_id=subject_id,
@@ -774,51 +781,18 @@ def _subject_names(db: Session, school_id: int) -> dict:
     }
 
 
-def _grade_for_percentage(db: Session, scale_id: int | None, percentage: float):
-    """A grade only when the pinned scale defines numeric bands. No global
-    thresholds are invented here; without bands the answer is None."""
-    if scale_id is None or percentage is None:
-        return None
-    levels = (
-        db.query(GradeLevel)
-        .filter(
-            GradeLevel.scale_id == scale_id,
-            GradeLevel.min_score.is_not(None),
-            GradeLevel.max_score.is_not(None),
-        )
-        .order_by(GradeLevel.rank)
-        .all()
+def _grade_for_percentage(db: Session, scale_id: int | None, percentage: float | None):
+    """Thin compatibility wrapper around the shared grade-band policy."""
+    return marks_policy.grade_view(
+        marks_policy.grade_for_percentage(db, scale_id, percentage)
     )
-    for level in levels:
-        if level.min_score <= percentage <= level.max_score:
-            return {"label": level.label, "description": level.description}
-    return None
 
 
 def _resolve_row_grade(db: Session, exam, mark) -> dict | None:
-    """One mark's grade straight from the school's configured scale: the
-    pinned level for grade-format rows, numeric bands for marks-format rows
-    when the examination names a scale. None when nothing is configured —
-    no thresholds are invented here."""
-    if mark.grade_level_id is not None:
-        level = (
-            db.query(GradeLevel)
-            .filter(GradeLevel.level_id == mark.grade_level_id)
-            .first()
-        )
-        if level is None:
-            return None
-        return {"label": level.label, "description": level.description}
-    if (
-        mark.assessment_status == "present"
-        and mark.score is not None
-        and mark.max_marks
-        and exam is not None
-    ):
-        return _grade_for_percentage(
-            db, exam.grade_scale_id, mark.score / mark.max_marks * 100
-        )
-    return None
+    """One mark's grade straight from the school's configured scale."""
+    return marks_policy.grade_view(
+        marks_policy.resolve_mark_grade_level(db, exam, mark)
+    )
 
 
 def mark_read_views(db: Session, school_id: int | None, marks: list) -> list[dict]:
@@ -830,12 +804,8 @@ def mark_read_views(db: Session, school_id: int | None, marks: list) -> list[dic
         view = _row_view(names, mark)
         view["updated_by"] = mark.updated_by
         view["updated_by_user"] = mark.updated_by_user
-        exam = None
-        if mark.examination_session_id is not None:
-            _, exam = get_session_with_exam(db, mark.examination_session_id)
-        view["grade"] = _resolve_row_grade(db, exam, mark)
         views.append(view)
-    return views
+    return _attach_read_policy(db, views, marks)
 
 
 def _visible_marks_query(
@@ -878,11 +848,37 @@ def _row_view(subject_names: dict, mark) -> dict:
         "grade_level_id": mark.grade_level_id,
         "grade": None,
         "assessment_status": mark.assessment_status,
+        "result_status": None,
         "workflow_status": mark.workflow_status,
         "is_withheld": mark.is_withheld,
         "term": mark.term,
         "examination_session_id": mark.examination_session_id,
     }
+
+
+def _attach_read_policy(
+    db: Session, views: list[dict], marks: list, exams: dict[int, object] | None = None,
+    sessions: dict[int, object] | None = None,
+) -> list[dict]:
+    """Populate shared grade/pass-fail metadata on flat mark views."""
+    for view, mark in zip(views, marks):
+        exam = None
+        session = None
+        if mark.examination_session_id is not None:
+            if sessions is not None:
+                session = sessions.get(mark.examination_session_id)
+            if session is None:
+                session, exam = get_session_with_exam(db, mark.examination_session_id)
+            elif exam is None and exams is not None:
+                exam = exams.get(session.exam_id)
+        elif exams is not None:
+            exam = exams.get(getattr(mark, "exam_id", None))
+        level = marks_policy.resolve_mark_grade_level(db, exam, mark)
+        view["grade"] = marks_policy.grade_view(level)
+        view["result_status"] = marks_policy.result_status_for_mark(
+            db, mark, exam=exam, session=session, level=level,
+        )
+    return views
 
 
 def _summarize_marks_rows(rows: list) -> dict:
@@ -897,7 +893,7 @@ def _summarize_marks_rows(rows: list) -> dict:
     obtained = sum(m.score for m in present)
     possible = sum(m.max_marks for m in present if m.max_marks)
     incomplete = (not rows) or any(m.assessment_status != "present" for m in rows)
-    percentage = round(obtained / possible * 100, 2) if possible else None
+    percentage = marks_policy.round_percentage(obtained, possible)
     return {
         "obtained": obtained,
         "possible": possible,
@@ -947,7 +943,11 @@ def student_results(db: Session, school_id: int, student_id: int,
             examinations.append(seen_exams[key])
         seen_exams[key]["sessions"].append(session)
         view = _row_view(names, mark)
-        view["grade"] = _resolve_row_grade(db, exam, mark)
+        level = marks_policy.resolve_mark_grade_level(db, exam, mark)
+        view["grade"] = marks_policy.grade_view(level)
+        view["result_status"] = marks_policy.result_status_for_mark(
+            db, mark, exam=exam, session=session, level=level,
+        )
         seen_exams[key]["subjects"].append(view)
         aggregate_rows.append(mark)
     final_examinations = []
@@ -995,8 +995,7 @@ def student_results(db: Session, school_id: int, student_id: int,
         by_term.setdefault(mark.term, []).append(mark)
     for term, rows in sorted(by_term.items()):
         views = [_row_view(names, m) for m in rows]
-        for view, m in zip(views, rows):
-            view["grade"] = _resolve_row_grade(db, None, m)
+        _attach_read_policy(db, views, rows)
         legacy_terms.append({"term": term, "subjects": views, **_summarize_marks_rows(rows)})
     aggregate = None
     marks_rows = [m for m in aggregate_rows if m.result_format == "marks"]
@@ -1057,7 +1056,11 @@ def examination_results(db: Session, school_id: int, exam, view: str = "publishe
             )
         for mark in row_q.all():
             entry = students.setdefault(mark.student_id, {"student_id": mark.student_id, "subjects": []})
-            entry["subjects"].append(_row_view(names, mark))
+            row_view = _row_view(names, mark)
+            row_view["result_status"] = marks_policy.result_status_for_mark(
+                db, mark, exam=exam, session=session,
+            )
+            entry["subjects"].append(row_view)
     class_ids = sorted({s.class_id for s in sessions})
     session_ids = {s.session_id for s in sessions}
     missing = []
@@ -1135,6 +1138,193 @@ def teacher_session_ids_for_exam(db: Session, staff_id: int, exam_id: int) -> se
     }
 
 
+def teacher_examinations(
+    db: Session,
+    school_id: int,
+    staff_id: int,
+    *,
+    year_id: int | None = None,
+    period_id: int | None = None,
+    type_id: int | None = None,
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    status: str | None = None,
+) -> dict:
+    """Examinations a teacher may see, scoped by live responsibility.
+
+    A live class+subject assignment for the examination's year grants entry.
+    When no such assignment exists, a live class-teacher responsibility exposes
+    the session as read-only (``can_enter=False``). School ownership comes from
+    the JWT-derived ``school_id`` on every query; no client-supplied identity
+    can widen the result.
+    """
+    exams_q = db.query(Examination).filter(Examination.school_id == school_id)
+    if year_id is not None:
+        exams_q = exams_q.filter(Examination.year_id == year_id)
+    if period_id is not None:
+        exams_q = exams_q.filter(Examination.period_id == period_id)
+    if type_id is not None:
+        exams_q = exams_q.filter(Examination.type_id == type_id)
+    if status is not None:
+        exams_q = exams_q.filter(Examination.status == status)
+
+    class_names = {
+        row.class_id: row.name
+        for row in db.query(SchoolClass).filter(SchoolClass.school_id == school_id).all()
+    }
+    subject_names = {
+        row.subject_id: row.name
+        for row in db.query(Subject).filter(Subject.school_id == school_id).all()
+    }
+    year_names = {
+        row.year_id: row.name
+        for row in db.query(AcademicYear).filter(AcademicYear.school_id == school_id).all()
+    }
+    period_names = {
+        row.period_id: row.name
+        for row in db.query(AcademicPeriod)
+        .filter(AcademicPeriod.year_id.in_(list(year_names)))
+        .all()
+    }
+    type_names = {
+        row.type_id: row.name
+        for row in db.query(ExaminationType).filter(ExaminationType.school_id == school_id).all()
+    }
+
+    result_exams = []
+    summary = {
+        "total_examinations": 0,
+        "upcoming": 0,
+        "active": 0,
+        "pending_marks": 0,
+        "drafts": 0,
+        "submitted": 0,
+        "published": 0,
+        "pending_corrections": 0,
+    }
+
+    for exam in exams_q.order_by(Examination.name).all():
+        sessions_q = db.query(ExaminationSession).filter(
+            ExaminationSession.exam_id == exam.exam_id,
+            ExaminationSession.status != "cancelled",
+        )
+        if class_id is not None:
+            sessions_q = sessions_q.filter(ExaminationSession.class_id == class_id)
+        if subject_id is not None:
+            sessions_q = sessions_q.filter(ExaminationSession.subject_id == subject_id)
+
+        scoped_sessions = []
+        for session in sessions_q.order_by(ExaminationSession.date).all():
+            if session.class_id not in class_names or session.subject_id not in subject_names:
+                continue
+            assigned = teacher_assigned(
+                db, staff_id, session.class_id, session.subject_id,
+                academic_year_id=exam.year_id, on_date=session.date,
+            )
+            if not assigned and not teacher_scope.has_class_teacher_responsibility(
+                db, staff_id, session.class_id, school_id,
+                academic_year_id=exam.year_id, on_date=session.date,
+            ):
+                continue
+
+            marks = db.query(Mark).filter(
+                Mark.examination_session_id == session.session_id
+            ).all()
+            draft = sum(1 for m in marks if m.workflow_status == "draft")
+            submitted = sum(1 for m in marks if m.workflow_status == "submitted")
+            published = sum(1 for m in marks if m.workflow_status == "published")
+            if draft:
+                workflow_status = "draft"
+            elif submitted:
+                workflow_status = "submitted"
+            elif published:
+                workflow_status = "published"
+            else:
+                workflow_status = "not_started"
+
+            student_rows, _, _ = _get_class_students(
+                db, school_id, exam, sessions=[session]
+            )
+            total_students = len(student_rows)
+            entered = len(marks)
+            missing = max(total_students - entered, 0)
+
+            scoped_sessions.append({
+                "session_id": session.session_id,
+                "class_id": session.class_id,
+                "class_name": class_names.get(session.class_id),
+                "subject_id": session.subject_id,
+                "subject_name": subject_names.get(session.subject_id),
+                "date": session.date.isoformat() if session.date else None,
+                "exam_date": session.date.isoformat() if session.date else None,
+                "start_time": session.start_time.isoformat() if session.start_time else None,
+                "end_time": session.end_time.isoformat() if session.end_time else None,
+                "max_marks": session.max_marks,
+                "passing_marks": getattr(session, "passing_marks", None),
+                "status": session.status,
+                "workflow_status": workflow_status,
+                "can_enter": assigned,
+                "total_students": total_students,
+                "entered": entered,
+                "missing": missing,
+                "draft": draft,
+                "submitted": submitted,
+                "published": published,
+                "pending_corrections": 0,
+            })
+            summary["drafts"] += draft
+            summary["submitted"] += submitted
+            summary["published"] += published
+            summary["pending_marks"] += missing
+
+        if not scoped_sessions:
+            continue
+
+        session_ids = [s["session_id"] for s in scoped_sessions]
+        pending_by_session = dict(
+            db.query(
+                Mark.examination_session_id,
+                func.count(MarkCorrectionRequest.request_id),
+            )
+            .join(MarkCorrectionRequest, Mark.mark_id == MarkCorrectionRequest.mark_id)
+            .filter(
+                MarkCorrectionRequest.school_id == school_id,
+                MarkCorrectionRequest.status == "pending",
+                Mark.examination_session_id.in_(session_ids),
+            )
+            .group_by(Mark.examination_session_id)
+            .all()
+        )
+        for view in scoped_sessions:
+            view["pending_corrections"] = pending_by_session.get(view["session_id"], 0)
+        pending = sum(view["pending_corrections"] for view in scoped_sessions)
+        summary["pending_corrections"] += pending
+
+        dates = [s["date"] for s in scoped_sessions if s["date"]]
+        result_exams.append({
+            "exam_id": exam.exam_id,
+            "name": exam.name,
+            "exam_type": type_names.get(exam.type_id),
+            "academic_year": year_names.get(exam.year_id),
+            "academic_period": period_names.get(exam.period_id) if exam.period_id else None,
+            "exam_date": dates[0] if dates else None,
+            "status": exam.status,
+            "result_format": exam.result_format_expectation,
+            "grade_scale_id": exam.grade_scale_id,
+            "sessions": scoped_sessions,
+            "pending_corrections": pending,
+        })
+        if exam.status != "cancelled" and all(
+            s["workflow_status"] == "not_started" for s in scoped_sessions
+        ):
+            summary["upcoming"] += 1
+        if any(s["workflow_status"] in ("draft", "submitted") for s in scoped_sessions):
+            summary["active"] += 1
+
+    summary["total_examinations"] = len(result_exams)
+    return {"examinations": result_exams, "summary": summary}
+
+
 def teacher_in_exam(db: Session, staff_id: int, exam_id: int) -> bool:
     """True when the teacher is assigned to at least one session slot."""
     return bool(teacher_session_ids_for_exam(db, staff_id, exam_id))
@@ -1159,19 +1349,15 @@ def session_roster(db: Session, session, exam):
     if scale_id is not None:
         levels = (
             db.query(GradeLevel)
-            .filter(
-                GradeLevel.scale_id == scale_id,
-                GradeLevel.min_score.is_not(None),
-                GradeLevel.max_score.is_not(None),
-            )
+            .filter(GradeLevel.scale_id == scale_id)
             .order_by(GradeLevel.rank)
             .all()
         )
         for level in levels:
-            grade_levels_by_id[level.level_id] = level.label
+            grade_levels_by_id[level.level_id] = level
             # Map by percentage band for marks->grade lookup
             if level.min_score is not None and level.max_score is not None:
-                grade_levels_by_band[(level.min_score, level.max_score)] = level.label
+                grade_levels_by_band[(level.min_score, level.max_score)] = level
 
     # --- Students enrolled in this class for this academic year ---
     # Use ClassEnrollment to get historical class membership (handles promotion).
@@ -1262,10 +1448,10 @@ def session_roster(db: Session, session, exam):
             and mark.max_marks
             and scale_id is not None
         ):
-            pct = mark.score / mark.max_marks * 100
-            for (min_s, max_s), label in grade_levels_by_band.items():
+            pct = marks_policy.round_percentage(mark.score, mark.max_marks)
+            for (min_s, max_s), level in grade_levels_by_band.items():
                 if min_s <= pct <= max_s:
-                    return label
+                    return level
         return None
 
     # Build student rows
@@ -1298,11 +1484,11 @@ def session_roster(db: Session, session, exam):
             else:
                 status = "missing"
 
-            grade = resolve_grade(mark)
-            percentage = (
-                round(mark.score / mark.max_marks * 100, 2)
-                if mark.score is not None and mark.max_marks
-                else None
+            level = resolve_grade(mark)
+            grade = level.label if level is not None else None
+            percentage = marks_policy.round_percentage(mark.score, mark.max_marks)
+            result_status = marks_policy.result_status_for_mark(
+                db, mark, exam=exam, session=session, level=level,
             )
             # Use mark's captured max_marks for consistency with percentage
             max_marks = mark.max_marks
@@ -1312,6 +1498,7 @@ def session_roster(db: Session, session, exam):
             status = "missing"
             grade = None
             percentage = None
+            result_status = None
             max_marks = session.max_marks
 
         roster_students.append(
@@ -1325,6 +1512,7 @@ def session_roster(db: Session, session, exam):
                 "percentage": percentage,
                 "grade": grade,
                 "assessment_status": attendance,
+                "result_status": result_status,
                 "workflow_status": mark.workflow_status if mark else "draft",
                 "is_withheld": mark.is_withheld if mark else False,
                 "attendance": attendance,
@@ -1905,19 +2093,27 @@ def exam_results_student_detail(db: Session, school_id: int, exam, student_id: i
     # Build subject-wise results
     subject_names = {s.subject_id: s.name for s in db.query(SubjectModel).filter(SubjectModel.school_id == school_id).all()}
     session_subject_map = {s.session_id: s.subject_id for s in sessions}
-    
+    sessions_by_id = {s.session_id: s for s in sessions}
+
     subjects = []
     for mark in marks:
         subject_id = mark.subject_id
-        grade = _resolve_row_grade(db, exam, mark)
+        level = marks_policy.resolve_mark_grade_level(db, exam, mark)
+        grade = marks_policy.grade_view(level)
+        result_status = marks_policy.result_status_for_mark(
+            db, mark, exam=exam,
+            session=sessions_by_id.get(mark.examination_session_id),
+            level=level,
+        )
         subjects.append({
             "subject_id": subject_id,
             "subject_name": subject_names.get(subject_id, f"Subject #{subject_id}"),
             "max_marks": mark.max_marks,
             "score": mark.score,
-            "percentage": round(mark.score / mark.max_marks * 100, 2) if mark.score is not None and mark.max_marks else None,
+            "percentage": marks_policy.round_percentage(mark.score, mark.max_marks),
             "grade": grade["label"] if grade else None,
             "assessment_status": mark.assessment_status,
+            "result_status": result_status,
             "workflow_status": mark.workflow_status,
             "is_withheld": mark.is_withheld,
         })
@@ -1945,6 +2141,7 @@ def exam_results_student_detail(db: Session, school_id: int, exam, student_id: i
             "percentage": None,
             "grade": None,
             "assessment_status": "missing",
+            "result_status": None,
             "workflow_status": "none",
             "is_withheld": False,
         })
@@ -1987,7 +2184,10 @@ def exam_results_student_detail(db: Session, school_id: int, exam, student_id: i
 
 def exam_results_history(db: Session, school_id: int, student_id: int) -> dict | None:
     """Get historical examination results for a student."""
-    from common.models import Student, SchoolClass, Examination as ExamModel, ExaminationSession as SessionModel, Mark
+    from common.models import (
+        AcademicPeriod, AcademicYear, Student, SchoolClass,
+        Examination as ExamModel, ExaminationSession as SessionModel, Mark,
+    )
     
     # Get student
     student_row = db.query(Student, SchoolClass).join(
@@ -2003,11 +2203,18 @@ def exam_results_history(db: Session, school_id: int, student_id: int) -> dict |
     
     student, cls = student_row
     
-    # Get all published examinations for this school
-    exams = db.query(ExamModel).filter(
+    # Get all published examinations for this school, newest year first.
+    # Examination has no own date column; the academic year does.
+    exams = db.query(ExamModel).join(
+        AcademicYear, AcademicYear.year_id == ExamModel.year_id
+    ).filter(
         ExamModel.school_id == school_id,
         ExamModel.status == "published",
-    ).order_by(ExamModel.year_id.desc(), ExamModel.start_date.desc()).all()
+    ).order_by(
+        ExamModel.year_id.desc(),
+        AcademicYear.start_date.desc(),
+        ExamModel.exam_id.desc(),
+    ).all()
     
     history = []
     for exam in exams:
@@ -2033,7 +2240,6 @@ def exam_results_history(db: Session, school_id: int, student_id: int) -> dict |
                 grade = grade_obj["label"]
         
         # Get academic year and period names
-        from common.models import AcademicYear, AcademicPeriod
         year = db.query(AcademicYear).filter(AcademicYear.year_id == exam.year_id).first()
         period = db.query(AcademicPeriod).filter(AcademicPeriod.period_id == exam.period_id).first() if exam.period_id else None
         

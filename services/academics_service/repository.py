@@ -1164,11 +1164,13 @@ def list_examinations(db: Session, school_id: int, year_id: int | None = None):
             class_names_subq.c.class_names,
             ExaminationType.name.label("type_name"),
             AcademicYear.name.label("year_name"),
+            AcademicPeriod.name.label("period_name"),
         )
         .outerjoin(session_agg, session_agg.c.exam_id == Examination.exam_id)
         .outerjoin(class_names_subq, class_names_subq.c.exam_id == Examination.exam_id)
         .join(ExaminationType, ExaminationType.type_id == Examination.type_id)
         .join(AcademicYear, AcademicYear.year_id == Examination.year_id)
+        .outerjoin(AcademicPeriod, AcademicPeriod.period_id == Examination.period_id)
         .filter(Examination.school_id == school_id)
     )
 
@@ -1187,6 +1189,7 @@ def list_examinations(db: Session, school_id: int, year_id: int | None = None):
         class_names = row[4] or []
         type_name = row[5]
         year_name = row[6]
+        period_name = row[7]
 
         # Compute display_status based on exam status and session statuses
         if exam.status == "draft":
@@ -1237,6 +1240,7 @@ def list_examinations(db: Session, school_id: int, year_id: int | None = None):
             "classes": classes,
             "type_name": type_name,
             "year_name": year_name,
+            "period_name": period_name,
             "display_status": display_status,
             "sessions_count": sessions_count,
         }

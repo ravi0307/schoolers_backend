@@ -706,6 +706,7 @@ class ExaminationRead(BaseModel):
     classes: list[str] = []
     type_name: str | None = None
     year_name: str | None = None
+    period_name: str | None = None
     display_status: str | None = None
     sessions_count: int = 0
 

@@ -401,6 +401,17 @@ class MarksResultsTests(unittest.TestCase):
         self.assertEqual(out["results"][0]["obtained"], 42)
         self.assertEqual(out["missing_student_ids"], [2])
 
+    def test_history_returns_published_exams_without_a_model_attribute_error(self):
+        """History ordering must use the academic year's date: Examination has
+        no ``start_date`` column of its own."""
+        router = _load_marks_router()
+        self._publish(1, 1, score=42)
+        self._publish(3, 1, grade_label="A")
+        history = router.get_exam_results_history(1, 1, self.db, self.admin1)
+        self.assertEqual(history["student_id"], 1)
+        self.assertEqual([entry["exam_id"] for entry in history["history"]], [2, 1])
+        self.assertEqual(history["history"][1]["overall_percentage"], 84.0)
+
     def test_results_scoping_matrix(self):
         router = _load_marks_router()
         self._publish(1, 1, score=42)

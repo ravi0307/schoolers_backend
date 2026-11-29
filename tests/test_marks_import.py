@@ -151,6 +151,11 @@ class MarksImportTests(unittest.TestCase):
         self.assertEqual((out["applied"], out["updated_drafts"], out["skipped"]), (1, 1, 0))
         self.assertEqual(
             self.db.query(Mark).filter(Mark.student_id == 1).one().score, 80)
+        # With no linked period the examination name is the authoritative
+        # term; no "Term 1" convention is invented for imported rows.
+        self.assertEqual(
+            self.db.query(Mark).filter(Mark.student_id == 2).one().term,
+            "Half-Yearly")
 
     def test_idempotent_retry_returns_prior_receipt(self):
         text = _csv(["1,A1,Riya,80,present"])

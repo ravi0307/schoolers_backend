@@ -55,6 +55,7 @@ from schemas import (
     ExamResultsOverviewRead, ExamResultsListingRead,
     ExamResultsStudentDetailRead, ExamResultsHistoryRead,
     ExamResultsExportParams, ReportCardRead,
+    TeacherExaminationsRead,
 )
 
 router = APIRouter(prefix="/marks", tags=["marks"])
@@ -89,6 +90,32 @@ def _teacher_student_subject_scope(
     if not subject_ids:
         raise ForbiddenError("You can only view marks for students you teach")
     return subject_ids
+
+
+@router.get("/teacher/examinations", response_model=TeacherExaminationsRead)
+def get_teacher_examinations(
+    year_id: int | None = None,
+    period_id: int | None = None,
+    type_id: int | None = None,
+    class_id: int | None = None,
+    subject_id: int | None = None,
+    status: str | None = None,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """Teacher-facing examination list, scoped to live assignments.
+
+    The rollout flag is checked first; the school id always comes from the
+    token, and the actor id from the linked staff record — never the query
+    string.
+    """
+    require_examinations_enabled(db, current_user.school_id)
+    actor = teacher_scope.require_teacher_actor(current_user)
+    return repo.teacher_examinations(
+        db, current_user.school_id, actor,
+        year_id=year_id, period_id=period_id, type_id=type_id,
+        class_id=class_id, subject_id=subject_id, status=status,
+    )
 
 
 @router.get("/student/{student_id}", response_model=list[MarkRead])
@@ -129,6 +156,12 @@ def get_student_marks(
         )
     elif not repo.student_in_school(db, student_id, current_user.school_id):
         raise NotFoundError("Student not found")
+
+    # Legacy teacher reads now fail closed when the school has not opted in.
+    # The gate sits after the existing authorization checks so unknown or
+    # untaught student ids keep their established uniform messages.
+    if current_user.role == "teacher":
+        require_examinations_enabled(db, current_user.school_id)
 
     # Parents see published results only, never drafts and never withheld
     # rows; staff views keep everything so drafts carry visible badges.
@@ -173,6 +206,7 @@ def get_class_marks(
         # subject here; a Subject Teacher stays limited to their own subjects.
         if teacher_scope.is_class_teacher(db, actor, class_id):
             subject_ids = None
+        require_examinations_enabled(db, current_user.school_id)
     return repo.get_for_class(db, class_id, subject_ids, term)
 
 
@@ -201,6 +235,8 @@ def upsert_mark(
             raise ForbiddenError("You don't teach this subject in this student's class")
     elif not repo.student_in_school(db, student_id, current_user.school_id):
         raise NotFoundError("Student not found")
+    if current_user.role == "teacher":
+        require_examinations_enabled(db, current_user.school_id)
     updated_by = current_user.linked_person_id if current_user.role == "teacher" else None
     return repo.upsert_mark(
         db, student_id, subject_id, payload.term, payload.score,

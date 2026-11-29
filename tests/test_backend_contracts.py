@@ -355,11 +355,12 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("teacher_can_grade", repository)
         self.assertIn("upsert_mark", repository)
 
-        # Shared schema guarantees: term default "Term 1" and score 0..100,
-        # riding on the legacy session-less upsert target. Phase 4 splits
-        # identity into two partial uniques (legacy vs session rows) plus a
-        # payload-coherence check; the old bare unique is gone by design.
-        self.assertIn('term: str = "Term 1"', schema)
+        # Legacy PUT has no examination context: the caller must name the term
+        # explicitly. Phase 4 splits identity into two partial uniques (legacy
+        # vs session rows) plus a payload-coherence check.
+        self.assertIn("class MarkUpsert(BaseModel):\n    # Legacy PUT has no examination context", schema)
+        self.assertIn("    term: str\n", schema)
+        self.assertNotIn('term: str = "Term 1"', schema)
         self.assertIn("ge=0, le=100", schema)
         self.assertIn('"marks_legacy_unique"', model)
         self.assertIn('"marks_session_unique"', model)
@@ -851,7 +852,7 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("published_only=True", router)
 
     def test_rollout_flag_contract(self):
-        """B1: per-school examinations gate on new endpoints only."""
+        """B1: new endpoints and legacy teacher paths honor the flag."""
         for service in ("academics_service", "marks_service", "people_service",
                         "schools_service"):
             router = (ROOT / "services" / service / "router.py").read_text(encoding="utf-8")
@@ -865,15 +866,19 @@ class BackendContractTests(unittest.TestCase):
         features_start = schools_router.rindex("@router.patch(", 0,
                                                  schools_router.index("def update_features"))
         self.assertIn('require_role("master")', schools_router[features_start:features_start + 400])
-        # Legacy marks reads/writes carry no flag check by design, so the
-        # flag cannot disable legacy functionality.
+        # Legacy teacher marks reads/writes must fail closed, but only after
+        # their existing authority checks. Admin/master/parent behavior does
+        # not read the flag, so the rollout cannot disable those paths.
         marks_router = (ROOT / "services" / "marks_service" / "router.py").read_text(
             encoding="utf-8"
         )
         legacy_section = marks_router.split("# ---- Session marks lifecycle")[0]
         for func in ("def get_student_marks", "def get_class_marks", "def upsert_mark"):
             body = legacy_section.split(func, 1)[1].split("\n\n\n", 1)[0]
-            self.assertNotIn("require_examinations_enabled", body, func)
+            with self.subTest(func=func):
+                self.assertIn('if current_user.role == "teacher":', body)
+                self.assertIn('require_examinations_enabled(', body)
+                self.assertNotIn('if current_user.role != "teacher":', body)
         schemas_src = (ROOT / "services" / "schools_service" / "schemas.py").read_text(
             encoding="utf-8"
         )
