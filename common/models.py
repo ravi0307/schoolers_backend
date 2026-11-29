@@ -300,6 +300,9 @@ class GradeLevel(AuditColumnsMixin, Base):
     description = Column(String(255))
     grade_point = Column(Integer, nullable=True)
     remark = Column(String(255), nullable=True)
+    # Optional pass/fail policy. NULL means the school has not configured it;
+    # it is never read as fail or pass by derivation helpers.
+    is_passing = Column(Boolean, nullable=True)
 
     __table_args__ = (UniqueConstraint("scale_id", "label"),)
 
@@ -350,12 +353,16 @@ class ExaminationSession(AuditColumnsMixin, Base):
     end_time = Column(Time, nullable=False)
     venue = Column(String(120))
     max_marks = Column(Integer, nullable=False)
+    # Optional per-paper passing threshold. NULL means no pass/fail policy is
+    # configured for this session; legacy sessions stay policy-free.
+    passing_marks = Column(Integer, nullable=True)
     status = Column(String(20), nullable=False, default="scheduled", server_default="scheduled")
 
     __table_args__ = (
         CheckConstraint("end_time > start_time"),
         CheckConstraint("max_marks > 0"),
         CheckConstraint("status IN ('scheduled', 'rescheduled', 'cancelled', 'completed')"),
+        CheckConstraint("passing_marks IS NULL OR passing_marks > 0"),
     )
 
 
@@ -1173,7 +1180,10 @@ class Mark(AuditColumnsMixin, Base):
     mark_id = Column(Integer, primary_key=True)
     student_id = Column(Integer, ForeignKey("students.student_id", ondelete="CASCADE"), nullable=False)
     subject_id = Column(Integer, ForeignKey("subjects.subject_id", ondelete="CASCADE"), nullable=False)
-    term = Column(String(20), nullable=False, default="Term 1")
+    # Authoritative fallbacks use the linked period name or, when none is
+    # linked, the examination name (String(120)). Widen to match so a long
+    # exam name is persisted in full rather than rejected or truncated.
+    term = Column(String(120), nullable=False, default="Term 1")
     score = Column(Integer, nullable=True)
     max_marks = Column(Integer, nullable=True)
     grade_level_id = Column(Integer, ForeignKey("grade_levels.level_id", ondelete="RESTRICT"), nullable=True)

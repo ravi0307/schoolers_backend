@@ -15,7 +15,7 @@ from math import ceil
 from sqlalchemy import case, func, distinct, or_
 from sqlalchemy.orm import Session
 
-from common import teacher_scope
+from common import teacher_scope, marks_policy
 from common.models import (
     AcademicEvent, AcademicYear, Attendance, AttendanceSession, Broadcast,
     Examination, ExaminationSession, ExaminationType, GradeLevel, Holiday, Mark,
@@ -390,7 +390,7 @@ def _summarize_marks(rows) -> dict:
     ]
     obtained = sum(mark.score for mark in scored)
     possible = sum(_row_max(mark) or 0 for mark in scored)
-    percentage = round(obtained / possible * 100, 1) if possible else None
+    percentage = marks_policy.round_percentage(obtained, possible)
     return {
         "obtained": obtained if scored else None,
         "possible": possible if possible else None,
@@ -576,7 +576,7 @@ def _marks_by_term(db: Session, school_id: int, student_id: int,
                 "score": mark.score,
                 "max_marks": maximum,
                 "percentage": (
-                    round(mark.score / maximum * 100, 1)
+                    marks_policy.round_percentage(mark.score, maximum)
                     if mark.score is not None and maximum else None
                 ),
             }
@@ -606,7 +606,7 @@ def _marks_by_term(db: Session, school_id: int, student_id: int,
                 "total_obtained": total_obtained if graded else None,
                 "total_max": total_max if total_max else None,
                 "percentage": (
-                    round(total_obtained / total_max * 100, 1)
+                    marks_policy.round_percentage(total_obtained, total_max)
                     if total_max else None
                 ),
             }
@@ -707,7 +707,7 @@ def _examinations(db: Session, school_id: int, student_id: int,
         for mark in sorted(holder["rows"], key=lambda row: row.subject_id):
             maximum = _row_max(mark)
             percentage = (
-                round(mark.score / maximum * 100, 1)
+                marks_policy.round_percentage(mark.score, maximum)
                 if mark.score is not None and maximum else None
             )
             if mark.grade_level_id is not None:
@@ -1770,8 +1770,9 @@ def dashboard(
             "obtained": holder["obtained"] if holder["possible"] else None,
             "possible": holder["possible"] or None,
             "percentage": (
-                round(holder["obtained"] / holder["possible"] * 100, 1)
-                if holder["possible"] else None
+                marks_policy.round_percentage(
+                    holder["obtained"], holder["possible"]
+                )
             ),
             "students_assessed": len(holder["students"]),
             "marks_counted": holder["marks"],
@@ -1788,8 +1789,9 @@ def dashboard(
             "obtained": holder["obtained"] if holder["possible"] else None,
             "possible": holder["possible"] or None,
             "percentage": (
-                round(holder["obtained"] / holder["possible"] * 100, 1)
-                if holder["possible"] else None
+                marks_policy.round_percentage(
+                    holder["obtained"], holder["possible"]
+                )
             ),
             "students_count": len(holder["students"]),
             "marks_counted": holder["marks"],
@@ -1808,8 +1810,9 @@ def dashboard(
             "obtained": holder["obtained"] if holder["possible"] else None,
             "possible": holder["possible"] or None,
             "percentage": (
-                round(holder["obtained"] / holder["possible"] * 100, 1)
-                if holder["possible"] else None
+                marks_policy.round_percentage(
+                    holder["obtained"], holder["possible"]
+                )
             ),
             "students_assessed": len(holder["students"]),
             "subjects_counted": len(holder["subjects"]),
@@ -1877,7 +1880,7 @@ def dashboard(
             ),
         },
         "academic": {
-            "percentage": round(obtained / possible * 100, 1) if possible else None,
+            "percentage": marks_policy.round_percentage(obtained, possible),
             "obtained": obtained if scored_academic else None,
             "possible": possible or None,
             "marks_counted": len(scored_academic),

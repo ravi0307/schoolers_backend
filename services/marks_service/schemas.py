@@ -21,6 +21,9 @@ class RosterStudentRead(BaseModel):
     percentage: float | None = None
     grade: str | None = None
     assessment_status: str = "present"
+    # Configured pass/fail only: pass / fail / null. Distinct from the grid's
+    # entry status and from non-present assessments.
+    result_status: str | None = None
     workflow_status: str = "draft"
     is_withheld: bool = False
     attendance: str = "present"
@@ -60,8 +63,71 @@ class SessionRosterRead(BaseModel):
         from_attributes = True
 
 
+class TeacherExaminationSessionRead(BaseModel):
+    """One teacher-visible examination session and its entry state."""
+
+    session_id: int
+    class_id: int
+    class_name: str | None = None
+    subject_id: int
+    subject_name: str | None = None
+    date: str | None = None
+    # Per-session date under the name the teacher workspace consumes; the
+    # examination-level exam_date is only the earliest session, so it must
+    # never replace this value.
+    exam_date: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    max_marks: int
+    passing_marks: int | None = None
+    status: str
+    workflow_status: str
+    can_enter: bool = False
+    total_students: int = 0
+    entered: int = 0
+    missing: int = 0
+    draft: int = 0
+    submitted: int = 0
+    published: int = 0
+    pending_corrections: int = 0
+
+
+class TeacherExaminationRead(BaseModel):
+    """An examination scoped to a teacher's live assignments."""
+
+    exam_id: int
+    name: str
+    exam_type: str | None = None
+    academic_year: str | None = None
+    academic_period: str | None = None
+    exam_date: str | None = None
+    status: str
+    result_format: str
+    grade_scale_id: int | None = None
+    sessions: list[TeacherExaminationSessionRead] = []
+    pending_corrections: int = 0
+
+
+class TeacherExaminationSummaryRead(BaseModel):
+    total_examinations: int = 0
+    upcoming: int = 0
+    active: int = 0
+    pending_marks: int = 0
+    drafts: int = 0
+    submitted: int = 0
+    published: int = 0
+    pending_corrections: int = 0
+
+
+class TeacherExaminationsRead(BaseModel):
+    examinations: list[TeacherExaminationRead] = []
+    summary: TeacherExaminationSummaryRead
+
+
 class MarkUpsert(BaseModel):
-    term: str = "Term 1"
+    # Legacy PUT has no examination context, so the caller must name the term
+    # explicitly. There is no implicit "Term 1" fallback.
+    term: str
     score: int = Field(ge=0, le=100)
 
 
@@ -76,6 +142,9 @@ class MarkRead(BaseModel):
     score: int | None = None
     max_marks: int | None = None
     assessment_status: str | None = None
+    # pass / fail from configured policy only; null when unconfigured or when
+    # the assessment was not sat.
+    result_status: str | None = None
     grade_level_id: int | None = None
     updated_by: int | None = None
     updated_by_user: int | None = None
@@ -203,6 +272,7 @@ class MarkReadV2(BaseModel):
     result_format: str = "marks"
     workflow_status: str = "draft"
     assessment_status: str = "present"
+    result_status: str | None = None
     is_withheld: bool = False
     examination_session_id: int | None = None
     updated_by: int | None = None
@@ -306,6 +376,8 @@ class SubjectWiseResult(BaseModel):
     percentage: float | None = None
     grade: str | None = None
     assessment_status: str
+    # Configured pass/fail for this subject row; null until configured.
+    result_status: str | None = None
     workflow_status: str
     is_withheld: bool
 
