@@ -401,6 +401,31 @@ class TeacherStudentScopeTests(unittest.TestCase):
         ).json()
         self.assertNotIn(1, {row["student_id"] for row in other_teacher["students"]})
 
+    def test_historical_not_marked_uses_each_students_enrollment_class(self):
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=7, class_id=2, academic_year_id=1,
+            responsibility_type="primary",
+        ))
+        self.db.add(Attendance(
+            student_id=3, class_id=2, date=self.today, status="Present"
+        ))
+        self.db.commit()
+
+        resp = self._as(self.teacher7).get(
+            "/teacher/me/students",
+            params={
+                "academic_year_id": 1,
+                "attendance_date": self.today.isoformat(),
+                "attendance_category": "not_marked",
+            },
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        # Student 3 is marked in 8-B. An uncorrelated scalar would compare
+        # their attendance with class 1 and wrongly call them not_marked.
+        self.assertEqual([row["student_id"] for row in body["students"]], [5])
+        self.assertEqual(body["total"], 1)
+
     def test_stored_unmarked_row_stays_in_not_marked_category(self):
         self.db.add(Attendance(
             student_id=5, class_id=1, date=self.today, status="Unmarked"

@@ -1237,6 +1237,11 @@ def _teacher_student_base_query(
                 ClassEnrollment.class_id.in_(class_ids),
             )
             .limit(1)
+            # The historical `not_marked` filter nests this scalar inside an
+            # EXISTS, two SELECT levels below the roster student. SQLAlchemy
+            # 2.0 auto-correlates only the immediate parent, so bind this
+            # scalar to the outer Student row explicitly.
+            .correlate(Student)
             .scalar_subquery()
         )
         q = db.query(Student).filter(
