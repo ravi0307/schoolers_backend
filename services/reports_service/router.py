@@ -162,7 +162,7 @@ def class_attendance_trend(
     if not is_school_admin(current_user.role):
         actor = teacher_scope.require_teacher_actor(current_user)
         if not teacher_scope.can_monitor_class(db, actor, class_id):
-            raise ForbiddenError("You can only monitor classes assigned to you")
+            raise NotFoundError("Class not found")
     return repo.class_attendance_trend(db, class_id, school_id=school_id)
 
 

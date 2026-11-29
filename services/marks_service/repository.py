@@ -71,7 +71,7 @@ def class_in_school(db: Session, class_id: int, school_id: int) -> bool:
 
 
 def _staff_school_id(db: Session, staff_id: int) -> int | None:
-    if inspect(db.get_bind()).has_table(Staff.__tablename__):
+    if inspect(db.connection()).has_table(Staff.__tablename__):
         row = db.query(Staff.school_id).filter(Staff.staff_id == staff_id).first()
         return row[0] if row else None
     return None
@@ -89,7 +89,7 @@ def teacher_teaches_student(db: Session, teacher_id: int, student_id: int) -> bo
     if not student:
         return False
     school_class = None
-    if inspect(db.get_bind()).has_table(SchoolClass.__tablename__):
+    if inspect(db.connection()).has_table(SchoolClass.__tablename__):
         school_class = db.query(SchoolClass).filter(
             SchoolClass.class_id == student.class_id
         ).first()

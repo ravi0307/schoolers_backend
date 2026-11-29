@@ -329,6 +329,177 @@ class TeacherStudentScopeTests(unittest.TestCase):
             "/teacher/me/students/1", params={"academic_year_id": 1}
         )
         self.assertEqual(allowed.status_code, 200, allowed.text)
+        self.assertEqual(allowed.json()["class_id"], 2)
+        self.assertEqual(allowed.json()["class_name"], "8-B")
+
+    def test_legacy_only_class_pointer_still_authorizes(self):
+        self.db.query(SchoolClass).filter(SchoolClass.class_id == 3).update(
+            {"class_teacher_staff_id": 10}
+        )
+        self.db.commit()
+        resp = self._as(self.teacher10).get(
+            "/teacher/me/students", params={"class_id": 3}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(
+            [row["student_id"] for row in resp.json()["students"]], [4]
+        )
+
+    def test_legacy_pointer_superseded_by_another_teacher_assignment(self):
+        self.db.query(SchoolClass).filter(SchoolClass.class_id == 3).update(
+            {"class_teacher_staff_id": 10}
+        )
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=8, class_id=3, academic_year_id=1,
+            responsibility_type="primary",
+        ))
+        self.db.commit()
+
+        denied = self._as(self.teacher10).get(
+            "/teacher/me/students", params={"class_id": 3}
+        )
+        self.assertEqual(denied.status_code, 200, denied.text)
+        self.assertEqual(denied.json()["students"], [])
+
+        allowed = self._as(self.teacher8).get(
+            "/teacher/me/students", params={"class_id": 3}
+        )
+        self.assertEqual(allowed.status_code, 200, allowed.text)
+        self.assertEqual(
+            [row["student_id"] for row in allowed.json()["students"]], [4]
+        )
+
+    def test_historical_year_directory_uses_enrollment_class(self):
+        self.db.query(ClassEnrollment).filter(
+            ClassEnrollment.student_id == 1
+        ).update({"class_id": 2})
+        self.db.commit()
+        client = self._as(self.teacher8)
+
+        historical = client.get(
+            "/teacher/me/students", params={"academic_year_id": 1}
+        ).json()
+        self.assertEqual(
+            {row["student_id"] for row in historical["students"]}, {1, 3}
+        )
+        row = next(r for r in historical["students"] if r["student_id"] == 1)
+        self.assertEqual((row["class_id"], row["class_name"]), (2, "8-B"))
+
+        filtered = client.get(
+            "/teacher/me/students",
+            params={"academic_year_id": 1, "class_id": 2},
+        ).json()
+        self.assertEqual(
+            {row["student_id"] for row in filtered["students"]}, {1, 3}
+        )
+
+        current = client.get("/teacher/me/students").json()
+        self.assertEqual([row["student_id"] for row in current["students"]], [3])
+
+        other_teacher = self._as(self.teacher7).get(
+            "/teacher/me/students", params={"academic_year_id": 1}
+        ).json()
+        self.assertNotIn(1, {row["student_id"] for row in other_teacher["students"]})
+
+    def test_stored_unmarked_row_stays_in_not_marked_category(self):
+        self.db.add(Attendance(
+            student_id=5, class_id=1, date=self.today, status="Unmarked"
+        ))
+        self.db.commit()
+        client = self._as(self.teacher7)
+        params = {"attendance_date": self.today.isoformat()}
+
+        unmarked = client.get(
+            "/teacher/me/students",
+            params={**params, "attendance_category": "not_marked"},
+        ).json()
+        self.assertEqual([row["student_id"] for row in unmarked["students"]], [5])
+
+        present = client.get(
+            "/teacher/me/students",
+            params={**params, "attendance_category": "present"},
+        ).json()
+        self.assertEqual([row["student_id"] for row in present["students"]], [1])
+
+        absent = client.get(
+            "/teacher/me/students",
+            params={**params, "attendance_category": "absent"},
+        ).json()
+        self.assertEqual([row["student_id"] for row in absent["students"]], [2])
+
+    def test_minimum_attendance_date_does_not_underflow_lookback(self):
+        resp = self._as(self.teacher7).get(
+            "/teacher/me/students", params={"attendance_date": "0001-01-01"}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["total"], 3)
+
+    def test_fallback_subjects_respect_requested_year(self):
+        self.db.add_all([
+            AcademicYear(
+                year_id=2, school_id=1, name="2027-28",
+                start_date=self.today + timedelta(days=300),
+                end_date=self.today + timedelta(days=400), is_active=False,
+            ),
+            ClassTeacherAssignment(
+                school_id=1, staff_id=7, class_id=3, academic_year_id=1,
+                responsibility_type="primary",
+            ),
+            TeacherClassSubject(
+                staff_id=7, class_id=3, subject_id=3, academic_year_id=2
+            ),
+            TeacherClassSubject(staff_id=7, class_id=3, subject_id=4),
+        ])
+        self.db.commit()
+
+        resp = self._as(self.teacher7).get(
+            "/teacher/me/students/4", params={"academic_year_id": 1}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(
+            [row["subject_id"] for row in resp.json()["subjects"]], [4]
+        )
+
+    def test_attendance_reads_are_bound_to_authorized_class(self):
+        self.db.query(ClassEnrollment).filter(
+            ClassEnrollment.student_id == 1
+        ).update({"class_id": 2})
+        self.db.add(Attendance(
+            student_id=3, class_id=2, date=self.today, status="Present"
+        ))
+        self.db.commit()
+
+        client = self._as(self.teacher8)
+        directory = client.get(
+            "/teacher/me/students", params={"academic_year_id": 1}
+        ).json()
+        rows = {row["student_id"]: row for row in directory["students"]}
+        self.assertIsNone(rows[1]["attendance_status"])
+        self.assertEqual(rows[3]["attendance_status"], "present")
+        self.assertEqual(directory["summary"]["average_attendance"], 100.0)
+
+        detail1 = client.get(
+            "/teacher/me/students/1", params={"academic_year_id": 1}
+        ).json()
+        self.assertIsNone(detail1["attendance"])
+        detail3 = client.get(
+            "/teacher/me/students/3", params={"academic_year_id": 1}
+        ).json()
+        self.assertEqual(detail3["attendance"]["present"], 1)
+
+    def test_reversed_effective_date_range_is_rejected(self):
+        client = self._as(self.teacher7)
+        future = (self.today + timedelta(days=300)).isoformat()
+        with_year = client.get(
+            "/teacher/me/students/1",
+            params={"academic_year_id": 1, "date_from": future},
+        )
+        self.assertEqual(with_year.status_code, 400, with_year.text)
+
+        no_year = client.get(
+            "/teacher/me/students/1", params={"date_from": future}
+        )
+        self.assertEqual(no_year.status_code, 400, no_year.text)
 
     # ---- Other read endpoints ------------------------------------------------
     def test_class_attendance_trend_is_school_and_assignment_scoped(self):
@@ -337,7 +508,7 @@ class TeacherStudentScopeTests(unittest.TestCase):
             router.class_attendance_trend(1, self.db, 2, self.admin2)
         with self.assertRaises(NotFoundError):
             router.class_attendance_trend(1, self.db, 2, self.teacher9)
-        with self.assertRaises(ForbiddenError):
+        with self.assertRaises(NotFoundError):
             router.class_attendance_trend(1, self.db, 1, self.teacher8)
         self.assertEqual(
             router.class_attendance_trend(2, self.db, 1, self.teacher8), []
