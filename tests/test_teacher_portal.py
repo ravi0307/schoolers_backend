@@ -19,11 +19,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from common.dependencies import CurrentUser
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 from common.models import (
-    AcademicYear, Base, Broadcast, ClassTeacherAssignment, Examination,
-    ExaminationSession, ExaminationType, GalleryAlbum, GradeLevel, GradeScale,
-    Mark, MarkCorrection, MarkCorrectionRequest, Media, School, SchoolClass,
-    SchoolNotification, Staff, Student, Subject, TeacherNotification,
-    TeacherPermission, User,
+    AcademicYear, Attendance, AttendanceHistory, Base, Broadcast,
+    ClassTeacherAssignment, Examination, ExaminationSession, ExaminationType,
+    GalleryAlbum, GradeLevel, GradeScale, Mark, MarkCorrection,
+    MarkCorrectionRequest, Media, School, SchoolClass, SchoolNotification,
+    Staff, Student, Subject, TeacherNotification, TeacherPermission, User,
 )
 from common import teacher_scope
 from common.teacher_notifications import notify_teacher
@@ -468,7 +468,7 @@ class TeacherPortalTests(unittest.TestCase):
         today = date.today()
         summary = self.attendance_router.class_attendance_range(
             class_id=1, date_from=today, date_to=today,
-            db=self.db, school_id=1, current_user=self.teacher8,
+            db=self.db, school_id=1, current_user=self.teacher7,
         )
         self.assertEqual(summary["present"], 1)
         self.assertEqual(summary["absent"], 1)
@@ -476,6 +476,23 @@ class TeacherPortalTests(unittest.TestCase):
         self.assertEqual(
             sorted(student["student_id"] for student in summary["students"]), [1, 2]
         )
+
+        # A Subject Teacher keeps the roster, not the attendance report.
+        roster = self.attendance_router.class_attendance_sheet(
+            class_id=1, on_date=today, db=self.db, school_id=1,
+            current_user=self.teacher8,
+        )
+        self.assertEqual(len(roster), 2)
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.class_attendance_range(
+                class_id=1, date_from=today, date_to=today,
+                db=self.db, school_id=1, current_user=self.teacher8,
+            )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.class_summary(
+                class_id=1, on_date=today, db=self.db, school_id=1,
+                current_user=self.teacher8,
+            )
 
         request = attendance_repo.create_attendance_correction_request(
             self.db, school_id=1, attendance=attendance_row, requested_status="Present",
@@ -501,6 +518,209 @@ class TeacherPortalTests(unittest.TestCase):
                 class_id=1, date_from=today, date_to=today,
                 db=self.db, school_id=2, current_user=foreign,
             )
+
+    def test_draft_records_committed_status_transition_after_refresh(self):
+        session = attendance_repo.get_or_create_session(
+            self.db, school_id=1, class_id=1, subject_id=None,
+            attendance_date=date.today(), staff_id=7,
+        )
+        attendance_repo.save_session_draft(
+            self.db, session,
+            [
+                {"student_id": 1, "status": "Present"},
+                {"student_id": 2, "status": "Absent"},
+            ],
+            staff_id=7, user_id=101,
+        )
+        row = next(
+            item for item in attendance_repo.session_rows(self.db, session.session_id)
+            if item.student_id == 1
+        )
+
+        # Another writer commits Absent after this session loaded the row. The
+        # draft must refresh under its lock before recording the transition.
+        writer = self.Session()
+        try:
+            external = writer.query(Attendance).filter_by(
+                attendance_id=row.attendance_id
+            ).one()
+            external.status = "Absent"
+            external.marked_by = 7
+            writer.commit()
+        finally:
+            writer.close()
+
+        payload = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=1, date=date.today(), subject_id=None,
+            entries=[{"student_id": 1, "status": "Present"}],
+        )
+        self.attendance_router.save_attendance_session(
+            payload, self.db, 1, self.teacher7
+        )
+        history = (
+            self.db.query(AttendanceHistory)
+            .filter_by(attendance_id=row.attendance_id)
+            .order_by(AttendanceHistory.history_id.desc())
+            .first()
+        )
+        self.assertIsNotNone(history)
+        self.assertEqual((history.old_status, history.new_status), ("Absent", "Present"))
+
+    def test_draft_rejects_existing_mark_from_another_class(self):
+        earlier = date.today() - timedelta(days=1)
+        self.db.add(Attendance(
+            student_id=1, class_id=2, date=earlier, status="Present",
+            marked_by=None, workflow_status="legacy",
+        ))
+        self.db.commit()
+        payload = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=1, date=earlier, subject_id=None,
+            entries=[{"student_id": 1, "status": "Present"}],
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.save_attendance_session(
+                payload, self.db, 1, self.teacher7
+            )
+        stored = self.db.query(Attendance).filter_by(
+            student_id=1, date=earlier
+        ).one()
+        self.assertEqual(stored.class_id, 2)
+
+    def test_correction_reason_length_and_locked_status_refresh(self):
+        session = self._draft_attendance()
+        attendance_repo.submit_session(self.db, session, 101)
+        row = next(
+            item for item in attendance_repo.session_rows(self.db, session.session_id)
+            if item.student_id == 2
+        )
+        with self.assertRaises(AppError):
+            attendance_repo.create_attendance_correction_request(
+                self.db, school_id=1, attendance=row, requested_status="Present",
+                reason="R" * 501, user_id=101, staff_id=7,
+            )
+
+        # An approval commits after this request read the old Absent status.
+        # Locking must refresh the row and reject a request for its new status.
+        writer = self.Session()
+        try:
+            external = writer.query(Attendance).filter_by(
+                attendance_id=row.attendance_id
+            ).one()
+            external.status = "Present"
+            writer.commit()
+        finally:
+            writer.close()
+
+        with self.assertRaises(ConflictError):
+            attendance_repo.create_attendance_correction_request(
+                self.db, school_id=1, attendance=row, requested_status="Present",
+                reason="Valid reason", user_id=101, staff_id=7,
+            )
+
+    def test_attendance_writes_are_bound_to_the_academic_year_of_the_date(self):
+        past = date.today() - timedelta(days=60)
+        self.db.add(AcademicYear(
+            year_id=2, school_id=1, name="2025-26",
+            start_date=past - timedelta(days=5),
+            end_date=date.today() - timedelta(days=31),
+        ))
+        self.db.commit()
+
+        mark_payload = self.attendance_schemas.AttendanceMarkBulk(
+            class_id=1, date=past,
+            entries=[{"student_id": 1, "status": "Present"}],
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.mark_attendance(
+                mark_payload, self.db, 1, self.teacher7
+            )
+
+        draft_payload = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=1, date=past, subject_id=None,
+            entries=[{"student_id": 1, "status": "Present"}],
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.save_attendance_session(
+                draft_payload, self.db, 1, self.teacher7
+            )
+
+        sheet = attendance_repo.get_or_create_session(
+            self.db, school_id=1, class_id=1, subject_id=None,
+            attendance_date=past, staff_id=7,
+        )
+        attendance_repo.save_session_draft(
+            self.db, sheet,
+            [
+                {"student_id": 1, "status": "Present"},
+                {"student_id": 2, "status": "Absent"},
+            ],
+            staff_id=7, user_id=101,
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.submit_attendance_session(
+                sheet.session_id, self.db, 1, self.teacher7
+            )
+        attendance_repo.submit_session(self.db, sheet, 101)
+        row = next(
+            item for item in attendance_repo.session_rows(self.db, sheet.session_id)
+            if item.student_id == 2
+        )
+        correction = self.attendance_schemas.AttendanceCorrectionCreate(
+            attendance_id=row.attendance_id, requested_status="Present",
+            reason="Bus delay",
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.create_attendance_correction(
+                correction, self.db, 1, self.teacher7
+            )
+
+    def test_history_is_class_scoped_for_teachers_and_historical_for_admins(self):
+        today = date.today()
+        earlier = today - timedelta(days=1)
+        first = Attendance(
+            student_id=1, class_id=1, date=today, status="Present",
+            workflow_status="submitted",
+        )
+        second = Attendance(
+            student_id=1, class_id=2, date=earlier, status="Absent",
+            workflow_status="submitted",
+        )
+        self.db.add_all([first, second])
+        self.db.flush()
+        self.db.add_all([
+            AttendanceHistory(
+                attendance_id=first.attendance_id, student_id=1, school_id=1,
+                old_status=None, new_status="Present", reason="class one",
+            ),
+            AttendanceHistory(
+                attendance_id=second.attendance_id, student_id=1, school_id=1,
+                old_status=None, new_status="Absent", reason="class two",
+            ),
+        ])
+        self.db.commit()
+
+        teacher_rows = self.attendance_router.attendance_history(
+            student_id=1, class_id=None, date_from=None, date_to=None,
+            db=self.db, school_id=1, current_user=self.teacher7,
+        )
+        self.assertTrue(any(row["reason"] == "class one" for row in teacher_rows))
+        self.assertFalse(any(row["reason"] == "class two" for row in teacher_rows))
+        self.assertTrue(all(row["class_id"] == 1 for row in teacher_rows))
+
+        admin_rows = self.attendance_router.attendance_history(
+            student_id=1, class_id=None, date_from=None, date_to=None,
+            db=self.db, school_id=1, current_user=self.admin1,
+        )
+        self.assertEqual({row["class_id"] for row in admin_rows}, {1, 2})
+
+        student = self.db.query(Student).filter_by(student_id=1).one()
+        student.class_id = 3
+        self.db.commit()
+        historical = self.attendance_router.attendance_history(
+            student_id=1, class_id=1, date_from=None, date_to=None,
+            db=self.db, school_id=1, current_user=self.admin1,
+        )
+        self.assertTrue(any(row["reason"] == "class one" for row in historical))
 
     # ---- Marks corrections --------------------------------------------------
     def _published_math_mark(self):
@@ -858,8 +1078,6 @@ class TeacherPortalTests(unittest.TestCase):
             )
 
     def test_history_reason_can_hold_full_correction_reason(self):
-        from common.models import AttendanceHistory
-
         self.assertEqual(AttendanceHistory.__table__.c.reason.type.length, 1000)
         session = self._draft_attendance()
         attendance_repo.submit_session(self.db, session, 101)

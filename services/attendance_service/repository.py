@@ -7,9 +7,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from common import teacher_scope
 from common.models import (
-    Attendance, AttendanceSession, AttendanceHistory, AttendanceCorrectionRequest,
-    ParentStudent, SchoolClass, Staff, StaffAttendance, Student,
-    TeacherClassSubject,
+    AcademicYear, Attendance, AttendanceSession, AttendanceHistory,
+    AttendanceCorrectionRequest, ParentStudent, SchoolClass, Staff,
+    StaffAttendance, Student, TeacherClassSubject,
 )
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 
@@ -36,6 +36,27 @@ def validate_attendance_date(the_date: date) -> None:
     """Attendance is a record of what happened, never a future promise."""
     if the_date > date.today():
         raise AppError("Attendance date cannot be in the future")
+
+
+def academic_year_for_date(db: Session, school_id: int, on_date: date) -> int | None:
+    """Resolve the school year covering an attendance date.
+
+    Assignments without a year remain eligible under the existing rules. A
+    database created before academic years existed simply has no year to bind.
+    """
+    if not inspect(db.connection()).has_table(AcademicYear.__tablename__):
+        return None
+    row = (
+        db.query(AcademicYear.year_id)
+        .filter(
+            AcademicYear.school_id == school_id,
+            AcademicYear.start_date <= on_date,
+            AcademicYear.end_date >= on_date,
+        )
+        .order_by(AcademicYear.start_date.desc(), AcademicYear.year_id.desc())
+        .first()
+    )
+    return row[0] if row is not None else None
 
 
 def mark_bulk(db: Session, class_id: int, the_date: date, entries: list[dict], marked_by: int | None) -> list[Attendance]:
@@ -179,6 +200,19 @@ def teacher_teaches_class(db: Session, teacher_id: int, class_id: int) -> bool:
     return False
 
 
+def teacher_read_class_ids(db: Session, staff_id: int | None, school_id: int) -> list[int]:
+    """Classes whose attendance records this teacher is allowed to read."""
+    if not staff_id:
+        return []
+    return [
+        row.class_id
+        for row in db.query(SchoolClass.class_id).filter(
+            SchoolClass.school_id == school_id
+        ).all()
+        if teacher_scope.can_monitor_class(db, staff_id, row.class_id)
+    ]
+
+
 def teacher_teaches_student(db: Session, teacher_id: int, student_id: int) -> bool:
     """A teacher may read attendance for a student in a class they currently
     teach or coordinate, in the school that owns both records."""
@@ -319,8 +353,10 @@ def _save_draft_rows(
         existing = db.query(Attendance).filter(
             Attendance.student_id == entry["student_id"],
             Attendance.date == session.attendance_date,
-        ).first()
+        ).with_for_update().populate_existing().first()
         if existing is not None:
+            if existing.class_id != session.class_id:
+                raise ForbiddenError("This attendance row belongs to another class")
             if existing.workflow_status in ("submitted", "locked"):
                 raise ConflictError("Submitted attendance is locked; use a correction request")
             if existing.workflow_status == "draft" and existing.session_id not in (None, session.session_id):
@@ -333,6 +369,7 @@ def _save_draft_rows(
         # so a submit that commits after the check above cannot be rewritten
         # back to draft. A skipped write is surfaced instead of being ignored.
         write_guard = and_(
+            Attendance.class_id == session.class_id,
             Attendance.workflow_status.notin_(["submitted", "locked"]),
             or_(
                 Attendance.session_id.is_(None),
@@ -366,7 +403,9 @@ def _save_draft_rows(
             current = db.query(Attendance).filter(
                 Attendance.student_id == entry["student_id"],
                 Attendance.date == session.attendance_date,
-            ).first()
+            ).populate_existing().first()
+            if current is not None and current.class_id != session.class_id:
+                raise ForbiddenError("This attendance row changed class during save")
             if current is not None and current.workflow_status in ("submitted", "locked"):
                 raise ConflictError("Submitted attendance is locked; use a correction request")
             if current is not None and (
@@ -379,7 +418,7 @@ def _save_draft_rows(
         row = db.query(Attendance).filter(
             Attendance.student_id == entry["student_id"],
             Attendance.date == session.attendance_date,
-        ).first()
+        ).populate_existing().first()
         _record_change(db, row, session.school_id, old_status, entry["status"], user_id, "draft saved")
     return session_rows(db, session.session_id)
 
@@ -484,6 +523,7 @@ def attendance_history(
     *,
     student_id: int | None = None,
     class_id: int | None = None,
+    class_ids: list[int] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
 ) -> list[dict]:
@@ -497,6 +537,8 @@ def attendance_history(
         q = q.filter(AttendanceHistory.student_id == student_id)
     if class_id is not None:
         q = q.filter(Attendance.class_id == class_id)
+    if class_ids is not None:
+        q = q.filter(Attendance.class_id.in_(class_ids))
     if date_from is not None:
         q = q.filter(Attendance.date >= date_from)
     if date_to is not None:
@@ -586,6 +628,8 @@ def create_attendance_correction_request(
     cleaned_reason = reason.strip() if reason else ""
     if len(cleaned_reason) < 3:
         raise AppError("Give a reason for the correction")
+    if len(cleaned_reason) > 500:
+        raise AppError("Correction reason is too long")
     if requested_status not in MARKABLE_STATUSES:
         raise AppError("A correction must resolve to Present or Absent")
     if not student_in_school(db, attendance.student_id, school_id):
@@ -595,6 +639,7 @@ def create_attendance_correction_request(
         db.query(Attendance)
         .filter(Attendance.attendance_id == attendance.attendance_id)
         .with_for_update()
+        .populate_existing()
         .first()
     )
     if locked is None:
