@@ -219,10 +219,26 @@ def teaches_subject(
 def can_monitor_class(
     db: Session, staff_id: int | None, class_id: int,
     academic_year_id: int | None = None, on_date: date | None = None,
+    *, school_id: int | None = None,
 ) -> bool:
+    """Read access for the class: Class Teacher or assigned Subject Teacher.
+
+    ``school_id`` binds the Class Teacher check to the caller's verified school,
+    matching ``can_mark_attendance``. Subject assignments are resolved through
+    the class id, which is already verified to belong to that school. This is a
+    read-only grant; it never authorizes attendance writes or corrections.
+    """
     if not staff_id:
         return False
-    return is_class_teacher(db, staff_id, class_id, academic_year_id, on_date) or bool(
+    class_teacher = (
+        has_class_teacher_responsibility(
+            db, staff_id, class_id, school_id=school_id,
+            academic_year_id=academic_year_id, on_date=on_date,
+        )
+        if school_id is not None
+        else is_class_teacher(db, staff_id, class_id, academic_year_id, on_date)
+    )
+    return class_teacher or bool(
         teaching_assignments(
             db, staff_id, class_id=class_id,
             academic_year_id=academic_year_id, on_date=on_date,

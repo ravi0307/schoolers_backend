@@ -482,21 +482,28 @@ class TeacherPortalTests(unittest.TestCase):
             sorted(student["student_id"] for student in summary["students"]), [1, 2]
         )
 
-        # A Subject Teacher keeps the roster, not the attendance report.
+        # A Subject Teacher gets the same read-only roll-up for classes they
+        # teach. Write and correction authority remains Class Teacher-only.
         roster = self.attendance_router.class_attendance_sheet(
             class_id=1, on_date=today, db=self.db, school_id=1,
             current_user=self.teacher8,
         )
         self.assertEqual(len(roster), 2)
+        subject_range = self.attendance_router.class_attendance_range(
+            class_id=1, date_from=today, date_to=today,
+            db=self.db, school_id=1, current_user=self.teacher8,
+        )
+        self.assertEqual(subject_range["present"], 1)
+        self.assertEqual(subject_range["absent"], 1)
+        subject_summary = self.attendance_router.class_summary(
+            class_id=1, on_date=today, db=self.db, school_id=1,
+            current_user=self.teacher8,
+        )
+        self.assertEqual(subject_summary["class_id"], 1)
         with self.assertRaises(ForbiddenError):
             self.attendance_router.class_attendance_range(
-                class_id=1, date_from=today, date_to=today,
+                class_id=2, date_from=today, date_to=today,
                 db=self.db, school_id=1, current_user=self.teacher8,
-            )
-        with self.assertRaises(ForbiddenError):
-            self.attendance_router.class_summary(
-                class_id=1, on_date=today, db=self.db, school_id=1,
-                current_user=self.teacher8,
             )
 
         request = attendance_repo.create_attendance_correction_request(
@@ -522,6 +529,25 @@ class TeacherPortalTests(unittest.TestCase):
             self.attendance_router.class_attendance_range(
                 class_id=1, date_from=today, date_to=today,
                 db=self.db, school_id=2, current_user=foreign,
+            )
+
+    def test_subject_teacher_reads_reports_for_every_assigned_class(self):
+        """A teacher with several subject assignments sees each class roll-up."""
+        from common.models import TeacherClassSubject
+
+        self.db.add(TeacherClassSubject(staff_id=8, class_id=2, subject_id=3))
+        self.db.commit()
+        today = date.today()
+        for class_id in (1, 2):
+            rollup = self.attendance_router.class_attendance_range(
+                class_id=class_id, date_from=today, date_to=today,
+                db=self.db, school_id=1, current_user=self.teacher8,
+            )
+            self.assertEqual(rollup["class_id"], class_id)
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.class_attendance_range(
+                class_id=3, date_from=today, date_to=today,
+                db=self.db, school_id=1, current_user=self.teacher8,
             )
 
     def test_draft_records_committed_status_transition_after_refresh(self):
