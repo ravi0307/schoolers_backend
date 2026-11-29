@@ -15,6 +15,9 @@ from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundE
 
 MARKABLE_STATUSES = ("Present", "Absent")
 FINAL_STATUSES = ("Present", "Absent", "Unmarked")
+# Sentinel for "years are configured, but none covers this date". It keeps
+# yearless/legacy responsibility eligible without matching a real year row.
+UNRESOLVED_ACADEMIC_YEAR_ID = 0
 
 
 def validate_entries(entries: list[dict], *, allow_unmarked: bool) -> None:
@@ -43,6 +46,8 @@ def academic_year_for_date(db: Session, school_id: int, on_date: date) -> int | 
 
     Assignments without a year remain eligible under the existing rules. A
     database created before academic years existed simply has no year to bind.
+    When years exist but none covers the date, the sentinel keeps year-specific
+    assignments from matching while yearless/legacy responsibility still works.
     """
     if not inspect(db.connection()).has_table(AcademicYear.__tablename__):
         return None
@@ -56,7 +61,12 @@ def academic_year_for_date(db: Session, school_id: int, on_date: date) -> int | 
         .order_by(AcademicYear.start_date.desc(), AcademicYear.year_id.desc())
         .first()
     )
-    return row[0] if row is not None else None
+    if row is not None:
+        return row[0]
+    configured = db.query(AcademicYear.year_id).filter(
+        AcademicYear.school_id == school_id
+    ).first()
+    return UNRESOLVED_ACADEMIC_YEAR_ID if configured is not None else None
 
 
 def mark_bulk(db: Session, class_id: int, the_date: date, entries: list[dict], marked_by: int | None) -> list[Attendance]:

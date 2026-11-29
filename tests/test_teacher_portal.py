@@ -674,6 +674,55 @@ class TeacherPortalTests(unittest.TestCase):
                 correction, self.db, 1, self.teacher7
             )
 
+    def test_unmapped_academic_date_requires_yearless_or_legacy_responsibility(self):
+        unmapped = date.today() - timedelta(days=60)
+        self.assertEqual(
+            attendance_repo.academic_year_for_date(self.db, 1, unmapped),
+            attendance_repo.UNRESOLVED_ACADEMIC_YEAR_ID,
+        )
+        # No school has been configured with years for this date, so school 2
+        # stays on the old unconfigured-year behavior.
+        self.assertIsNone(
+            attendance_repo.academic_year_for_date(self.db, 2, date.today())
+        )
+
+        year_scoped = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=1, date=unmapped, subject_id=None,
+            entries=[{"student_id": 1, "status": "Present"}],
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.save_attendance_session(
+                year_scoped, self.db, 1, self.teacher7
+            )
+
+        # A yearless assignment is still subject to its validity window.
+        expired_yearless = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=2, date=unmapped, subject_id=None,
+            entries=[{"student_id": 3, "status": "Present"}],
+        )
+        with self.assertRaises(ForbiddenError):
+            self.attendance_router.save_attendance_session(
+                expired_yearless, self.db, 1, self.teacher7
+            )
+
+        # A yearless class-teacher assignment remains eligible.
+        self.db.add(ClassTeacherAssignment(
+            school_id=1, staff_id=8, class_id=1, responsibility_type="primary"
+        ))
+        self.db.commit()
+        self.attendance_router.save_attendance_session(
+            year_scoped, self.db, 1, self.teacher8
+        )
+
+        # A legacy class pointer still works where no explicit record exists.
+        legacy = self.attendance_schemas.AttendanceSessionCreate(
+            class_id=3, date=unmapped, subject_id=None,
+            entries=[{"student_id": 4, "status": "Present"}],
+        )
+        self.attendance_router.save_attendance_session(
+            legacy, self.db, 1, self.teacher99
+        )
+
     def test_history_is_class_scoped_for_teachers_and_historical_for_admins(self):
         today = date.today()
         earlier = today - timedelta(days=1)
