@@ -233,24 +233,27 @@ def can_monitor_class(
 def can_mark_attendance(
     db: Session, staff_id: int | None, class_id: int, subject_id: int | None = None,
     academic_year_id: int | None = None, on_date: date | None = None,
+    *, school_id: int | None = None,
 ) -> bool:
-    """Attendance writes require a subject-teaching assignment.
+    """Attendance ownership belongs to the assigned Class Teacher.
 
-    Class Teacher responsibility alone is monitoring, not an attendance write
-    grant. A teacher who both coordinates the class and teaches a subject is
-    still authorized through the subject assignment.
+    ``subject_id`` is accepted for call-site compatibility only: a subject
+    assignment never grants attendance writes, even when the same teacher also
+    coordinates another class. Class Teacher responsibility is the sole grant.
+
+    Authorization callers pass ``school_id`` from the verified session so an
+    explicit responsibility from another school can never authorize a write.
     """
+    del subject_id
     if not staff_id:
         return False
-    if subject_id is not None:
-        return teaches_subject(
-            db, staff_id, class_id, subject_id, academic_year_id, on_date
-        )
-    return bool(
-        teaching_assignments(
-            db, staff_id, class_id=class_id,
+    if school_id is not None:
+        return has_class_teacher_responsibility(
+            db, staff_id, class_id, school_id=school_id,
             academic_year_id=academic_year_id, on_date=on_date,
         )
+    return is_class_teacher(
+        db, staff_id, class_id, academic_year_id, on_date
     )
 
 
