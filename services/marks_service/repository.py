@@ -1230,6 +1230,33 @@ def teacher_examinations(
             marks = db.query(Mark).filter(
                 Mark.examination_session_id == session.session_id
             ).all()
+
+            student_rows, _, _ = _get_class_students(
+                db, school_id, exam, sessions=[session]
+            )
+            student_ids = [row.student_id for row in student_rows]
+            # Counts must agree with session_roster: a student with subject
+            # enrollment rows for this year is expected only in sessions for
+            # subjects where they are enrolled. Students with no rows at all
+            # keep the legacy class-wide fallback.
+            enrollment_by_student = _load_enrollment_by_student(
+                db, exam, student_ids
+            )
+
+            eligible_student_ids = set()
+            for student_id in student_ids:
+                enrollment = enrollment_by_student.get(student_id)
+                if (
+                    enrollment is None
+                    or not enrollment[0]
+                    or session.subject_id in enrollment[1]
+                ):
+                    eligible_student_ids.add(student_id)
+            marks = [m for m in marks if m.student_id in eligible_student_ids]
+            total_students = len(eligible_student_ids)
+            entered = len(marks)
+            missing = max(total_students - entered, 0)
+
             draft = sum(1 for m in marks if m.workflow_status == "draft")
             submitted = sum(1 for m in marks if m.workflow_status == "submitted")
             published = sum(1 for m in marks if m.workflow_status == "published")
@@ -1241,13 +1268,6 @@ def teacher_examinations(
                 workflow_status = "published"
             else:
                 workflow_status = "not_started"
-
-            student_rows, _, _ = _get_class_students(
-                db, school_id, exam, sessions=[session]
-            )
-            total_students = len(student_rows)
-            entered = len(marks)
-            missing = max(total_students - entered, 0)
 
             scoped_sessions.append({
                 "session_id": session.session_id,
@@ -2211,8 +2231,8 @@ def exam_results_history(db: Session, school_id: int, student_id: int) -> dict |
         ExamModel.school_id == school_id,
         ExamModel.status == "published",
     ).order_by(
-        ExamModel.year_id.desc(),
         AcademicYear.start_date.desc(),
+        ExamModel.year_id.desc(),
         ExamModel.exam_id.desc(),
     ).all()
     

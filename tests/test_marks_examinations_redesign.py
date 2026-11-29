@@ -24,8 +24,8 @@ from common.exceptions import ForbiddenError
 from common.models import (
     AcademicPeriod, AcademicYear, Base, ClassTeacherAssignment, Examination,
     ExaminationSession, ExaminationType, GradeLevel, GradeScale, Mark,
-    MarkCorrectionRequest, School, SchoolClass, Staff, Student, Subject,
-    TeacherClassSubject, User,
+    MarkCorrectionRequest, School, SchoolClass, Staff, Student, StudentSubject,
+    Subject, TeacherClassSubject, User,
 )
 from services.academics_service import repository as academics_repo
 from services.academics_service.schemas import ExaminationRead
@@ -329,7 +329,7 @@ class MarksExaminationsRedesignTests(unittest.TestCase):
                 db=self.db, current_user=self.teacher_unlinked
             )
 
-    def test_legacy_teacher_routes_fail_closed_after_authorization(self):
+    def test_legacy_teacher_routes_ignore_flag_after_authorization(self):
         marks_router = _load_marks_router()
         self.db.add(Mark(student_id=1, subject_id=3, term="Term 1",
                          score=70, max_marks=100, assessment_status="present",
@@ -338,8 +338,7 @@ class MarksExaminationsRedesignTests(unittest.TestCase):
         self.db.get(School, 1).examinations_enabled = False
         self.db.commit()
 
-        # Unknown or unlinked teachers keep their established uniform errors;
-        # the rollout gate runs only after those authority checks.
+        # Unknown or unlinked teachers keep their established uniform errors.
         with self.assertRaisesRegex(ForbiddenError, "students you teach"):
             marks_router.get_student_marks(
                 student_id=999, school_id=None, db=self.db,
@@ -351,43 +350,32 @@ class MarksExaminationsRedesignTests(unittest.TestCase):
                 current_user=self.teacher_unlinked,
             )
 
-        for call in (
-            lambda: marks_router.get_student_marks(
-                student_id=1, school_id=None, db=self.db,
-                current_user=self.teacher7,
-            ),
-            lambda: marks_router.get_class_marks(
-                class_id=1, term=None, school_id=None, db=self.db,
-                current_user=self.teacher7,
-            ),
-            lambda: marks_router.upsert_mark(
-                student_id=1, subject_id=3,
-                payload=marks_router.MarkUpsert(term="Term 2", score=90),
-                db=self.db, current_user=self.teacher7,
-            ),
-            lambda: marks_router.get_student_results(
-                student_id=1, year_id=None, exam_id=None, school_id=None,
-                db=self.db, current_user=self.admin1, period_id=None,
-            ),
-        ):
-            with self.assertRaisesRegex(ForbiddenError, "not enabled"):
-                call()
-
-        # Admin/master/parent behavior is unchanged by the teacher-only gate
-        # on the legacy marks reads and write.
+        # Authorized teachers keep the legacy paths even with the flag off.
         self.assertEqual(len(marks_router.get_student_marks(
-            student_id=1, school_id=None, db=self.db, current_user=self.admin1
+            student_id=1, school_id=None, db=self.db,
+            current_user=self.teacher7,
         )), 1)
         self.assertEqual(len(marks_router.get_class_marks(
             class_id=1, term=None, school_id=None, db=self.db,
-            current_user=self.admin1
+            current_user=self.teacher7,
         )), 1)
         updated = marks_router.upsert_mark(
             student_id=1, subject_id=3,
             payload=marks_router.MarkUpsert(term="Term 2", score=90),
-            db=self.db, current_user=self.admin1,
+            db=self.db, current_user=self.teacher7,
         )
         self.assertEqual(updated.score, 90)
+
+        # The new examination/results paths still fail closed.
+        with self.assertRaisesRegex(ForbiddenError, "not enabled"):
+            marks_router.get_teacher_examinations(
+                db=self.db, current_user=self.teacher7,
+            )
+        with self.assertRaisesRegex(ForbiddenError, "not enabled"):
+            marks_router.get_student_results(
+                student_id=1, year_id=None, exam_id=None, school_id=None,
+                db=self.db, current_user=self.admin1, period_id=None,
+            )
 
     def test_academic_examination_read_propagates_period_name(self):
         rows = academics_repo.list_examinations(self.db, 1, year_id=1)
@@ -523,6 +511,145 @@ class MarksExaminationsRedesignTests(unittest.TestCase):
                    if item["student_id"] == 1)
         self.assertEqual(row["result_status"], "published")
         self.assertEqual(detail_status(), "fail")
+
+    def test_missing_numerator_rounds_to_none_and_zero_stays_zero(self):
+        self.assertIsNone(marks_policy.round_percentage(None, 100))
+        self.assertIsNone(marks_policy.round_percentage(None, None))
+        self.assertEqual(marks_policy.round_percentage(0, 100), 0.0)
+
+        mark = self._add_mark(1, 1, 80, workflow="published")
+        mark.assessment_status = "missing"
+        mark.score = None
+        self.db.commit()
+
+        # The detail calculation round-percentages every published row; a
+        # missing row keeps max_marks and must not raise or become zero.
+        exam = self.db.get(Examination, 1)
+        detail = repo.exam_results_student_detail(self.db, 1, exam, 1)
+        subject = next(s for s in detail["subjects"] if s["subject_id"] == 3)
+        self.assertIsNone(subject["percentage"])
+        self.assertIsNone(subject["score"])
+        self.assertIsNone(detail["overall"]["percentage"])
+
+    def test_session_threshold_only_applies_to_numeric_marks(self):
+        self.db.add_all([
+            Examination(exam_id=6, school_id=1, type_id=1, year_id=1,
+                         name="Grade Exam", status="published",
+                         result_format_expectation="grade", grade_scale_id=1),
+            ExaminationSession(session_id=6, exam_id=6, class_id=1,
+                               subject_id=3, date=date(2026, 12, 16),
+                               start_time=time(9, 0), end_time=time(12, 0),
+                               max_marks=100, passing_marks=40, status="scheduled"),
+        ])
+        self.db.commit()
+        exam = self.db.get(Examination, 6)
+        session = self.db.get(ExaminationSession, 6)
+        mark = repo.create_session_mark(
+            self.db, session, exam, 1, 3,
+            {"assessment_status": "present", "grade_label": "Pass"}, 101,
+        )
+
+        def statuses():
+            view = repo.mark_read_views(self.db, 1, [mark])[0]["result_status"]
+            roster_row = next(
+                row for row in repo.session_roster(self.db, session, exam)["students"]
+                if row["student_id"] == 1
+            )
+            return view, roster_row["result_status"]
+
+        level = self.db.get(GradeLevel, 1)
+        level.is_passing = True
+        self.db.commit()
+        self.assertEqual(statuses(), ("pass", "pass"))
+        level.is_passing = False
+        self.db.commit()
+        self.assertEqual(statuses(), ("fail", "fail"))
+
+    def test_long_exam_name_fits_term_on_create_and_update(self):
+        self.assertEqual(Mark.__table__.c.term.type.length, 120)
+        long_name = "Annual " + "Final " * 17 + "Examination"
+        self.assertEqual(len(long_name), 120)
+        self.db.add_all([
+            Examination(exam_id=6, school_id=1, type_id=1, year_id=1,
+                         name=long_name, status="draft",
+                         result_format_expectation="marks"),
+            ExaminationSession(session_id=6, exam_id=6, class_id=1,
+                               subject_id=3, date=date(2026, 12, 17),
+                               start_time=time(9, 0), end_time=time(12, 0),
+                               max_marks=100, status="scheduled"),
+        ])
+        self.db.commit()
+        exam = self.db.get(Examination, 6)
+        session = self.db.get(ExaminationSession, 6)
+
+        mark = repo.create_session_mark(
+            self.db, session, exam, 1, 3,
+            {"assessment_status": "present", "score": 65}, 101,
+        )
+        self.assertEqual(mark.term, long_name)
+        self.assertEqual(len(mark.term), 120)
+
+        explicit_term = "Custom " + "Label " * 18 + "Value"
+        self.assertEqual(len(explicit_term), 120)
+        updated = repo.update_session_mark(
+            self.db, mark, {"term": explicit_term, "assessment_status": "present",
+                            "score": 70},
+        )
+        self.assertEqual(updated.term, explicit_term)
+
+    def test_teacher_examination_counts_follow_subject_enrollment(self):
+        self._add_mark(1, 1, 80)
+        self._add_mark(1, 2, 70)
+        self.db.add_all([
+            StudentSubject(student_id=1, subject_id=3, academic_year_id=1,
+                           state="enrolled"),
+            StudentSubject(student_id=2, subject_id=3, academic_year_id=1,
+                           state="dropped"),
+        ])
+        self.db.commit()
+
+        result = repo.teacher_examinations(
+            self.db, 1, 7, class_id=1, subject_id=3, status="published",
+        )
+        session = result["examinations"][0]["sessions"][0]
+        self.assertEqual(
+            (session["total_students"], session["entered"], session["missing"]),
+            (1, 1, 0),
+        )
+        self.assertEqual(session["draft"], 1)
+
+        exam = self.db.get(Examination, 1)
+        exam_session = self.db.get(ExaminationSession, 1)
+        roster = repo.session_roster(self.db, exam_session, exam)
+        self.assertEqual(roster["summary"]["total"], 1)
+        self.assertEqual(roster["summary"]["missing"], 0)
+
+    def test_history_orders_by_start_date_before_year_identifier(self):
+        self._add_mark(1, 1, 80, workflow="published")
+        self.db.add_all([
+            AcademicYear(year_id=10, school_id=1, name="2024-25",
+                         start_date=date(2024, 6, 1), end_date=date(2025, 5, 31)),
+            Examination(exam_id=7, school_id=1, type_id=1, year_id=10,
+                         name="Older Exam", status="published",
+                         result_format_expectation="marks"),
+            ExaminationSession(session_id=7, exam_id=7, class_id=1,
+                               subject_id=3, date=date(2024, 12, 1),
+                               start_time=time(9, 0), end_time=time(12, 0),
+                               max_marks=100, status="scheduled"),
+        ])
+        self.db.commit()
+        older_mark = repo.create_session_mark(
+            self.db, self.db.get(ExaminationSession, 7),
+            self.db.get(Examination, 7), 1, 3,
+            {"assessment_status": "present", "score": 55}, 101,
+        )
+        older_mark.workflow_status = "published"
+        self.db.commit()
+
+        history = repo.exam_results_history(self.db, 1, 1)
+        self.assertEqual(
+            [item["exam_id"] for item in history["history"]], [1, 7]
+        )
 
 
 if __name__ == "__main__":

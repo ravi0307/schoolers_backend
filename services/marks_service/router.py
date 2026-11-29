@@ -157,11 +157,8 @@ def get_student_marks(
     elif not repo.student_in_school(db, student_id, current_user.school_id):
         raise NotFoundError("Student not found")
 
-    # Legacy teacher reads now fail closed when the school has not opted in.
-    # The gate sits after the existing authorization checks so unknown or
-    # untaught student ids keep their established uniform messages.
-    if current_user.role == "teacher":
-        require_examinations_enabled(db, current_user.school_id)
+    # Legacy reads stay available even when the examination rollout is off.
+    # Only the new examination-scoped endpoints enforce the flag.
 
     # Parents see published results only, never drafts and never withheld
     # rows; staff views keep everything so drafts carry visible badges.
@@ -206,7 +203,6 @@ def get_class_marks(
         # subject here; a Subject Teacher stays limited to their own subjects.
         if teacher_scope.is_class_teacher(db, actor, class_id):
             subject_ids = None
-        require_examinations_enabled(db, current_user.school_id)
     return repo.get_for_class(db, class_id, subject_ids, term)
 
 
@@ -235,8 +231,8 @@ def upsert_mark(
             raise ForbiddenError("You don't teach this subject in this student's class")
     elif not repo.student_in_school(db, student_id, current_user.school_id):
         raise NotFoundError("Student not found")
-    if current_user.role == "teacher":
-        require_examinations_enabled(db, current_user.school_id)
+    # This legacy PUT predates the examination framework and stays available
+    # when the rollout flag is off. New session writes enforce the flag.
     updated_by = current_user.linked_person_id if current_user.role == "teacher" else None
     return repo.upsert_mark(
         db, student_id, subject_id, payload.term, payload.score,

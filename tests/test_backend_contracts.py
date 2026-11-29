@@ -852,7 +852,7 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn("published_only=True", router)
 
     def test_rollout_flag_contract(self):
-        """B1: new endpoints and legacy teacher paths honor the flag."""
+        """B1: new examination endpoints honor the flag; legacy marks do not."""
         for service in ("academics_service", "marks_service", "people_service",
                         "schools_service"):
             router = (ROOT / "services" / service / "router.py").read_text(encoding="utf-8")
@@ -866,9 +866,9 @@ class BackendContractTests(unittest.TestCase):
         features_start = schools_router.rindex("@router.patch(", 0,
                                                  schools_router.index("def update_features"))
         self.assertIn('require_role("master")', schools_router[features_start:features_start + 400])
-        # Legacy teacher marks reads/writes must fail closed, but only after
-        # their existing authority checks. Admin/master/parent behavior does
-        # not read the flag, so the rollout cannot disable those paths.
+        # Legacy marks reads/writes predate the examination framework and must
+        # keep working when the rollout flag is off. Their existing authority
+        # checks are unchanged; only the new examination endpoints read it.
         marks_router = (ROOT / "services" / "marks_service" / "router.py").read_text(
             encoding="utf-8"
         )
@@ -877,8 +877,10 @@ class BackendContractTests(unittest.TestCase):
             body = legacy_section.split(func, 1)[1].split("\n\n\n", 1)[0]
             with self.subTest(func=func):
                 self.assertIn('if current_user.role == "teacher":', body)
-                self.assertIn('require_examinations_enabled(', body)
-                self.assertNotIn('if current_user.role != "teacher":', body)
+                self.assertNotIn("require_examinations_enabled(", body)
+        teacher_exams = legacy_section.split("def get_teacher_examinations", 1)[1]
+        teacher_exams = teacher_exams.split("\n\n\n", 1)[0]
+        self.assertIn("require_examinations_enabled(", teacher_exams)
         schemas_src = (ROOT / "services" / "schools_service" / "schemas.py").read_text(
             encoding="utf-8"
         )

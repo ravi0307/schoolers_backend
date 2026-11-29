@@ -1180,7 +1180,10 @@ class Mark(AuditColumnsMixin, Base):
     mark_id = Column(Integer, primary_key=True)
     student_id = Column(Integer, ForeignKey("students.student_id", ondelete="CASCADE"), nullable=False)
     subject_id = Column(Integer, ForeignKey("subjects.subject_id", ondelete="CASCADE"), nullable=False)
-    term = Column(String(20), nullable=False, default="Term 1")
+    # Authoritative fallbacks use the linked period name or, when none is
+    # linked, the examination name (String(120)). Widen to match so a long
+    # exam name is persisted in full rather than rejected or truncated.
+    term = Column(String(120), nullable=False, default="Term 1")
     score = Column(Integer, nullable=True)
     max_marks = Column(Integer, nullable=True)
     grade_level_id = Column(Integer, ForeignKey("grade_levels.level_id", ondelete="RESTRICT"), nullable=True)

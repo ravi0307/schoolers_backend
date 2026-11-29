@@ -15,13 +15,17 @@ PASS = "pass"
 FAIL = "fail"
 
 
-def round_percentage(numerator: int | float, denominator: int | float | None) -> float | None:
+def round_percentage(
+    numerator: int | float | None,
+    denominator: int | float | None,
+) -> float | None:
     """Percentage over the marks that were actually sat, to two decimals.
 
-    ``None`` means there is no valid denominator (a missing max or no scored
-    papers), never a confident zero.
+    ``None`` means there is no valid numerator or denominator (a missing
+    score, a missing max, or no scored papers), never a confident zero. An
+    explicit zero score with a positive maximum still rounds to ``0.0``.
     """
-    if denominator is None or denominator <= 0:
+    if numerator is None or denominator is None or denominator <= 0:
         return None
     return round(numerator / denominator * 100, 2)
 
@@ -115,7 +119,9 @@ def result_status_for_mark(
     if mark is None or mark.assessment_status != "present":
         return None
     threshold = getattr(session, "passing_marks", None) if session is not None else None
-    if threshold is not None:
+    # A grade-format row has no numeric score. Its pinned grade-level policy
+    # must decide; the session threshold applies only to numeric marks.
+    if threshold is not None and mark.score is not None:
         return pass_fail_from_score(mark.score, threshold)
     if level is None:
         level = resolve_mark_grade_level(db, exam, mark)

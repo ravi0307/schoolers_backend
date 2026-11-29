@@ -157,6 +157,19 @@ class MarksImportTests(unittest.TestCase):
             self.db.query(Mark).filter(Mark.student_id == 2).one().term,
             "Half-Yearly")
 
+    def test_commit_persists_full_long_exam_name_as_term(self):
+        long_name = "Annual " + "Final " * 17 + "Examination"
+        self.assertEqual(len(long_name), 120)
+        self.exam1.name = long_name
+        self.db.commit()
+        batch, receipt = self._preview(_csv(["1,A1,Riya,80,present"]))
+        self.assertEqual([r["verdict"] for r in receipt], ["valid"])
+        out = BULK.commit_batch(self.db, batch, apply_partial=False, is_admin=False)
+        self.assertEqual((out["applied"], out["updated_drafts"]), (1, 0))
+        mark = self.db.query(Mark).filter(Mark.student_id == 1).one()
+        self.assertEqual(mark.term, long_name)
+        self.assertEqual(len(mark.term), 120)
+
     def test_idempotent_retry_returns_prior_receipt(self):
         text = _csv(["1,A1,Riya,80,present"])
         batch1, _ = self._preview(text)
