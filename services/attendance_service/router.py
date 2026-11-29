@@ -161,30 +161,43 @@ def _teacher_write_scope(
 
 
 def _teacher_read_scope(
-    db: Session, current_user: CurrentUser, class_id: int, school_id: int
+    db: Session,
+    current_user: CurrentUser,
+    class_id: int,
+    school_id: int,
+    on_date: date | None = None,
 ) -> None:
-    """Subject teachers get the roster; they never receive a write grant."""
+    """Read-only class scope: Class Teacher or an assigned Subject Teacher."""
     _require_class(db, class_id, school_id)
     if not is_school_admin(current_user.role):
         actor = teacher_scope.require_teacher_actor(current_user)
-        if not teacher_scope.can_monitor_class(db, actor, class_id):
-            raise ForbiddenError("You can only monitor classes assigned to you")
+        academic_year_id = repo.academic_year_for_date(db, school_id, on_date or date.today())
+        if not teacher_scope.can_monitor_class(
+            db, actor, class_id, school_id=school_id,
+            academic_year_id=academic_year_id, on_date=on_date,
+        ):
+            raise ForbiddenError("You can only view attendance for classes assigned to you")
 
 
 def _teacher_report_scope(
     db: Session, current_user: CurrentUser, class_id: int, school_id: int, on_date: date
 ) -> None:
-    """Attendance reports are Class Teacher/Admin only, unlike the class roster."""
+    """Attendance reports are readable by anyone who can monitor the class.
+
+    Subject Teachers need the same read-only roll-up the class teacher sees for
+    classes they teach. Write and correction authority stays in
+    ``_teacher_write_scope`` and is Class Teacher-only.
+    """
     _require_class(db, class_id, school_id)
     if is_school_admin(current_user.role):
         return
     actor = teacher_scope.require_teacher_actor(current_user)
     academic_year_id = repo.academic_year_for_date(db, school_id, on_date)
-    if not teacher_scope.can_mark_attendance(
+    if not teacher_scope.can_monitor_class(
         db, actor, class_id, school_id=school_id,
         on_date=on_date, academic_year_id=academic_year_id,
     ):
-        raise ForbiddenError("You can only view attendance reports for classes you coordinate")
+        raise ForbiddenError("You can only view attendance for classes assigned to you")
 
 
 def _validate_range(date_from: date, date_to: date) -> None:
@@ -271,7 +284,7 @@ def class_attendance_sheet(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin")),
 ):
-    _teacher_read_scope(db, current_user, class_id, school_id)
+    _teacher_read_scope(db, current_user, class_id, school_id, on_date)
     return repo.class_date_sheet(db, class_id, on_date)
 
 
@@ -312,7 +325,9 @@ def attendance_history(
             raise ForbiddenError("You can only view history for students you teach")
         class_ids = repo.teacher_read_class_ids(db, actor, school_id)
     if class_id is not None:
-        _teacher_read_scope(db, current_user, class_id, school_id)
+        _teacher_read_scope(
+            db, current_user, class_id, school_id, date_to or date_from
+        )
     return repo.attendance_history(
         db, school_id, student_id=student_id, class_id=class_id,
         class_ids=class_ids, date_from=date_from, date_to=date_to,
