@@ -8,7 +8,7 @@ from common.dependencies import (
     require_role, require_school_scope, require_examinations_enabled, CurrentUser,
 )
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import Mark
+from common.models import Mark, Student
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
 from common import teacher_scope
 from common.teacher_notifications import notify_teacher
@@ -72,6 +72,25 @@ def _master_scope(current_user: CurrentUser, school_id: int | None) -> int:
     return school_id
 
 
+def _teacher_student_subject_scope(
+    db: Session, actor: int, student: Student, school_id: int | None
+) -> list[int] | None:
+    """None means a Class Teacher's whole-class read; otherwise owned subjects.
+
+    A subject teacher never receives the student's other subjects. A Class
+    Teacher keeps the established cross-subject monitoring view, including
+    when they also teach one of those subjects.
+    """
+    if teacher_scope.has_class_teacher_responsibility(
+        db, actor, student.class_id, school_id
+    ):
+        return None
+    subject_ids = repo.get_subject_ids_for_class(db, actor, student.class_id)
+    if not subject_ids:
+        raise ForbiddenError("You can only view marks for students you teach")
+    return subject_ids
+
+
 @router.get("/student/{student_id}", response_model=list[MarkRead])
 def get_student_marks(
     student_id: int,
@@ -87,6 +106,7 @@ def get_student_marks(
     # Non-master callers' school_id argument, if supplied, is ignored: the
     # token's school always wins.
     scope = current_user.school_id
+    teacher_subject_ids: list[int] | None = None
     if is_master_like(current_user.role):
         scope = _master_scope(current_user, school_id)
         if not repo.student_in_school(db, student_id, scope):
@@ -97,10 +117,16 @@ def get_student_marks(
         ):
             raise ForbiddenError("You can only view marks for your own children")
     elif current_user.role == "teacher":
-        if not current_user.linked_person_id or not repo.teacher_teaches_student(
-            db, current_user.linked_person_id, student_id
-        ):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        student = db.query(Student).filter(
+            Student.student_id == student_id,
+            Student.school_id == current_user.school_id,
+        ).first()
+        if student is None or not repo.teacher_teaches_student(db, actor, student_id):
             raise ForbiddenError("You can only view marks for students you teach")
+        teacher_subject_ids = _teacher_student_subject_scope(
+            db, actor, student, scope
+        )
     elif not repo.student_in_school(db, student_id, current_user.school_id):
         raise NotFoundError("Student not found")
 
@@ -109,7 +135,7 @@ def get_student_marks(
     if current_user.role == "parent":
         rows = repo.get_for_student(db, student_id, published_only=True, include_withheld=False)
     else:
-        rows = repo.get_for_student(db, student_id)
+        rows = repo.get_for_student(db, student_id, subject_ids=teacher_subject_ids)
     # Read-side metadata (subject names, scale-resolved grades) rides the
     # same rows; authorization above is untouched.
     return repo.mark_read_views(db, scope, rows)
@@ -605,6 +631,7 @@ def get_student_results(
     """Published, non-withheld results grouped by examination, plus legacy
     terms and a year aggregate. Scoping mirrors the marks reads; parents
     and students never see drafts, withheld rows, or other families."""
+    teacher_subject_ids: list[int] | None = None
     if is_master_like(current_user.role):
         scope = _master_scope(current_user, school_id)
         if not repo.student_in_school(db, student_id, scope):
@@ -616,11 +643,17 @@ def get_student_results(
             raise ForbiddenError("You can only view results for your own children")
         scope = current_user.school_id
     elif current_user.role == "teacher":
-        if not current_user.linked_person_id or not repo.teacher_teaches_student(
-            db, current_user.linked_person_id, student_id
-        ):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        student = db.query(Student).filter(
+            Student.student_id == student_id,
+            Student.school_id == current_user.school_id,
+        ).first()
+        if student is None or not repo.teacher_teaches_student(db, actor, student_id):
             raise ForbiddenError("You can only view results for students you teach")
         scope = current_user.school_id
+        teacher_subject_ids = _teacher_student_subject_scope(
+            db, actor, student, scope
+        )
     elif not repo.student_in_school(db, student_id, current_user.school_id):
         raise NotFoundError("Student not found")
     else:
@@ -628,7 +661,10 @@ def get_student_results(
     require_examinations_enabled(db, scope)
     # period_id sits after current_user so existing direct-call sites keep
     # their positional order; FastAPI reads it as an ordinary query param.
-    return repo.student_results(db, scope, student_id, year_id, exam_id, period_id=period_id)
+    return repo.student_results(
+        db, scope, student_id, year_id, exam_id, period_id=period_id,
+        subject_ids=teacher_subject_ids,
+    )
 
 
 @router.get("/results/examination/{exam_id}", response_model=ExaminationResultsRead)

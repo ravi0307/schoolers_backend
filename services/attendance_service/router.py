@@ -221,6 +221,8 @@ def class_attendance_sheet(
             raise NotFoundError("Class not found")
     else:
         actor = teacher_scope.require_teacher_actor(current_user)
+        if not repo.class_in_school(db, class_id, school_id):
+            raise NotFoundError("Class not found")
         if not teacher_scope.can_monitor_class(db, actor, class_id):
             raise ForbiddenError("You can only monitor classes assigned to you")
     return repo.class_date_sheet(db, class_id, on_date)

@@ -327,6 +327,75 @@ class StudentsSummary(BaseModel):
     not_marked_today: int
 
 
+# ---- Teacher Portal: student directory -------------------------------------
+
+
+class TeacherStudentRead(BaseModel):
+    """Teacher-safe projection of a student.
+
+    Deliberately excludes identity documents and every parent/guardian field:
+    a teacher needs the roster and classroom context, not a family record.
+    """
+
+    student_id: int
+    school_id: int
+    class_id: int
+    class_name: str | None = None
+    admission_no: str
+    roll_number: str | None = None
+    name: str
+    date_of_birth: date | None = None
+    gender: str | None = None
+    photo_url: str | None = None
+    present_today: bool
+    attendance_status: str | None = None
+    is_active: bool = True
+
+    class Config:
+        extra = "forbid"
+
+
+class TeacherDirectorySummary(BaseModel):
+    my_classes: int
+    total_students: int
+    average_attendance: float | None = None
+    # No verified teacher-scoped marks aggregate exists yet; stay null rather
+    # than presenting an invented or school-wide number as a class average.
+    class_average: float | None = None
+
+
+class TeacherStudentListResponse(BaseModel):
+    students: list[TeacherStudentRead]
+    total: int
+    page: int
+    page_size: int
+    summary: TeacherDirectorySummary
+
+
+class TeacherSubjectAccess(BaseModel):
+    subject_id: int
+    subject_name: str | None = None
+    ownership: Literal["teaches", "read_only"]
+
+
+class TeacherAttendanceSummary(BaseModel):
+    percent: float | None = None
+    present: int = 0
+    absent: int = 0
+    leave: int = 0
+    total_marked: int = 0
+    date_from: date
+    date_to: date
+
+
+class TeacherStudentDetailRead(TeacherStudentRead):
+    class_teacher_name: str | None = None
+    academic_year_id: int | None = None
+    academic_year_name: str | None = None
+    subjects: list[TeacherSubjectAccess] = Field(default_factory=list)
+    attendance: TeacherAttendanceSummary | None = None
+
+
 class TeacherClassSubjectCreate(BaseModel):
     # staff_id is the stored key; teacher_id is accepted as an alias so existing
     # clients keep working now that the teachers table is gone.

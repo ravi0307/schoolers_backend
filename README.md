@@ -131,6 +131,18 @@ Desktop running out of memory while 15 `pip install` processes run
 concurrently. The root `.dockerignore` also excludes local virtual
 environments and caches from every build context.
 
+### Internal service transport
+
+The gateway forwards `Authorization` headers to internal services, so those
+hops must stay inside a deployment-controlled boundary. In Compose, only the
+gateway publishes a port; every service (including `people_service`) stays on
+the private Compose network. Do not publish service ports in production. If a
+gateway-to-service hop leaves that network — a separate host, a shared or VPN
+segment, or any externally reachable service URL — enable TLS on that hop and
+switch its `SERVICE_HOSTS` entry to `https://...` before forwarding credentials.
+This applies to every service that receives a forwarded token, not only
+`people_service`.
+
 ## What's been verified end-to-end
 
 Using `run_all.sh`'s exact launch pattern, tested live:

@@ -7,6 +7,7 @@ from common.database import get_db
 from common.authz import is_school_admin
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import ForbiddenError, NotFoundError
+from common import teacher_scope
 import repository as repo
 from schemas import (
     SchoolOverview,
@@ -147,9 +148,22 @@ def teacher_dashboard(
 def class_attendance_trend(
     class_id: int,
     db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin", "teacher")),
 ):
-    return repo.class_attendance_trend(db, class_id)
+    """Class trend for the caller's own school only.
+
+    Admins may read any class in their school. Teachers must additionally hold
+    a current responsibility for that class; unknown, foreign and unassigned
+    classes share a uniform 404 where identity must not be disclosed.
+    """
+    if not repo.class_in_school(db, class_id, school_id):
+        raise NotFoundError("Class not found")
+    if not is_school_admin(current_user.role):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        if not teacher_scope.can_monitor_class(db, actor, class_id):
+            raise NotFoundError("Class not found")
+    return repo.class_attendance_trend(db, class_id, school_id=school_id)
 
 
 # The router already carries prefix="/reports", so the path must not repeat it

@@ -1,9 +1,10 @@
 from datetime import date, time
 
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, inspect, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from common import teacher_scope
 from common.models import (
     Attendance, AttendanceSession, AttendanceHistory, AttendanceCorrectionRequest,
     ParentStudent, SchoolClass, Staff, StaffAttendance, Student,
@@ -83,29 +84,53 @@ def student_in_class(db: Session, student_id: int, class_id: int) -> bool:
     ).first() is not None
 
 
+def _staff_school_id(db: Session, staff_id: int) -> int | None:
+    if inspect(db.connection()).has_table(Staff.__tablename__):
+        row = db.query(Staff.school_id).filter(Staff.staff_id == staff_id).first()
+        return row[0] if row else None
+    return None
+
+
 def teacher_teaches_class(db: Session, teacher_id: int, class_id: int) -> bool:
-    """A teacher may mark/call attendance in a class they teach a subject in
-    or that they are the class teacher of."""
-    exists = db.query(TeacherClassSubject).filter(
-        TeacherClassSubject.staff_id == teacher_id,
-        TeacherClassSubject.class_id == class_id,
-    ).first()
-    if exists is not None:
+    """Current subject assignment or class-teacher responsibility only.
+
+    Both grants are active/effective-dated through ``common.teacher_scope``.
+    A legacy class pointer is used only when no explicit responsibility record
+    exists for this teacher/class, so deactivating an assignment really removes
+    access instead of silently restoring the old pointer.
+    """
+    school_class = None
+    if inspect(db.connection()).has_table(SchoolClass.__tablename__):
+        school_class = db.query(SchoolClass).filter(
+            SchoolClass.class_id == class_id
+        ).first()
+        if school_class is None:
+            return False
+        staff_school = _staff_school_id(db, teacher_id)
+        if staff_school is not None and staff_school != school_class.school_id:
+            return False
+
+    if teacher_scope.teaching_assignments(db, teacher_id, class_id=class_id):
         return True
-    return (
-        db.query(SchoolClass.class_id)
-        .filter(SchoolClass.class_id == class_id, SchoolClass.class_teacher_staff_id == teacher_id)
-        .first()
-        is not None
-    )
+    if school_class is not None and teacher_scope.has_class_teacher_responsibility(
+        db, teacher_id, class_id, school_class.school_id
+    ):
+        return True
+    return False
 
 
 def teacher_teaches_student(db: Session, teacher_id: int, student_id: int) -> bool:
-    """A teacher may read attendance once they teach a subject in the
-    student's class or are the class teacher of that class."""
+    """A teacher may read attendance for a student in a class they currently
+    teach or coordinate, in the school that owns both records."""
     student = db.query(Student).filter(Student.student_id == student_id).first()
     if not student:
         return False
+    if inspect(db.connection()).has_table(SchoolClass.__tablename__):
+        school_class = db.query(SchoolClass).filter(
+            SchoolClass.class_id == student.class_id
+        ).first()
+        if school_class is None or school_class.school_id != student.school_id:
+            return False
     return teacher_teaches_class(db, teacher_id, student.class_id)
 
 

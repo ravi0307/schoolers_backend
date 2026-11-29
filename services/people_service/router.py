@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, Query
+from datetime import date as _date
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from common.authz import (
@@ -17,6 +20,7 @@ from schemas import (
     ParentCreate, ParentRead,
     StudentCreate, StudentUpdate, StudentRead,
     StudentsListResponse, StudentsSummary,
+    TeacherStudentListResponse, TeacherStudentDetailRead,
     TeacherClassSubjectCreate,
     PromotionPreview, PromotionCommit, PromotionBatchRead,
     StudentSubjectEnroll, StudentSubjectUpdate, StudentSubjectRead,
@@ -417,6 +421,96 @@ def students_summary(
         except ValueError:
             raise AppError("date must be in YYYY-MM-DD format", status_code=400)
     return repo.students_summary(db, school_id, the_date)
+
+
+def _teacher_date_param(value: str | None, name: str) -> _date | None:
+    if value is None:
+        return None
+    try:
+        return _date.fromisoformat(value)
+    except ValueError:
+        raise AppError(f"{name} must be in YYYY-MM-DD format", status_code=400)
+
+
+@router.get("/teacher/me/students", response_model=TeacherStudentListResponse)
+def teacher_my_students(
+    response: Response,
+    search: str | None = Query(default=None),
+    class_id: int | None = Query(default=None),
+    academic_year_id: int | None = Query(default=None),
+    status: Literal["active", "inactive", "all"] = Query(default="active"),
+    attendance_date: str | None = Query(
+        default=None, description="ISO date (YYYY-MM-DD) used for attendance filters/status"
+    ),
+    attendance_category: Literal["present", "absent", "leave", "not_marked"] | None = Query(default=None),
+    sort_by: Literal["name", "admission_no", "roll_number", "class_name"] = Query(default="name"),
+    sort_dir: Literal["asc", "desc"] = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """The signed-in teacher's student directory.
+
+    Scope comes from the JWT-derived school and staff id. No school, class or
+    teacher id in the query can widen it: classes are the union of current
+    class-teacher and subject-teaching responsibilities, and a requested year
+    additionally requires an active enrollment in one of those classes.
+    """
+    staff_id = teacher_scope.require_teacher_actor(current_user)
+    the_date = _teacher_date_param(attendance_date, "attendance_date")
+    if attendance_category is not None and the_date is None:
+        the_date = _date.today()
+    result = repo.teacher_student_directory(
+        db,
+        school_id,
+        staff_id,
+        search=search,
+        class_id=class_id,
+        academic_year_id=academic_year_id,
+        status=status,
+        attendance_date=the_date,
+        attendance_category=attendance_category,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        page=page,
+        page_size=page_size,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.get("/teacher/me/students/{student_id}", response_model=TeacherStudentDetailRead)
+def teacher_my_student_detail(
+    student_id: int,
+    response: Response,
+    academic_year_id: int | None = Query(default=None),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """One teacher-scoped student profile, with no family or identity data."""
+    staff_id = teacher_scope.require_teacher_actor(current_user)
+    from_date = _teacher_date_param(date_from, "date_from")
+    to_date = _teacher_date_param(date_to, "date_to")
+    if from_date and to_date and from_date > to_date:
+        raise AppError("date_from cannot be after date_to", status_code=400)
+    detail = repo.teacher_student_detail(
+        db,
+        school_id,
+        staff_id,
+        student_id,
+        academic_year_id=academic_year_id,
+        date_from=from_date,
+        date_to=to_date,
+    )
+    if detail is None:
+        raise NotFoundError("Student not found")
+    response.headers["Cache-Control"] = "no-store"
+    return detail
 
 
 @router.post("/students", response_model=StudentRead, status_code=201)

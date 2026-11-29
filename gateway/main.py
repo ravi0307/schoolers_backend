@@ -55,6 +55,9 @@ ROUTE_MAP = {
     "examinations": "academics",
     "sessions": "academics",
     "teachers": "people",
+    # Singular /api/v1/teacher/* routes are JWT-scoped self-service endpoints
+    # (e.g. teacher/me/students) owned by the people service.
+    "teacher": "people",
     "staff": "people",
     "parents": "people",
     "students": "people",
