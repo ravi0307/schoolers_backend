@@ -337,7 +337,10 @@ def get_teacher_day(
         for entry in _teacher_entries_on_date(rows, day_date, is_holiday)
         if entry["is_active_on_date"]
     ]
-    class_ids = {entry["class_id"] for entry in entries}
+    # Academic events are independent of whether a holiday suppresses the
+    # regular lessons. Scope them to every class the teacher is assigned to
+    # on this weekday, not only to classes with an active entry on this date.
+    class_ids = {row["class_id"] for row in rows}
 
     return {
         "school_id": school_id,

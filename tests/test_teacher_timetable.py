@@ -313,6 +313,41 @@ class TeacherTimetableTests(unittest.TestCase):
         self.assertTrue(body["entries"][0]["is_holiday_override"])
         self.assertTrue(body["entries"][0]["is_active_on_date"])
 
+    def test_holiday_events_do_not_depend_on_active_entries(self):
+        wednesday = WEEK_START + timedelta(days=2)
+        self.db.add_all([
+            # A regular Wednesday slot exists, but no holiday override, so the
+            # holiday suppresses every active lesson for class 1.
+            TimetableEntry(
+                entry_id=8, school_id=1, class_id=1, day_of_week="Wed",
+                period_id=1, subject_id=3, staff_id=7,
+            ),
+            Holiday(school_id=1, occasion="Sports Day", holiday_date=wednesday),
+            AcademicEvent(
+                school_id=1, title="Class 1 Assembly", event_type="other",
+                start_date=wednesday, end_date=wednesday,
+                applicable_class_ids=[1],
+            ),
+            AcademicEvent(
+                school_id=1, title="Class 2 Only", event_type="other",
+                start_date=wednesday, end_date=wednesday,
+                applicable_class_ids=[2],
+            ),
+        ])
+        self.db.commit()
+
+        body = self._get(
+            "/api/v1/timetable/teacher/me/day", self.teacher7,
+            day=wednesday.isoformat(),
+        ).json()
+        self.assertTrue(body["is_holiday"])
+        self.assertEqual(body["holiday_name"], "Sports Day")
+        self.assertEqual(body["entries"], [])
+        self.assertEqual(
+            [event["title"] for event in body["academic_events"]],
+            ["Class 1 Assembly"],
+        )
+
     def test_own_feeds_never_accept_a_client_teacher_id(self):
         week_path = "/api/v1/timetable/teacher/me/week"
         day_path = "/api/v1/timetable/teacher/me/day"
