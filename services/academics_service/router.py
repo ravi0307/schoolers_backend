@@ -155,7 +155,9 @@ def update_period(
     payload: PeriodUpdate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("admin", "teacher")),
+    # require_role("admin") also admits Sub-Admin via role_allowed; teachers
+    # are read-only on the timetable (they may view periods, not change them).
+    current_user: CurrentUser = Depends(require_role("admin")),
 ):
     period = repo.update_period(
         db,
