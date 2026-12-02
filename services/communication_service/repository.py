@@ -2,7 +2,7 @@ from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Sequence
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, inspect, or_
 from sqlalchemy.orm import Session
 
 from common.exceptions import NotFoundError, ForbiddenError
@@ -15,6 +15,7 @@ from common.models import (
     AnnouncementAcknowledgement,
     Broadcast,
     BroadcastAttachment,
+    ClassTeacherAssignment,
     GradeLevel,
     GradeScale,
     Holiday,
@@ -245,23 +246,33 @@ def _parent_visible_filter(db: Session, school_id: int, parent_id: int):
 
 def _teacher_visible_filter(db: Session, teacher_id: int):
     """Broadcasts a teacher may see: school-wide, the classes they currently
-    teach, and the transport routes carrying students from those classes."""
-    taught_class_ids = (
-        db.query(TeacherClassSubject.class_id)
-        .filter(
-            TeacherClassSubject.staff_id == teacher_id,
-            TeacherClassSubject.is_active.is_(True),
-        )
-    )
-    scoped_classes = (
-        db.query(SchoolClass.class_id)
-        .filter(
-            or_(
-                SchoolClass.class_id.in_(taught_class_ids),
-                SchoolClass.class_teacher_staff_id == teacher_id,
-            )
-        )
-    )
+    teach, and the transport routes carrying students from those classes.
+    
+    Uses teacher_scope functions which properly check valid_from/valid_to dates
+    and authoritative class-teacher assignments (not legacy pointers).
+    Falls back to legacy class pointer if class_teacher_assignments table doesn't exist.
+    """
+    # Get classes the teacher is currently assigned to teach (with effective dates)
+    taught_class_ids = [
+        row.class_id for row in teacher_scope.teaching_assignments(db, teacher_id)
+    ]
+    
+    # Check if class_teacher_assignments table exists before querying
+    if inspect(db.connection()).has_table(ClassTeacherAssignment.__tablename__):
+        # Use authoritative class-teacher assignments with effective date checks
+        class_teacher_class_ids = [
+            row.class_id for row in teacher_scope.class_teacher_assignments(db, teacher_id)
+        ]
+    else:
+        # Fallback to legacy class pointer when table doesn't exist yet
+        class_teacher_class_ids = [
+            row.class_id for row in db.query(SchoolClass.class_id)
+            .filter(SchoolClass.class_teacher_staff_id == teacher_id)
+            .all()
+        ]
+    
+    scoped_classes = taught_class_ids + class_teacher_class_ids
+    
     scoped_routes = (
         db.query(RouteStudent.route_id)
         .join(Student, Student.student_id == RouteStudent.student_id)
