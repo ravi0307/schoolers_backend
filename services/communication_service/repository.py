@@ -408,6 +408,7 @@ def update_broadcast(
     data: dict,
     current_user: CurrentUser,
 ) -> Broadcast:
+    # Lock the row to prevent concurrent publish/delete race conditions
     broadcast = (
         db.query(Broadcast)
         .filter(
@@ -415,6 +416,7 @@ def update_broadcast(
             Broadcast.school_id == school_id,
             Broadcast.is_active.is_(True),
         )
+        .with_for_update()
         .first()
     )
     if not broadcast:
@@ -462,6 +464,7 @@ def delete_broadcast(
     db: Session, school_id: int, broadcast_id: int, current_user: CurrentUser
 ) -> Broadcast:
     """Soft-delete a broadcast after checking tenant and authorship."""
+    # Lock the row to prevent concurrent publish/delete race conditions
     broadcast = (
         db.query(Broadcast)
         .filter(
@@ -469,6 +472,7 @@ def delete_broadcast(
             Broadcast.school_id == school_id,
             Broadcast.is_active.is_(True),
         )
+        .with_for_update()
         .first()
     )
     if not broadcast:
