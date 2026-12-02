@@ -544,3 +544,19 @@ class RouteStudentAssignGuardTests(unittest.TestCase):
         schemas = (ROOT / "services" / "transport_service" / "schemas.py").read_text(encoding="utf-8")
         for field in ("photo_url", "parent_name", "class_name", "pickup_stop_name", "drop_stop_name"):
             self.assertIn(field, schemas)
+
+class RouteJourneyMigrationTests(unittest.TestCase):
+    """Standalone deployments apply the feature migrations, not db-migrations.sql.
+
+    Every route_stops column the transport repository reads has to exist after
+    ``db-migration-route-journey.sql`` runs; a missing one turns /routes/mine
+    into a 500 instead of a schema error at boot.
+    """
+
+    def test_journey_migration_retires_stops_idempotently(self):
+        sql = (ROOT / "db-migration-route-journey.sql").read_text(encoding="utf-8")
+        self.assertRegex(
+            sql,
+            r"ALTER TABLE IF EXISTS schoolers\.route_stops\s+"
+            r"ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;",
+        )
