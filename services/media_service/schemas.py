@@ -127,6 +127,11 @@ class ParentActivityPage(BaseModel):
     page: int
     page_size: int
     total_pages: int
+    # Totals across every activity for the child, not just the current page.
+    # The child banner uses these so it never under-reports on page 2+.
+    album_count: int = 0
+    photo_count: int = 0
+    video_count: int = 0
 
 
 class GalleryReportCreate(BaseModel):

@@ -341,6 +341,7 @@ def _listing_dict(
     favourite_ids: set[int] | None = None,
     school_name: str | None = None,
     images: list[dict] | None = None,
+    request_count: int = 0,
 ) -> dict:
     is_favourite = (
         listing.listing_id in favourite_ids
@@ -376,6 +377,7 @@ def _listing_dict(
         "status": listing.status or "active",
         "expires_at": _iso(listing.expires_at),
         "views": listing.views or 0,
+        "request_count": request_count,
         "created_at": _iso(listing.created_at),
         "updated_at": _iso(listing.modified_at),
         "school_name": school_name if school_name is not None else _school_name(db, school_id),
@@ -1021,8 +1023,33 @@ def my_listings(
     page_size = min(PAGE_SIZE_CAP, max(1, page_size))
     rows = query.order_by(BarterListing.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
     school_name = _school_name(db, school_id)
+    listing_ids = [row.listing_id for row in rows]
+    request_counts = (
+        dict(
+            db.query(BarterRequest.listing_id, func.count(BarterRequest.request_id))
+            .filter(
+                BarterRequest.school_id == school_id,
+                BarterRequest.listing_id.in_(listing_ids),
+            )
+            .group_by(BarterRequest.listing_id)
+            .all()
+        )
+        if listing_ids
+        else {}
+    )
     return {
-        "items": [_listing_dict(db, school_id, row, current_user.user_id, parent.name, school_name=school_name) for row in rows],
+        "items": [
+            _listing_dict(
+                db,
+                school_id,
+                row,
+                current_user.user_id,
+                parent.name,
+                school_name=school_name,
+                request_count=request_counts.get(row.listing_id, 0),
+            )
+            for row in rows
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,

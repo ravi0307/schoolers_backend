@@ -311,6 +311,7 @@ class BarterRead(_DictModel):
     status: str = "active"
     expires_at: datetime | None = None
     views: int = 0
+    request_count: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
     school_name: str | None = None

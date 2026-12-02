@@ -575,6 +575,7 @@ def list_parent_albums(
     academic_year_id: int | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    has_event: bool | None = None,
     sort: str = "newest",
     page: int = 1,
     page_size: int = 12,
@@ -602,6 +603,10 @@ def list_parent_albums(
         query = query.filter(GalleryAlbum.event_date >= date_from)
     if date_to:
         query = query.filter(GalleryAlbum.event_date <= date_to)
+    if has_event is True:
+        query = query.filter(GalleryAlbum.event_date.isnot(None))
+    elif has_event is False:
+        query = query.filter(GalleryAlbum.event_date.is_(None))
 
     total = query.count()
     published = func.coalesce(GalleryAlbum.published_at, GalleryAlbum.created_at)
@@ -707,6 +712,19 @@ def list_parent_categories(db: Session, school_id: int) -> list[dict]:
 
 def list_parent_activities(db: Session, school_id: int, student_id: int, page: int, page_size: int) -> dict:
     result = list_parent_media(db, school_id, child_id=student_id, page=page, page_size=page_size)
+    # The child banner reports the child's full footprint. Deriving it from the
+    # current page would shrink the totals as the parent pages through.
+    totals = (
+        _visible_media_query(db, school_id)
+        .with_entities(
+            func.sum(case((Media.media_kind == "image", 1), else_=0)).label("photos"),
+            func.sum(case((Media.media_kind == "video", 1), else_=0)).label("videos"),
+            func.count(func.distinct(Media.album_id)).label("albums"),
+        )
+        .join(GalleryMediaStudent, GalleryMediaStudent.media_id == Media.media_id)
+        .filter(GalleryMediaStudent.student_id == student_id)
+        .one()
+    )
     items = []
     for view in result["items"]:
         album = None
@@ -736,7 +754,13 @@ def list_parent_activities(db: Session, school_id: int, student_id: int, page: i
                 "event_date": view.get("event_date"),
             }
         )
-    return {**result, "items": items}
+    return {
+        **result,
+        "items": items,
+        "album_count": int(totals.albums or 0),
+        "photo_count": int(totals.photos or 0),
+        "video_count": int(totals.videos or 0),
+    }
 
 
 def _active_gallery_report(db: Session, school_id: int, media_id: int, user_id: int):
