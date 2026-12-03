@@ -250,7 +250,7 @@ def _teacher_visible_filter(db: Session, teacher_id: int):
     
     Uses teacher_scope functions which properly check valid_from/valid_to dates
     and authoritative class-teacher assignments (not legacy pointers).
-    Falls back to legacy class pointer if class_teacher_assignments table doesn't exist.
+    Falls back to legacy class pointer only when no explicit assignment exists.
     """
     # Get classes the teacher is currently assigned to teach (with effective dates)
     taught_class_ids = [
@@ -263,6 +263,19 @@ def _teacher_visible_filter(db: Session, teacher_id: int):
         class_teacher_class_ids = [
             row.class_id for row in teacher_scope.class_teacher_assignments(db, teacher_id)
         ]
+        # Also include legacy classes that have NO explicit assignments at all
+        # A superseded legacy pointer must not authorize a former teacher
+        legacy_query = (
+            db.query(SchoolClass.class_id)
+            .filter(
+                SchoolClass.class_teacher_staff_id == teacher_id,
+                ~SchoolClass.class_id.in_(
+                    db.query(ClassTeacherAssignment.class_id)
+                    .filter(ClassTeacherAssignment.school_id == SchoolClass.school_id)
+                ),
+            )
+        )
+        class_teacher_class_ids.extend(row.class_id for row in legacy_query.all())
     else:
         # Fallback to legacy class pointer when table doesn't exist yet
         class_teacher_class_ids = [
