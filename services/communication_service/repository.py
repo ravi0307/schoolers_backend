@@ -2,18 +2,20 @@ from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Sequence
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, inspect, or_
 from sqlalchemy.orm import Session
 
 from common.exceptions import NotFoundError, ForbiddenError
 from common.dependencies import CurrentUser
 from common.authz import is_school_admin
+from common import teacher_scope
 from common.models import (
     AcademicEvent,
     AcademicYear,
     AnnouncementAcknowledgement,
     Broadcast,
     BroadcastAttachment,
+    ClassTeacherAssignment,
     GradeLevel,
     GradeScale,
     Holiday,
@@ -244,23 +246,46 @@ def _parent_visible_filter(db: Session, school_id: int, parent_id: int):
 
 def _teacher_visible_filter(db: Session, teacher_id: int):
     """Broadcasts a teacher may see: school-wide, the classes they currently
-    teach, and the transport routes carrying students from those classes."""
-    taught_class_ids = (
-        db.query(TeacherClassSubject.class_id)
-        .filter(
-            TeacherClassSubject.staff_id == teacher_id,
-            TeacherClassSubject.is_active.is_(True),
-        )
-    )
-    scoped_classes = (
-        db.query(SchoolClass.class_id)
-        .filter(
-            or_(
-                SchoolClass.class_id.in_(taught_class_ids),
+    teach, and the transport routes carrying students from those classes.
+    
+    Uses teacher_scope functions which properly check valid_from/valid_to dates
+    and authoritative class-teacher assignments (not legacy pointers).
+    Falls back to legacy class pointer only when no explicit assignment exists.
+    """
+    # Get classes the teacher is currently assigned to teach (with effective dates)
+    taught_class_ids = [
+        row.class_id for row in teacher_scope.teaching_assignments(db, teacher_id)
+    ]
+    
+    # Check if class_teacher_assignments table exists before querying
+    if inspect(db.connection()).has_table(ClassTeacherAssignment.__tablename__):
+        # Use authoritative class-teacher assignments with effective date checks
+        class_teacher_class_ids = [
+            row.class_id for row in teacher_scope.class_teacher_assignments(db, teacher_id)
+        ]
+        # Also include legacy classes that have NO explicit assignments at all
+        # A superseded legacy pointer must not authorize a former teacher
+        legacy_query = (
+            db.query(SchoolClass.class_id)
+            .filter(
                 SchoolClass.class_teacher_staff_id == teacher_id,
+                ~SchoolClass.class_id.in_(
+                    db.query(ClassTeacherAssignment.class_id)
+                    .filter(ClassTeacherAssignment.school_id == SchoolClass.school_id)
+                ),
             )
         )
-    )
+        class_teacher_class_ids.extend(row.class_id for row in legacy_query.all())
+    else:
+        # Fallback to legacy class pointer when table doesn't exist yet
+        class_teacher_class_ids = [
+            row.class_id for row in db.query(SchoolClass.class_id)
+            .filter(SchoolClass.class_teacher_staff_id == teacher_id)
+            .all()
+        ]
+    
+    scoped_classes = taught_class_ids + class_teacher_class_ids
+    
     scoped_routes = (
         db.query(RouteStudent.route_id)
         .join(Student, Student.student_id == RouteStudent.student_id)
@@ -363,6 +388,43 @@ def list_broadcasts(
     return q.order_by(Broadcast.created_at.desc()).all()
 
 
+def add_broadcast_attachment_views(
+    db: Session, broadcasts: list[Broadcast], current_user: CurrentUser
+) -> list[Broadcast]:
+    """Attach authorized download URLs to broadcast response rows in one query."""
+    if not broadcasts:
+        return broadcasts
+    ids = [row.broadcast_id for row in broadcasts]
+    attachments = (
+        db.query(BroadcastAttachment)
+        .filter(
+            BroadcastAttachment.broadcast_id.in_(ids),
+            BroadcastAttachment.is_active.is_(True),
+        )
+        .order_by(BroadcastAttachment.attachment_id)
+        .all()
+    )
+    by_broadcast: dict[int, list[dict]] = {broadcast_id: [] for broadcast_id in ids}
+    for item in attachments:
+        if current_user.role == "pilot":
+            continue
+        download_url = (
+            f"/api/v1/parent/announcements/{item.broadcast_id}/attachments/{item.attachment_id}"
+            if current_user.role == "parent"
+            else f"/api/v1/broadcasts/{item.broadcast_id}/attachments/{item.attachment_id}"
+        )
+        by_broadcast[item.broadcast_id].append({
+            "attachment_id": item.attachment_id,
+            "original_name": item.original_name,
+            "content_type": item.content_type,
+            "size_bytes": item.size_bytes,
+            "download_url": download_url,
+        })
+    for row in broadcasts:
+        row.attachments = by_broadcast[row.broadcast_id]
+    return broadcasts
+
+
 def update_broadcast(
     db: Session,
     school_id: int,
@@ -370,6 +432,7 @@ def update_broadcast(
     data: dict,
     current_user: CurrentUser,
 ) -> Broadcast:
+    # Lock the row to prevent concurrent publish/delete race conditions
     broadcast = (
         db.query(Broadcast)
         .filter(
@@ -377,6 +440,7 @@ def update_broadcast(
             Broadcast.school_id == school_id,
             Broadcast.is_active.is_(True),
         )
+        .with_for_update()
         .first()
     )
     if not broadcast:
@@ -387,6 +451,8 @@ def update_broadcast(
     # the same derived label.
     if not is_school_admin(current_user.role) and broadcast.sender_user_id != current_user.user_id:
         raise ForbiddenError("You can only edit broadcasts you posted")
+    if current_user.role == "teacher":
+        _require_teacher_draft_access(db, school_id, broadcast, current_user)
 
     payload = {key: value for key, value in data.items() if value is not None}
     _validate_targets(db, school_id, payload)
@@ -422,6 +488,7 @@ def delete_broadcast(
     db: Session, school_id: int, broadcast_id: int, current_user: CurrentUser
 ) -> Broadcast:
     """Soft-delete a broadcast after checking tenant and authorship."""
+    # Lock the row to prevent concurrent publish/delete race conditions
     broadcast = (
         db.query(Broadcast)
         .filter(
@@ -429,16 +496,41 @@ def delete_broadcast(
             Broadcast.school_id == school_id,
             Broadcast.is_active.is_(True),
         )
+        .with_for_update()
         .first()
     )
     if not broadcast:
         raise NotFoundError("Broadcast not found")
     if not is_school_admin(current_user.role) and broadcast.sender_user_id != current_user.user_id:
         raise ForbiddenError("You can only delete broadcasts you posted")
+    if current_user.role == "teacher":
+        _require_teacher_draft_access(db, school_id, broadcast, current_user)
     broadcast.is_active = False
     db.commit()
     db.refresh(broadcast)
     return broadcast
+
+
+def _require_teacher_draft_access(
+    db: Session, school_id: int, broadcast: Broadcast, current_user: CurrentUser
+) -> None:
+    """Teachers may manage only their own drafts and only while the audience
+    remains within their current responsibilities and grants.
+    """
+    if broadcast.publication_status != "draft":
+        raise ForbiddenError("Teachers can only manage their own draft broadcasts")
+    actor = teacher_scope.require_teacher_actor(current_user)
+    if broadcast.scope == "school":
+        allowed = teacher_scope.has_permission(db, actor, school_id, "school_broadcast")
+    elif broadcast.scope == "class":
+        _validate_targets(db, school_id, {"class_id": broadcast.class_id})
+        allowed = teacher_scope.can_monitor_class(
+            db, actor, broadcast.class_id, school_id=school_id
+        )
+    else:
+        allowed = False
+    if not allowed:
+        raise ForbiddenError("You no longer have permission for this broadcast audience")
 
 
 # ---------------------------------------------------------------------------
@@ -860,13 +952,19 @@ def add_broadcast_attachment(
 ) -> BroadcastAttachment:
     broadcast = (
         db.query(Broadcast)
-        .filter(Broadcast.broadcast_id == broadcast_id, Broadcast.school_id == school_id)
+        .filter(
+            Broadcast.broadcast_id == broadcast_id,
+            Broadcast.school_id == school_id,
+            Broadcast.is_active.is_(True),
+        )
         .first()
     )
     if not broadcast:
         raise NotFoundError("Broadcast not found")
     if not is_school_admin(current_user.role) and broadcast.sender_user_id != current_user.user_id:
         raise ForbiddenError("You can only attach files to broadcasts you posted")
+    if current_user.role == "teacher":
+        _require_teacher_draft_access(db, school_id, broadcast, current_user)
     try:
         storage_key = save_document(file_bytes, content_type, school_id, school_name, file_name)
     except ValueError as exc:
@@ -884,6 +982,45 @@ def add_broadcast_attachment(
     db.commit()
     db.refresh(attachment)
     return attachment
+
+
+def broadcast_attachment_path(
+    db: Session, school_id: int, broadcast_id: int, attachment_id: int,
+    current_user: CurrentUser,
+):
+    if current_user.role == "teacher":
+        actor = teacher_scope.require_teacher_actor(current_user)
+        visible = _teacher_visible_filter(db, actor)
+    else:
+        visible = True
+    broadcast = (
+        db.query(Broadcast)
+        .filter(
+            Broadcast.broadcast_id == broadcast_id,
+            Broadcast.school_id == school_id,
+            Broadcast.is_active.is_(True),
+            visible,
+        )
+        .first()
+    )
+    if not broadcast:
+        raise NotFoundError("Broadcast not found")
+    attachment = (
+        db.query(BroadcastAttachment)
+        .filter(
+            BroadcastAttachment.attachment_id == attachment_id,
+            BroadcastAttachment.broadcast_id == broadcast_id,
+            BroadcastAttachment.school_id == school_id,
+            BroadcastAttachment.is_active.is_(True),
+        )
+        .first()
+    )
+    if not attachment:
+        raise NotFoundError("Attachment not found")
+    school = db.query(School).filter(School.school_id == school_id).first()
+    if not school:
+        raise NotFoundError("School not found")
+    return resolve_upload_path(attachment.storage_key, school_id, school.name, "documents"), attachment.original_name
 
 
 def parent_attachment_path(

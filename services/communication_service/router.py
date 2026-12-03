@@ -64,7 +64,7 @@ def create_broadcast(
         ):
             raise ForbiddenError("You need school broadcast permission for this audience")
         if payload.scope == "class" and not teacher_scope.can_monitor_class(
-            db, actor, payload.class_id
+            db, actor, payload.class_id, school_id=school_id
         ):
             raise ForbiddenError("You can only broadcast to classes you're assigned to")
     role_name, sender_name = repo.resolve_sender_identity(db, current_user)
@@ -88,7 +88,8 @@ def list_broadcasts(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin", "pilot", "staff")),
 ):
-    return repo.list_broadcasts(db, school_id, current_user, scope, class_id, route_id)
+    rows = repo.list_broadcasts(db, school_id, current_user, scope, class_id, route_id)
+    return repo.add_broadcast_attachment_views(db, rows, current_user)
 
 
 @router.patch("/broadcasts/{broadcast_id}", response_model=BroadcastRead)
@@ -97,14 +98,11 @@ def update_broadcast(
     payload: BroadcastUpdate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("admin", "staff")),
+    current_user: CurrentUser = Depends(require_role("admin", "staff", "teacher")),
     background_tasks: BackgroundTasks = None,
 ):
-    # An admin may edit any broadcast in their school, including a colleague's.
-    # Staff may edit only the ones they posted; the repository enforces that by
-    # comparing the row's recorded author against the signed-in user. Teachers
-    # and pilots stay out either way -- they cannot rewrite a message, including
-    # their own.
+    # Teachers may update their own drafts only. The repository enforces
+    # authorship, draft state, and current audience authorization.
     data = payload.model_dump(exclude_unset=True)
     broadcast = repo.update_broadcast(db, school_id, broadcast_id, data, current_user)
     created = repo.notify_announcement_updated(db, broadcast)
@@ -119,7 +117,7 @@ def delete_broadcast(
     broadcast_id: int,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("admin", "staff")),
+    current_user: CurrentUser = Depends(require_role("admin", "staff", "teacher")),
 ):
     repo.delete_broadcast(db, school_id, broadcast_id, current_user)
     return Response(status_code=204)
@@ -135,7 +133,7 @@ def upload_broadcast_attachment(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("admin", "subadmin", "staff")),
+    current_user: CurrentUser = Depends(require_role("admin", "subadmin", "staff", "teacher")),
 ):
     school = db.query(School).filter(School.school_id == school_id).first()
     if not school:
@@ -156,10 +154,25 @@ def upload_broadcast_attachment(
         "original_name": attachment.original_name,
         "content_type": attachment.content_type,
         "size_bytes": attachment.size_bytes,
-        "download_url": (
-            f"/api/v1/parent/announcements/{broadcast_id}/attachments/{attachment.attachment_id}"
-        ),
+        "download_url": f"/api/v1/broadcasts/{broadcast_id}/attachments/{attachment.attachment_id}",
     }
+
+
+@router.get(
+    "/broadcasts/{broadcast_id}/attachments/{attachment_id}",
+    response_class=FileResponse,
+)
+def broadcast_attachment(
+    broadcast_id: int,
+    attachment_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "subadmin", "staff")),
+):
+    path, filename = repo.broadcast_attachment_path(
+        db, school_id, broadcast_id, attachment_id, current_user
+    )
+    return FileResponse(path, filename=filename, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------------------

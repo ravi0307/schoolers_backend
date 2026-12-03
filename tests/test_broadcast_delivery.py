@@ -7,6 +7,7 @@ broadcast and which roles can *see* which broadcasts after one is sent.
 """
 import unittest
 from datetime import datetime
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -353,6 +354,7 @@ class BroadcastAuthorshipTests(unittest.TestCase):
             Staff(staff_id=3, school_id=1, name="T. Eacher", role="Teacher",
                   person_type="teacher", role_title="Teacher", phone="000")
         )
+        self.db.add(SchoolClass(class_id=1, school_id=1, name="Class 1"))
         self.db.commit()
 
     def tearDown(self):
@@ -463,6 +465,58 @@ class BroadcastAuthorshipTests(unittest.TestCase):
         staff = CurrentUser(user_id=322, role="staff", school_id=1, linked_person_id=2)
         with self.assertRaises(ForbiddenError):
             self._update(row, staff)
+
+    def _create_draft(self, sender_user_id=322, scope="class"):
+        return repo.create_broadcast(
+            self.db,
+            school_id=1,
+            data={
+                "scope": scope,
+                "class_id": 1 if scope == "class" else None,
+                "role_name": "Teacher",
+                "sender_name": "T. Eacher",
+                "message": "Draft notice",
+                "publication_status": "draft",
+                "created_at": self.CREATED_AT,
+            },
+            sender_user_id=sender_user_id,
+        )
+
+    @patch("services.communication_service.repository.teacher_scope.can_monitor_class", return_value=True)
+    def test_teacher_may_edit_and_publish_own_draft(self, _can_monitor_class):
+        row = self._create_draft()
+        teacher = CurrentUser(user_id=322, role="teacher", school_id=1, linked_person_id=2)
+        updated = repo.update_broadcast(
+            self.db, 1, row.broadcast_id,
+            {"message": "Ready to send", "publication_status": "published"}, teacher,
+        )
+        self.assertEqual(updated.publication_status, "published")
+        self.assertEqual(updated.message, "Ready to send")
+
+    def test_teacher_cannot_edit_published_broadcast(self):
+        row = self._create(322, "Already published")
+        teacher = CurrentUser(user_id=322, role="teacher", school_id=1, linked_person_id=2)
+        with self.assertRaises(ForbiddenError):
+            repo.update_broadcast(self.db, 1, row.broadcast_id, {"message": "Changed"}, teacher)
+
+    @patch("services.communication_service.repository.teacher_scope.can_monitor_class", return_value=True)
+    def test_teacher_may_delete_own_draft(self, _can_monitor_class):
+        row = self._create_draft()
+        teacher = CurrentUser(user_id=322, role="teacher", school_id=1, linked_person_id=2)
+        self.assertFalse(repo.delete_broadcast(self.db, 1, row.broadcast_id, teacher).is_active)
+
+    def test_teacher_cannot_delete_published_broadcast(self):
+        row = self._create(322, "Published")
+        teacher = CurrentUser(user_id=322, role="teacher", school_id=1, linked_person_id=2)
+        with self.assertRaises(ForbiddenError):
+            repo.delete_broadcast(self.db, 1, row.broadcast_id, teacher)
+
+    @patch("services.communication_service.repository.teacher_scope.has_permission", return_value=False)
+    def test_teacher_cannot_manage_school_draft_without_permission(self, _has_permission):
+        row = self._create_draft(scope="school")
+        teacher = CurrentUser(user_id=322, role="teacher", school_id=1, linked_person_id=2)
+        with self.assertRaises(ForbiddenError):
+            repo.update_broadcast(self.db, 1, row.broadcast_id, {"message": "Changed"}, teacher)
 
 
     def _delete(self, row, user):
