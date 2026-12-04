@@ -13,10 +13,112 @@ from common.authz import is_school_admin
 from common.database import get_db
 from common.dependencies import CurrentUser, require_role, require_school_scope
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import AcademicYear, LearningResource, School, SchoolClass, Subject
+from common.models import (
+    AcademicYear,
+    LearningResource,
+    School,
+    SchoolClass,
+    Staff,
+    Subject,
+    User,
+)
 from common import teacher_scope
 
 router = APIRouter(prefix="/resources", tags=["learning-resources"])
+
+
+class ResourcePayload(dict):
+    """JSON payload that also supports attribute access.
+
+    FastAPI serializes this exactly like a plain dict, while existing
+    handler-level tests and callers can keep reading ``resource.resource_id``
+    the way they did when the handler returned the ORM row itself.
+    """
+
+    def __getattr__(self, name: str):
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+def _resource_payload(db: Session, resource: LearningResource) -> ResourcePayload:
+    """Serialize a resource with the display names the portal renders.
+
+    The table columns only carry foreign keys, so a client that shows "Grade 7"
+    or "Mathematics" had to invent or omit them. Resolve them here, once, while
+    keeping every original column in the payload for backward compatibility.
+    """
+    payload = ResourcePayload({column.name: getattr(resource, column.name) for column in LearningResource.__table__.columns})
+    payload["class_name"] = (
+        db.query(SchoolClass.name)
+        .filter(SchoolClass.class_id == resource.class_id, SchoolClass.school_id == resource.school_id)
+        .scalar()
+        if resource.class_id is not None
+        else None
+    )
+    payload["subject_name"] = (
+        db.query(Subject.name)
+        .filter(Subject.subject_id == resource.subject_id, Subject.school_id == resource.school_id)
+        .scalar()
+        if resource.subject_id is not None
+        else None
+    )
+    payload["academic_year_name"] = (
+        db.query(AcademicYear.name)
+        .filter(AcademicYear.year_id == resource.academic_year_id, AcademicYear.school_id == resource.school_id)
+        .scalar()
+        if resource.academic_year_id is not None
+        else None
+    )
+    payload["uploader_name"] = _uploader_name(db, resource.uploader_user_id)
+    payload["section"] = None
+    payload["updated_at"] = resource.modified_at
+    return payload
+
+
+def _uploader_name(db: Session, user_id: int | None) -> str | None:
+    if user_id is None:
+        return None
+    user = db.query(User.user_id, User.username, User.linked_person_id).filter(User.user_id == user_id).first()
+    if not user:
+        return None
+    if user.linked_person_id:
+        staff_name = db.query(Staff.name).filter(Staff.staff_id == user.linked_person_id).scalar()
+        if staff_name:
+            return staff_name
+    return user.username
+
+
+def _resource_payloads(db: Session, rows: list[LearningResource]) -> list[dict]:
+    """Batch variant of ``_resource_payload`` that avoids one query per row."""
+    class_ids = {row.class_id for row in rows if row.class_id is not None}
+    subject_ids = {row.subject_id for row in rows if row.subject_id is not None}
+    year_ids = {row.academic_year_id for row in rows if row.academic_year_id is not None}
+    uploader_ids = {row.uploader_user_id for row in rows if row.uploader_user_id is not None}
+
+    class_names = dict(db.query(SchoolClass.class_id, SchoolClass.name).filter(SchoolClass.class_id.in_(class_ids)).all()) if class_ids else {}
+    subject_names = dict(db.query(Subject.subject_id, Subject.name).filter(Subject.subject_id.in_(subject_ids)).all()) if subject_ids else {}
+    year_names = dict(db.query(AcademicYear.year_id, AcademicYear.name).filter(AcademicYear.year_id.in_(year_ids)).all()) if year_ids else {}
+    users = db.query(User.user_id, User.username, User.linked_person_id).filter(User.user_id.in_(uploader_ids)).all() if uploader_ids else []
+    staff_ids = {user.linked_person_id for user in users if user.linked_person_id is not None}
+    staff_names = dict(db.query(Staff.staff_id, Staff.name).filter(Staff.staff_id.in_(staff_ids)).all()) if staff_ids else {}
+    uploader_names = {
+        user.user_id: staff_names.get(user.linked_person_id) or user.username
+        for user in users
+    }
+
+    payloads = []
+    for row in rows:
+        payload = ResourcePayload({column.name: getattr(row, column.name) for column in LearningResource.__table__.columns})
+        payload["class_name"] = class_names.get(row.class_id)
+        payload["subject_name"] = subject_names.get(row.subject_id)
+        payload["academic_year_name"] = year_names.get(row.academic_year_id)
+        payload["uploader_name"] = uploader_names.get(row.uploader_user_id)
+        payload["section"] = None
+        payload["updated_at"] = row.modified_at
+        payloads.append(payload)
+    return payloads
 
 
 class ResourceUpdate(BaseModel):
@@ -56,9 +158,11 @@ def list_resources(
     class_id: int | None = None,
     subject_id: int | None = None,
     academic_year_id: int | None = None,
+    visibility: str | None = Query(default=None, pattern="^(class|private)$"),
     uploaded_from: datetime | None = None,
     uploaded_to: datetime | None = None,
     mine: bool = False,
+    sort: str = Query(default="recent", pattern="^(recent|oldest|title|size)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -80,6 +184,8 @@ def list_resources(
         query = query.filter(LearningResource.subject_id == subject_id)
     if academic_year_id is not None:
         query = query.filter(LearningResource.academic_year_id == academic_year_id)
+    if visibility is not None:
+        query = query.filter(LearningResource.visibility == visibility)
     if uploaded_from is not None:
         query = query.filter(LearningResource.created_at >= uploaded_from)
     if uploaded_to is not None:
@@ -90,8 +196,14 @@ def list_resources(
         pattern = f"%{q.strip()}%"
         query = query.filter((LearningResource.title.ilike(pattern)) | (LearningResource.description.ilike(pattern)))
     total = query.count()
-    rows = query.order_by(LearningResource.created_at.desc(), LearningResource.resource_id.desc()).offset((page - 1) * page_size).limit(page_size).all()
-    return {"items": rows, "total": total, "page": page, "page_size": page_size, "total_pages": (total + page_size - 1) // page_size}
+    order_by = {
+        "recent": (LearningResource.created_at.desc(), LearningResource.resource_id.desc()),
+        "oldest": (LearningResource.created_at.asc(), LearningResource.resource_id.asc()),
+        "title": (LearningResource.title.asc(), LearningResource.resource_id.asc()),
+        "size": (LearningResource.file_size.desc(), LearningResource.resource_id.desc()),
+    }[sort]
+    rows = query.order_by(*order_by).offset((page - 1) * page_size).limit(page_size).all()
+    return {"items": _resource_payloads(db, rows), "total": total, "page": page, "page_size": page_size, "total_pages": (total + page_size - 1) // page_size}
 
 
 @router.post("", status_code=201)
@@ -152,7 +264,7 @@ async def upload_resource(
     # A post-commit refresh failure must not delete the file for a row that
     # has already committed successfully.
     db.refresh(resource)
-    return resource
+    return _resource_payload(db, resource)
 
 
 def _validate_resource_bytes(data: bytes, content_type: str) -> None:
@@ -182,7 +294,7 @@ def resource_details(resource_id: int, db: Session = Depends(get_db), school_id:
         raise NotFoundError("Resource not found")
     if not _can_access(db, user, resource):
         raise ForbiddenError("You cannot access this resource")
-    return resource
+    return _resource_payload(db, resource)
 
 
 @router.patch("/{resource_id}")
@@ -205,7 +317,7 @@ def update_resource(resource_id: int, payload: ResourceUpdate, db: Session = Dep
     resource.modified_by = user.user_id
     db.commit()
     db.refresh(resource)
-    return resource
+    return _resource_payload(db, resource)
 
 
 @router.delete("/{resource_id}", status_code=204)
