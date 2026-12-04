@@ -242,6 +242,49 @@ def resolve_upload_path(
     raise FileNotFoundError(filename)
 
 
+def resolve_document_path(filename: str, school_id: int, school_name: str | None = None) -> Path:
+    """Find a school's document across directories left by school renames.
+
+    This read-only lookup is constrained to the school's numeric directory
+    prefix and its ``documents`` category. It intentionally avoids
+    ``get_category_dir`` because that helper creates missing directories.
+    """
+    if ".." in Path(filename).parts or "/" in filename or "\\" in filename:
+        raise FileNotFoundError(filename)
+    if settings.UPLOAD_BACKEND != "local":
+        raise NotImplementedError(
+            f"Upload backend '{settings.UPLOAD_BACKEND}' is not configured"
+        )
+    root = Path(settings.UPLOAD_LOCAL_PATH)
+    try:
+        root_resolved = root.resolve()
+        directories = list(root.iterdir())
+    except OSError:
+        raise FileNotFoundError(filename) from None
+
+    prefix = f"{school_id}-"
+    candidates = []
+    current_slug = _slugify(school_name) if school_name is not None else None
+    if current_slug:
+        candidates.append(root / f"{prefix}{current_slug}")
+    candidates.extend(
+        directory for directory in directories
+        if directory.name.startswith(prefix)
+        and re.fullmatch(r"[0-9]+-[a-z0-9-]+", directory.name)
+    )
+    for school_dir in dict.fromkeys(candidates):
+        document_dir = school_dir / CATEGORY_DOCUMENTS
+        try:
+            if not document_dir.resolve().is_relative_to(root_resolved):
+                continue
+        except OSError:
+            continue
+        candidate = document_dir / filename
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(filename)
+
+
 def delete_stored_media(file_url: str | None, school_id: int | None = None, school_name: str | None = None, category: str | None = None) -> bool:
     """Remove the file behind a gallery row that no longer references it.
 
@@ -281,12 +324,15 @@ def media_type_for_filename(filename: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def _media_signature(media_id: int, school_id: int, expires_at: int) -> str:
-    payload = f"{media_id}:{school_id}:{expires_at}".encode("utf-8")
+def _media_signature(media_id: int, school_id: int, expires_at: int, audience: str | None = None) -> str:
+    payload_text = f"{media_id}:{school_id}:{expires_at}"
+    if audience is not None:
+        payload_text += f":{audience}"
+    payload = payload_text.encode("utf-8")
     return hmac.new(settings.JWT_SECRET_KEY.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
 
-def signed_media_url(media_id: int, school_id: int, file_url: str | None, expires_in: int = 3600) -> str | None:
+def signed_media_url(media_id: int, school_id: int, file_url: str | None, expires_in: int = 3600, audience: str | None = None) -> str | None:
     """Turn an internal API path into a short-lived, per-media signed URL.
 
     Storage paths and bucket names are never returned; the browser only sees
@@ -298,11 +344,12 @@ def signed_media_url(media_id: int, school_id: int, file_url: str | None, expire
     separator = "&" if "?" in file_url else "?"
     return (
         f"{file_url}{separator}expires={expires_at}"
-        f"&token={_media_signature(media_id, school_id, expires_at)}"
+        f"&token={_media_signature(media_id, school_id, expires_at, audience)}"
+        f"{f'&audience={audience}' if audience is not None else ''}"
     )
 
 
-def verify_media_signature(token: str, expires: str, media_id: int, school_id: int) -> bool:
+def verify_media_signature(token: str, expires: str, media_id: int, school_id: int, audience: str | None = None) -> bool:
     if (
         not isinstance(token, str)
         or not token.isascii()
@@ -316,7 +363,7 @@ def verify_media_signature(token: str, expires: str, media_id: int, school_id: i
     expires_at = int(expires)
     if expires_at < int(time.time()):
         return False
-    expected = _media_signature(media_id, school_id, expires_at)
+    expected = _media_signature(media_id, school_id, expires_at, audience)
     return hmac.compare_digest(token, expected)
 
 

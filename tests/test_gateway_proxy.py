@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from gateway.main import ROUTE_MAP  # noqa: E402
+from gateway.main import ROUTE_MAP, upstream_path  # noqa: E402
 from gateway.proxy_headers import (  # noqa: E402
     HOP_BY_HOP_HEADERS,
     RESPONSE_STRIP_HEADERS,
@@ -91,6 +91,10 @@ class GatewayRouteMapTests(unittest.TestCase):
 
     def test_singular_teacher_segment_routes_to_people(self):
         self.assertEqual(ROUTE_MAP.get("teacher"), "people")
+
+    def test_resources_routes_are_mounted_below_media_service_prefix(self):
+        self.assertEqual(upstream_path("resources", "resources"), "media/resources")
+        self.assertEqual(upstream_path("resources/12/download", "resources"), "media/resources/12/download")
 
 
 if __name__ == "__main__":

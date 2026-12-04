@@ -1790,6 +1790,36 @@ class GalleryMediaStudent(AuditColumnsMixin, Base):
     )
 
 
+class LearningResource(AuditColumnsMixin, Base):
+    """Teacher-uploaded learning material, scoped to one school/class."""
+
+    __tablename__ = "learning_resources"
+
+    resource_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    uploader_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    title = Column(String(150), nullable=False)
+    description = Column(String(500))
+    category = Column(String(80), nullable=False)
+    subject_id = Column(Integer, ForeignKey("subjects.subject_id", ondelete="SET NULL"))
+    class_id = Column(Integer, ForeignKey("classes.class_id", ondelete="SET NULL"))
+    academic_year_id = Column(Integer, ForeignKey("academic_years.year_id", ondelete="SET NULL"))
+    visibility = Column(String(20), nullable=False, default="class", server_default="class")
+    original_filename = Column(String(255), nullable=False)
+    content_type = Column(String(100), nullable=False)
+    file_size = Column(Integer, nullable=False)
+    file_url = Column(String(255), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_learning_resources_school_created", "school_id", "is_active", "created_at"),
+        Index("idx_learning_resources_class", "school_id", "class_id", "is_active"),
+        CheckConstraint("visibility IN ('class', 'private')", name="ck_learning_resource_visibility"),
+        CheckConstraint("file_size > 0", name="ck_learning_resource_file_size"),
+    )
+
+
 class GalleryMediaReport(AuditColumnsMixin, Base):
     """Parent report queue for school administrators; parents cannot moderate."""
 

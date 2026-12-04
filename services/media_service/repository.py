@@ -563,6 +563,15 @@ def _album_view(db: Session, row) -> dict:
         "photo_count": int(counts.photos or 0),
         "video_count": int(counts.videos or 0),
         "media_count": int(counts.total or 0),
+        # Management metadata. Teachers need to know whether an album is
+        # parent-visible and who owns it before the UI offers edit/delete.
+        # The teacher write endpoints re-serialize this dict through
+        # TeacherAlbumRead; the parent read model drops these keys.
+        "visibility": album.visibility,
+        "publication_status": album.publication_status,
+        "created_by": album.created_by,
+        "created_at": album.created_at,
+        "academic_year_id": album.academic_year_id,
     }
 
 

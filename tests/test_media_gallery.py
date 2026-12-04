@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from common.config import settings
 from common.dependencies import CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import Base, GalleryAlbum, Media, School, Staff
+from common.models import Base, GalleryAlbum, LearningResource, Media, School, Staff
 from common.storage import (
     ALLOWED_MEDIA_TYPES,
     ALLOWED_VIDEO_TYPES,
@@ -36,6 +36,7 @@ from common.storage import (
     verify_media_signature,
 )
 import services.media_service.repository as repo
+import services.media_service.resources_api as resources_api
 from services.media_service.schemas import MediaRead
 
 _ENGINES = []
@@ -151,6 +152,10 @@ def _teacher(user_id):
 
 def _admin(user_id=4):
     return CurrentUser(user_id=user_id, role="admin", school_id=1)
+
+
+def _subadmin(user_id=8):
+    return CurrentUser(user_id=user_id, role="subadmin", school_id=1)
 
 
 def _other_school_admin():
@@ -618,8 +623,8 @@ class FakeUpload:
         self.content_type = content_type
         self.filename = filename
 
-    async def read(self):
-        return self._data
+    async def read(self, size=-1):
+        return self._data if size < 0 else self._data[:size]
 
 
 class MediaRouterHandlerTests(unittest.TestCase):
@@ -661,6 +666,28 @@ class MediaRouterHandlerTests(unittest.TestCase):
 
     def tearDown(self):
         self.session.close()
+
+    def test_resource_routes_are_registered_before_dynamic_media_id_route(self):
+        included = self.router.router.routes[0]
+        self.assertEqual(included.original_router.prefix, "/resources")
+        self.assertLess(
+            self.router.router.routes.index(included),
+            next(i for i, route in enumerate(self.router.router.routes)
+                 if getattr(route, "path", None) == "/media/{media_id}"),
+        )
+
+    def test_managed_gallery_album_get_precedes_parameterized_album_mutations(self):
+        routes = self.router.router.routes
+        managed_index = next(
+            i for i, route in enumerate(routes)
+            if getattr(route, "path", None) == "/media/gallery/albums/managed"
+        )
+        parameterized_indices = [
+            i for i, route in enumerate(routes)
+            if getattr(route, "path", None) == "/media/gallery/albums/{album_id}"
+        ]
+        self.assertTrue(parameterized_indices)
+        self.assertLess(managed_index, min(parameterized_indices))
 
     def _signed(self, media, key=None):
         """Query parameters for a valid preview of this row's stored key."""
@@ -743,11 +770,66 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.assertEqual(response.media_type, "image/png")
                 self.assertEqual(Path(response.path), old_file)
 
-    def test_upload_persists_optional_class(self):
+    def test_authenticated_management_preview_is_owner_scoped(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
-                media = asyncio.run(self._upload(png_bytes(), "image/png", class_id=5))
-                self.assertEqual(media.class_id, 5)
+                media = asyncio.run(self._upload(png_bytes(), "image/png"))
+                media.visibility = "private"
+                self.session.commit()
+                with self.assertRaises(ForbiddenError):
+                    self.router.authenticated_media_file(
+                        media.media_id, db=self.session, school_id=1,
+                        current_user=CurrentUser(user_id=8, role="teacher", school_id=1, linked_person_id=8),
+                    )
+                response = self.router.authenticated_media_file(
+                    media.media_id, db=self.session, school_id=1,
+                    current_user=CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7),
+                )
+                self.assertEqual(response.media_type, "image/png")
+
+    def test_upload_rejects_class_outside_school(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                with self.assertRaisesRegex(AppError, "Class is not valid"):
+                    asyncio.run(self._upload(png_bytes(), "image/png", class_id=5))
+
+    def test_resource_upload_is_owned_and_private_download_is_guarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)), patch.object(settings, "UPLOAD_LOCAL_PATH", tmp):
+                teacher = CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7)
+                resource = asyncio.run(resources_api.upload_resource(
+                    title="Study Notes", category="Study Notes",
+                    file=FakeUpload(b"%PDF-1.7\nresource", "application/pdf", "../notes.pdf"),
+                    description=None, subject_id=None, class_id=None,
+                    academic_year_id=None, visibility="private", db=self.session,
+                    school_id=1, user=teacher,
+                ))
+                self.assertEqual(resource.uploader_user_id, 7)
+                self.assertEqual(resource.original_filename, "notes.pdf")
+                with self.assertRaises(ForbiddenError):
+                    resources_api.resource_details(
+                        resource.resource_id, db=self.session, school_id=1,
+                        user=CurrentUser(user_id=8, role="teacher", school_id=1, linked_person_id=8),
+                    )
+                response = resources_api.download_resource(
+                    resource.resource_id, db=self.session, school_id=1, user=teacher,
+                )
+                self.assertTrue(Path(response.path).is_file())
+
+    def test_resource_post_commit_refresh_failure_keeps_committed_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)), patch.object(settings, "UPLOAD_LOCAL_PATH", tmp), patch.object(self.session, "refresh", side_effect=RuntimeError("refresh failed")):
+                teacher = CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7)
+                with self.assertRaisesRegex(RuntimeError, "refresh failed"):
+                    asyncio.run(resources_api.upload_resource(
+                        title="Study Notes", category="Study Notes",
+                        file=FakeUpload(b"%PDF-1.7\nresource", "application/pdf", "notes.pdf"),
+                        description=None, subject_id=None, class_id=None,
+                        academic_year_id=None, visibility="private", db=self.session,
+                        school_id=1, user=teacher,
+                    ))
+                resource = self.session.query(LearningResource).filter_by(title="Study Notes").one()
+                self.assertTrue((Path(tmp) / "1-test-school" / "documents" / resource.file_url).is_file())
 
     def test_upload_rejects_non_media_type(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -772,7 +854,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                                       current_user=CurrentUser(user_id=3, role="parent", school_id=1))
         self.assertEqual([m.media_id for m in rows], [2])
 
-    def test_parent_list_hides_hidden_album_items_but_staff_sees_them(self):
+    def test_parent_and_teacher_lists_respect_gallery_visibility(self):
         hidden_album = GalleryAlbum(
             school_id=1, title="Private rehearsal",
             visibility="private", publication_status="draft",
@@ -815,13 +897,21 @@ class MediaRouterHandlerTests(unittest.TestCase):
                     m.media_id
                     for m in self.router.list_media(
                         class_id=None, db=self.session, school_id=1,
-                        current_user=CurrentUser(
+                        current_user=(_teacher(user_id) if role == "teacher" else CurrentUser(
                             user_id=user_id, role=role, school_id=1
-                        ),
+                        )),
                     )
                 }
-                self.assertIn(20, staff_ids)
-                self.assertIn(21, staff_ids)
+                if role == "admin":
+                    self.assertIn(20, staff_ids)
+                    self.assertIn(21, staff_ids)
+                else:
+                    self.assertNotIn(20, staff_ids)
+                    if role == "teacher":
+                        self.assertIn(21, staff_ids)
+                        self.assertNotIn(20, staff_ids)
+                    else:
+                        self.assertNotIn(21, staff_ids)
 
     def test_parent_list_hides_draft_and_staff_rows_without_albums(self):
         # The album predicate cannot protect standalone rows, so the parent
@@ -862,7 +952,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 class_id=None, db=self.session, school_id=1, current_user=_teacher(7)
             )
         }
-        self.assertTrue({30, 31, 32} <= staff_ids)
+        self.assertEqual(staff_ids, {1, 2, 5, 32})
 
     def test_delete_handler_soft_deletes_and_second_delete_404s(self):
         admin = _admin()
@@ -1196,6 +1286,116 @@ class MediaRouterHandlerTests(unittest.TestCase):
                     filename, db=self.session, **signed
                 )
                 self.assertEqual(response.media_type, "image/png")
+
+    def test_teacher_signed_preview_can_render_owned_private_draft_and_rechecks_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                media.visibility = "private"
+                media.publication_status = "draft"
+                self.session.commit()
+                path = self._school_dir(Path(tmp), 1, "Test School", "videos") / "video_a.mp4"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(mp4_bytes())
+
+                details = self.router.media_details(
+                    media.media_id, db=self.session, school_id=1, current_user=_teacher(7)
+                )
+                query = parse_qs(urlparse(details["preview_url"]).query)
+                kwargs = {
+                    "filename": "video_a.mp4", "expires": query["expires"][0],
+                    "token": query["token"][0], "audience": query["audience"][0],
+                    "db": self.session,
+                }
+                response = self.router.serve_media_file(**kwargs)
+                self.assertEqual(response.media_type, "video/mp4")
+
+                media.is_active = False
+                self.session.commit()
+                with self.assertRaises(NotFoundError):
+                    self.router.serve_media_file(**kwargs)
+
+    def test_subadmin_signed_preview_renders_private_draft_media(self):
+        """Sub-Admins get the same management preview grant as Admins:
+        media_details admits them and the signed file route must accept the
+        audience it issued (previously the route only matched literal
+        "admin"/"school_admin", so every Sub-Admin preview 404'd)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                media.visibility = "private"
+                media.publication_status = "draft"
+                self.session.commit()
+                path = self._school_dir(Path(tmp), 1, "Test School", "videos") / "video_a.mp4"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(mp4_bytes())
+
+                details = self.router.media_details(
+                    media.media_id, db=self.session, school_id=1, current_user=_subadmin()
+                )
+                query = parse_qs(urlparse(details["preview_url"]).query)
+                self.assertEqual(query["audience"][0], "subadmin:8")
+                kwargs = {
+                    "filename": "video_a.mp4", "expires": query["expires"][0],
+                    "token": query["token"][0], "audience": query["audience"][0],
+                    "db": self.session,
+                }
+                response = self.router.serve_media_file(**kwargs)
+                self.assertEqual(response.media_type, "video/mp4")
+
+                # A forged audience role that matches no defined role must
+                # still be refused even with a valid signature.
+                forged = signed_media_url(
+                    media.media_id, media.school_id, media.file_url,
+                    expires_in=60, audience="school_admin:8",
+                )
+                forged_query = parse_qs(urlparse(forged).query)
+                with self.assertRaises(NotFoundError):
+                    self.router.serve_media_file(
+                        "video_a.mp4", expires=forged_query["expires"][0],
+                        token=forged_query["token"][0],
+                        audience=forged_query["audience"][0], db=self.session,
+                    )
+
+    def test_album_write_responses_carry_management_metadata(self):
+        """Teacher album create/update responses keep the ownership and
+        publication fields the portal needs for edit/delete actions; the
+        parent read model stays deliberately narrow."""
+        from schemas import ParentAlbumRead, GalleryAlbumCreate, GalleryAlbumUpdate
+
+        created = self.router.create_gallery_album(
+            payload=GalleryAlbumCreate(
+                title="Term Trip", visibility="parents", publication_status="draft",
+            ),
+            background_tasks=None, db=self.session, school_id=1, current_user=_teacher(7),
+        )
+        self.assertEqual(created.visibility, "parents")
+        self.assertEqual(created.publication_status, "draft")
+        self.assertEqual(created.created_by, 7)
+        self.assertIsNotNone(created.created_at)
+        self.assertIsNone(created.academic_year_id)
+
+        updated = self.router.update_gallery_album(
+            album_id=created.album_id,
+            payload=GalleryAlbumUpdate(publication_status="published"),
+            background_tasks=None, db=self.session, school_id=1, current_user=_teacher(7),
+        )
+        self.assertEqual(updated.publication_status, "published")
+        self.assertEqual(updated.created_by, 7)
+        self.assertIsNotNone(updated.created_at)
+
+        self.assertNotIn("visibility", ParentAlbumRead.model_fields)
+        self.assertNotIn("created_by", ParentAlbumRead.model_fields)
+
+    def test_admin_mine_gallery_filter_limits_items_and_counts(self):
+        result = self.router.teacher_gallery_page(
+            q=None, media_kind=None, album_id=None, status=None, mine=True,
+            page=1, page_size=100, db=self.session, school_id=1,
+            current_user=_admin(4),
+        )
+        self.assertEqual({item["media_id"] for item in result["items"]}, {1})
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["summary"]["photos"], 1)
 
     def test_update_survives_invalid_cross_school_cleanup_key(self):
         """Best-effort cleanup of an old key cannot fail a committed PATCH."""
