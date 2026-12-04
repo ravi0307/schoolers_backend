@@ -6,7 +6,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, Response
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import common.storage as storage
 from common.authz import is_school_admin
@@ -23,6 +23,13 @@ class ResourceUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=150)
     description: str | None = Field(default=None, max_length=500)
     category: str | None = Field(default=None, min_length=1, max_length=80)
+
+    @field_validator("title", "category", mode="before")
+    @classmethod
+    def reject_null_required_metadata(cls, value):
+        if value is None:
+            raise ValueError("Field cannot be null")
+        return value
 
 
 def _can_access(db: Session, user: CurrentUser, resource: LearningResource) -> bool:
@@ -138,11 +145,13 @@ async def upload_resource(
     try:
         db.add(resource)
         db.commit()
-        db.refresh(resource)
     except Exception:
         db.rollback()
         storage.delete_stored_media(f"/api/v1/media/files/{saved}", school_id, school.name if school else "", "documents")
         raise
+    # A post-commit refresh failure must not delete the file for a row that
+    # has already committed successfully.
+    db.refresh(resource)
     return resource
 
 
@@ -223,7 +232,7 @@ def download_resource(resource_id: int, db: Session = Depends(get_db), school_id
         raise ForbiddenError("You cannot access this resource")
     school = db.query(School).filter(School.school_id == school_id).first()
     try:
-        path = storage.resolve_upload_path(resource.file_url, school_id=school_id, school_name=school.name if school else "", category="documents")
+        path = storage.resolve_document_path(resource.file_url, school_id=school_id, school_name=school.name if school else "")
     except FileNotFoundError as exc:
         raise NotFoundError("Resource file not found") from exc
     return FileResponse(path, media_type=resource.content_type, filename=resource.original_filename, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})

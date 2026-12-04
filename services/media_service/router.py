@@ -46,6 +46,7 @@ from common.storage import (
 )
 import repository as repo
 import thumbnails
+from resources_api import router as resources_router
 from schemas import (
     GalleryAcademicYearRead,
     GalleryAlbumCreate,
@@ -64,6 +65,9 @@ from schemas import (
 )
 
 router = APIRouter(prefix="/media", tags=["media"])
+# Register the static /resources path before /{media_id}, which otherwise
+# captures the literal segment and fails integer validation.
+router.include_router(resources_router)
 logger = logging.getLogger(__name__)
 
 REPORT_REASONS = {
@@ -543,7 +547,10 @@ def list_media(
     result = []
     for row in rows:
         item = MediaRead.model_validate(row).model_dump()
-        item["preview_url"] = f"/api/v1/media/{row.media_id}/file"
+        item["preview_url"] = storage.signed_media_url(
+            row.media_id, row.school_id, row.file_url,
+            audience=f"{current_user.role}:{current_user.user_id}",
+        )
         result.append(MediaRead.model_validate(item))
     return result
 
@@ -553,9 +560,10 @@ def serve_media_file(
     filename: str,
     expires: str | None = Query(default=None),
     token: str | None = Query(default=None),
+    audience: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    return _serve_media_file(filename, expires, token, db)
+    return _serve_media_file(filename, expires, token, db, _plain(audience))
 
 
 @router.get("/files/{file_path:path}")
@@ -563,10 +571,11 @@ def serve_nested_media_file(
     file_path: str,
     expires: str | None = Query(default=None),
     token: str | None = Query(default=None),
+    audience: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
     """Serve legacy storage keys such as ``<school>/images/photo.png``."""
-    return _serve_media_file(file_path, expires, token, db)
+    return _serve_media_file(file_path, expires, token, db, _plain(audience))
 
 
 def _storage_location(
@@ -698,7 +707,7 @@ def _delete_media_key(
     return True
 
 
-def _serve_media_file(file_path, expires, token, db):
+def _serve_media_file(file_path, expires, token, db, audience=None):
     expires = _plain(expires)
     token = _plain(token)
     file_url = f"/api/v1/media/files/{file_path}"
@@ -707,6 +716,12 @@ def _serve_media_file(file_path, expires, token, db):
     # school context and the same album-aware predicate gallery reads use, so
     # hiding a draft/private album immediately invalidates an issued link.
     media = repo.visible_media_for_file(db, file_url)
+    publicly_visible = media is not None
+    if media is None and audience:
+        media = db.query(Media).filter(
+            Media.is_active.is_(True),
+            or_(Media.file_url == file_url, Media.thumbnail_url == file_url),
+        ).first()
     if not media:
         raise NotFoundError("File not found")
     # A stored key is not a capability on its own: every preview needs a
@@ -715,9 +730,22 @@ def _serve_media_file(file_path, expires, token, db):
     if (
         not token
         or not expires
-        or not verify_media_signature(token, expires, media.media_id, media.school_id)
+        or not verify_media_signature(token, expires, media.media_id, media.school_id, audience)
     ):
         raise NotFoundError("File not found")
+    if not publicly_visible:
+        # Scoped previews support teacher/staff browser tags for private or
+        # draft uploads. Re-check ownership/role on every delivery; admins may
+        # preview any item in their school. No audience claim means no access.
+        try:
+            role, user_id_text = audience.split(":", 1)
+            audience_user_id = int(user_id_text)
+        except (AttributeError, ValueError):
+            raise NotFoundError("File not found") from None
+        owner_preview = role in {"teacher", "staff"} and media.uploader_user_id == audience_user_id
+        admin_preview = role in {"admin", "school_admin"} and is_school_admin(role)
+        if not media.is_active or not (owner_preview or admin_preview):
+            raise NotFoundError("File not found")
 
     basename, category, parts = _storage_location(
         file_url,
@@ -750,7 +778,10 @@ def media_details(
     if not _can_user_view_media(db, media, current_user, school_id):
         raise ForbiddenError("You cannot access this media")
     result = MediaRead.model_validate(media).model_dump()
-    result["preview_url"] = f"/api/v1/media/{media.media_id}/file"
+    result["preview_url"] = storage.signed_media_url(
+        media.media_id, media.school_id, media.file_url,
+        audience=f"{current_user.role}:{current_user.user_id}",
+    )
     return result
 
 
@@ -1367,23 +1398,21 @@ def teacher_gallery_page(
 ):
     query = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
     assigned = []
-    if is_school_admin(current_user.role):
-        pass
-    elif current_user.role == "teacher":
+    if current_user.role == "teacher":
         actor = teacher_scope.require_teacher_actor(current_user)
         assigned = [row.class_id for row in db.query(SchoolClass.class_id).filter(
             SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)
         ).all() if teacher_scope.can_monitor_class(db, actor, row.class_id, school_id=school_id)]
-        if mine:
-            query = query.filter(Media.uploader_user_id == current_user.user_id)
-        else:
+        if not mine:
             query = query.outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id).filter(or_(
                 Media.uploader_user_id == current_user.user_id,
                 ((Media.visibility == "parents") & (Media.publication_status == "published") & (
                     Media.class_id.is_(None) | Media.class_id.in_(assigned)
                 ) & (Media.album_id.is_(None) | ((GalleryAlbum.is_active.is_(True)) & (GalleryAlbum.visibility == "parents") & (GalleryAlbum.publication_status == "published")))),
             ))
-    else:
+    elif not is_school_admin(current_user.role):
+        query = query.filter(Media.uploader_user_id == current_user.user_id)
+    if mine:
         query = query.filter(Media.uploader_user_id == current_user.user_id)
     if media_kind:
         query = query.filter(Media.media_kind == media_kind)
@@ -1397,7 +1426,9 @@ def teacher_gallery_page(
     total = query.count()
     rows = query.order_by(Media.created_at.desc(), Media.media_id.desc()).offset((page - 1) * page_size).limit(page_size).all()
     summary_query = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
-    if not is_school_admin(current_user.role):
+    if mine:
+        summary_query = summary_query.filter(Media.uploader_user_id == current_user.user_id)
+    elif not is_school_admin(current_user.role):
         if current_user.role == "teacher":
             summary_query = summary_query.outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id).filter(or_(
                 Media.uploader_user_id == current_user.user_id,
@@ -1425,7 +1456,10 @@ def teacher_gallery_page(
             album_summary = album_summary.filter(GalleryAlbum.created_by == current_user.user_id)
     return {
         "items": [
-            {**MediaRead.model_validate(row).model_dump(), "preview_url": f"/api/v1/media/{row.media_id}/file"}
+            {**MediaRead.model_validate(row).model_dump(), "preview_url": storage.signed_media_url(
+                row.media_id, row.school_id, row.file_url,
+                audience=f"{current_user.role}:{current_user.user_id}",
+            )}
             for row in rows
         ],
         "total": total, "page": page, "page_size": page_size,
@@ -1557,8 +1591,3 @@ def create_gallery_category(
         raise AppError("Category name cannot be empty")
     category = repo.create_gallery_category(db, school_id, name)
     return {"category_id": category.category_id, "name": category.name}
-
-
-# Resource library shares the existing media service deployment and storage.
-from resources_api import router as resources_router
-router.include_router(resources_router)

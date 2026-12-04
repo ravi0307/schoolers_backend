@@ -97,6 +97,14 @@ ROUTE_MAP = {
 client = httpx.AsyncClient(timeout=30.0, trust_env=False)
 
 
+def upstream_path(full_path: str, first_segment: str) -> str:
+    if first_segment == "resources":
+        # The resources router is mounted under the media service's
+        # /api/v1/media prefix; keep the public /api/v1/resources contract.
+        return f"media/{full_path}"
+    return f"routes/{full_path}" if first_segment in {"vehicles", "pilots"} else full_path
+
+
 def _body_too_large_response() -> Response:
     return Response(
         content=json.dumps({
@@ -141,8 +149,7 @@ async def proxy(full_path: str, request: Request):
         )
 
     target_base = settings.SERVICE_HOSTS[service_key]
-    upstream_path = f"routes/{full_path}" if first_segment in {"vehicles", "pilots"} else full_path
-    target_url = f"{target_base}/api/v1/{upstream_path}"
+    target_url = f"{target_base}/api/v1/{upstream_path(full_path, first_segment)}"
 
     # For POST/PUT/PATCH the middleware already produced a bounded, cached
     # body. Reuse it instead of accumulating a second bytearray; for the other

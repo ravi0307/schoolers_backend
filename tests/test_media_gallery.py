@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from common.config import settings
 from common.dependencies import CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import Base, GalleryAlbum, Media, School, Staff
+from common.models import Base, GalleryAlbum, LearningResource, Media, School, Staff
 from common.storage import (
     ALLOWED_MEDIA_TYPES,
     ALLOWED_VIDEO_TYPES,
@@ -663,6 +663,28 @@ class MediaRouterHandlerTests(unittest.TestCase):
     def tearDown(self):
         self.session.close()
 
+    def test_resource_routes_are_registered_before_dynamic_media_id_route(self):
+        included = self.router.router.routes[0]
+        self.assertEqual(included.original_router.prefix, "/resources")
+        self.assertLess(
+            self.router.router.routes.index(included),
+            next(i for i, route in enumerate(self.router.router.routes)
+                 if getattr(route, "path", None) == "/media/{media_id}"),
+        )
+
+    def test_managed_gallery_album_get_precedes_parameterized_album_mutations(self):
+        routes = self.router.router.routes
+        managed_index = next(
+            i for i, route in enumerate(routes)
+            if getattr(route, "path", None) == "/media/gallery/albums/managed"
+        )
+        parameterized_indices = [
+            i for i, route in enumerate(routes)
+            if getattr(route, "path", None) == "/media/gallery/albums/{album_id}"
+        ]
+        self.assertTrue(parameterized_indices)
+        self.assertLess(managed_index, min(parameterized_indices))
+
     def _signed(self, media, key=None):
         """Query parameters for a valid preview of this row's stored key."""
         file_url = f"/api/v1/media/files/{key or Path(media.file_url).name}"
@@ -769,7 +791,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
 
     def test_resource_upload_is_owned_and_private_download_is_guarded(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)), patch.object(settings, "UPLOAD_LOCAL_PATH", tmp):
                 teacher = CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7)
                 resource = asyncio.run(resources_api.upload_resource(
                     title="Study Notes", category="Study Notes",
@@ -789,6 +811,21 @@ class MediaRouterHandlerTests(unittest.TestCase):
                     resource.resource_id, db=self.session, school_id=1, user=teacher,
                 )
                 self.assertTrue(Path(response.path).is_file())
+
+    def test_resource_post_commit_refresh_failure_keeps_committed_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)), patch.object(settings, "UPLOAD_LOCAL_PATH", tmp), patch.object(self.session, "refresh", side_effect=RuntimeError("refresh failed")):
+                teacher = CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7)
+                with self.assertRaisesRegex(RuntimeError, "refresh failed"):
+                    asyncio.run(resources_api.upload_resource(
+                        title="Study Notes", category="Study Notes",
+                        file=FakeUpload(b"%PDF-1.7\nresource", "application/pdf", "notes.pdf"),
+                        description=None, subject_id=None, class_id=None,
+                        academic_year_id=None, visibility="private", db=self.session,
+                        school_id=1, user=teacher,
+                    ))
+                resource = self.session.query(LearningResource).filter_by(title="Study Notes").one()
+                self.assertTrue((Path(tmp) / "1-test-school" / "documents" / resource.file_url).is_file())
 
     def test_upload_rejects_non_media_type(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1245,6 +1282,44 @@ class MediaRouterHandlerTests(unittest.TestCase):
                     filename, db=self.session, **signed
                 )
                 self.assertEqual(response.media_type, "image/png")
+
+    def test_teacher_signed_preview_can_render_owned_private_draft_and_rechecks_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                media.visibility = "private"
+                media.publication_status = "draft"
+                self.session.commit()
+                path = self._school_dir(Path(tmp), 1, "Test School", "videos") / "video_a.mp4"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(mp4_bytes())
+
+                details = self.router.media_details(
+                    media.media_id, db=self.session, school_id=1, current_user=_teacher(7)
+                )
+                query = parse_qs(urlparse(details["preview_url"]).query)
+                kwargs = {
+                    "filename": "video_a.mp4", "expires": query["expires"][0],
+                    "token": query["token"][0], "audience": query["audience"][0],
+                    "db": self.session,
+                }
+                response = self.router.serve_media_file(**kwargs)
+                self.assertEqual(response.media_type, "video/mp4")
+
+                media.is_active = False
+                self.session.commit()
+                with self.assertRaises(NotFoundError):
+                    self.router.serve_media_file(**kwargs)
+
+    def test_admin_mine_gallery_filter_limits_items_and_counts(self):
+        result = self.router.teacher_gallery_page(
+            q=None, media_kind=None, album_id=None, status=None, mine=True,
+            page=1, page_size=100, db=self.session, school_id=1,
+            current_user=_admin(4),
+        )
+        self.assertEqual({item["media_id"] for item in result["items"]}, {1})
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(result["summary"]["photos"], 1)
 
     def test_update_survives_invalid_cross_school_cleanup_key(self):
         """Best-effort cleanup of an old key cannot fail a committed PATCH."""
