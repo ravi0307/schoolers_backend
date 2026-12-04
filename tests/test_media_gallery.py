@@ -36,6 +36,7 @@ from common.storage import (
     verify_media_signature,
 )
 import services.media_service.repository as repo
+import services.media_service.resources_api as resources_api
 from services.media_service.schemas import MediaRead
 
 _ENGINES = []
@@ -618,8 +619,8 @@ class FakeUpload:
         self.content_type = content_type
         self.filename = filename
 
-    async def read(self):
-        return self._data
+    async def read(self, size=-1):
+        return self._data if size < 0 else self._data[:size]
 
 
 class MediaRouterHandlerTests(unittest.TestCase):
@@ -743,11 +744,51 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.assertEqual(response.media_type, "image/png")
                 self.assertEqual(Path(response.path), old_file)
 
-    def test_upload_persists_optional_class(self):
+    def test_authenticated_management_preview_is_owner_scoped(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
-                media = asyncio.run(self._upload(png_bytes(), "image/png", class_id=5))
-                self.assertEqual(media.class_id, 5)
+                media = asyncio.run(self._upload(png_bytes(), "image/png"))
+                media.visibility = "private"
+                self.session.commit()
+                with self.assertRaises(ForbiddenError):
+                    self.router.authenticated_media_file(
+                        media.media_id, db=self.session, school_id=1,
+                        current_user=CurrentUser(user_id=8, role="teacher", school_id=1, linked_person_id=8),
+                    )
+                response = self.router.authenticated_media_file(
+                    media.media_id, db=self.session, school_id=1,
+                    current_user=CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7),
+                )
+                self.assertEqual(response.media_type, "image/png")
+
+    def test_upload_rejects_class_outside_school(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                with self.assertRaisesRegex(AppError, "Class is not valid"):
+                    asyncio.run(self._upload(png_bytes(), "image/png", class_id=5))
+
+    def test_resource_upload_is_owned_and_private_download_is_guarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                teacher = CurrentUser(user_id=7, role="teacher", school_id=1, linked_person_id=7)
+                resource = asyncio.run(resources_api.upload_resource(
+                    title="Study Notes", category="Study Notes",
+                    file=FakeUpload(b"%PDF-1.7\nresource", "application/pdf", "../notes.pdf"),
+                    description=None, subject_id=None, class_id=None,
+                    academic_year_id=None, visibility="private", db=self.session,
+                    school_id=1, user=teacher,
+                ))
+                self.assertEqual(resource.uploader_user_id, 7)
+                self.assertEqual(resource.original_filename, "notes.pdf")
+                with self.assertRaises(ForbiddenError):
+                    resources_api.resource_details(
+                        resource.resource_id, db=self.session, school_id=1,
+                        user=CurrentUser(user_id=8, role="teacher", school_id=1, linked_person_id=8),
+                    )
+                response = resources_api.download_resource(
+                    resource.resource_id, db=self.session, school_id=1, user=teacher,
+                )
+                self.assertTrue(Path(response.path).is_file())
 
     def test_upload_rejects_non_media_type(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -772,7 +813,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                                       current_user=CurrentUser(user_id=3, role="parent", school_id=1))
         self.assertEqual([m.media_id for m in rows], [2])
 
-    def test_parent_list_hides_hidden_album_items_but_staff_sees_them(self):
+    def test_parent_and_teacher_lists_respect_gallery_visibility(self):
         hidden_album = GalleryAlbum(
             school_id=1, title="Private rehearsal",
             visibility="private", publication_status="draft",
@@ -815,13 +856,21 @@ class MediaRouterHandlerTests(unittest.TestCase):
                     m.media_id
                     for m in self.router.list_media(
                         class_id=None, db=self.session, school_id=1,
-                        current_user=CurrentUser(
+                        current_user=(_teacher(user_id) if role == "teacher" else CurrentUser(
                             user_id=user_id, role=role, school_id=1
-                        ),
+                        )),
                     )
                 }
-                self.assertIn(20, staff_ids)
-                self.assertIn(21, staff_ids)
+                if role == "admin":
+                    self.assertIn(20, staff_ids)
+                    self.assertIn(21, staff_ids)
+                else:
+                    self.assertNotIn(20, staff_ids)
+                    if role == "teacher":
+                        self.assertIn(21, staff_ids)
+                        self.assertNotIn(20, staff_ids)
+                    else:
+                        self.assertNotIn(21, staff_ids)
 
     def test_parent_list_hides_draft_and_staff_rows_without_albums(self):
         # The album predicate cannot protect standalone rows, so the parent
@@ -862,7 +911,7 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 class_id=None, db=self.session, school_id=1, current_user=_teacher(7)
             )
         }
-        self.assertTrue({30, 31, 32} <= staff_ids)
+        self.assertEqual(staff_ids, {1, 2, 5, 32})
 
     def test_delete_handler_soft_deletes_and_second_delete_404s(self):
         admin = _admin()

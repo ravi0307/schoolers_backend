@@ -17,6 +17,7 @@ from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile
 from fastapi.params import File as FileParam, Form as FormParam, Query as QueryParam
 from fastapi.responses import FileResponse
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 import common.storage as storage
@@ -24,7 +25,8 @@ from common.config import settings
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import AppError, ForbiddenError, NotFoundError
-from common.models import School, Student
+from common.models import AcademicYear, GalleryAlbum, GalleryCategory, Media, School, SchoolClass, Student
+from common.authz import is_school_admin
 from common.parent_notifications import (
     notify_parents_for_parent_ids,
     parents_for_class,
@@ -118,6 +120,7 @@ def _batch_gallery_title(title: str, index: int, total: int) -> str:
 def _require_teacher_gallery_scope(
     db: Session,
     current_user: CurrentUser,
+    school_id: int,
     class_id: int | None,
     student_ids: list[int],
 ) -> None:
@@ -125,19 +128,28 @@ def _require_teacher_gallery_scope(
     if current_user.role != "teacher":
         return
     actor = teacher_scope.require_teacher_actor(current_user)
-    if class_id is not None and not teacher_scope.can_monitor_class(db, actor, class_id):
+    if class_id is not None and not teacher_scope.can_monitor_class(db, actor, class_id, school_id=school_id):
         raise ForbiddenError("You can only upload to classes you're assigned to")
     if student_ids:
         rows = db.query(Student.student_id, Student.class_id).filter(
+            Student.school_id == school_id,
+            Student.is_active.is_(True),
             Student.student_id.in_(student_ids)
         ).all()
         if len(rows) != len(set(student_ids)):
             raise AppError("Student association is not valid for this school")
         if any(
-            not teacher_scope.can_monitor_class(db, actor, row.class_id)
+            not teacher_scope.can_monitor_class(db, actor, row.class_id, school_id=school_id)
             for row in rows
         ):
             raise ForbiddenError("You can only tag students from your assigned classes")
+        if class_id is not None and any(row.class_id != class_id for row in rows):
+            raise AppError("Selected students must belong to the selected class")
+
+
+def _require_album_owner(album, current_user: CurrentUser) -> None:
+    if not is_school_admin(current_user.role) and album.created_by != current_user.user_id:
+        raise ForbiddenError("You can only manage albums you created")
 
 
 def _notify_parents_about_media(
@@ -259,6 +271,15 @@ async def upload_media(
     student_ids = _plain(student_ids, [])
     _validate_multipart_text(title, description)
 
+    class_id = int(class_id) if class_id is not None else None
+    student_ids = [int(value) for value in (student_ids or [])]
+    if class_id is not None and not db.query(SchoolClass.class_id).filter(
+        SchoolClass.class_id == class_id, SchoolClass.school_id == school_id,
+        SchoolClass.is_active.is_(True),
+    ).first():
+        raise AppError("Class is not valid for this school")
+    _require_teacher_gallery_scope(db, current_user, school_id, class_id, student_ids)
+
     content_type = file.content_type or ""
     data = await file.read()
     # Reject oversized payloads before decoding them: an attacker should not
@@ -275,6 +296,8 @@ async def upload_media(
     # Validate every write target before a file exists: a missing album, an
     # unlinked teacher, or a foreign child must not leave an orphaned upload.
     album = repo.get_album_for_write(db, school_id, album_id) if album_id is not None else None
+    if album is not None:
+        _require_album_owner(album, current_user)
     student_ids = repo.validate_student_ids(db, school_id, student_ids)
     poster_name = repo.resolve_poster_name(db, current_user)
 
@@ -399,8 +422,17 @@ async def upload_gallery_batch(
         prepared.append((data, content_type))
 
     album = repo.get_album_for_write(db, school_id, album_id) if album_id is not None else None
+    if album is not None:
+        _require_album_owner(album, current_user)
     student_ids = repo.validate_student_ids(db, school_id, student_ids)
-    _require_teacher_gallery_scope(db, current_user, class_id, student_ids)
+    class_id = int(class_id) if class_id is not None else None
+    student_ids = [int(value) for value in (student_ids or [])]
+    if class_id is not None and not db.query(SchoolClass.class_id).filter(
+        SchoolClass.class_id == class_id, SchoolClass.school_id == school_id,
+        SchoolClass.is_active.is_(True),
+    ).first():
+        raise AppError("Class is not valid for this school")
+    _require_teacher_gallery_scope(db, current_user, school_id, class_id, student_ids)
     poster_name = repo.resolve_poster_name(db, current_user)
     school_name = _get_school_name(db, school_id)
 
@@ -476,12 +508,44 @@ def list_media(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin", "staff")),
 ):
-    return repo.list_media(
+    rows = repo.list_media(
         db,
         school_id,
         class_id,
         parent_visible_only=current_user.role == "parent",
     )
+    if current_user.role == "parent":
+        return rows
+    if current_user.role == "staff":
+        rows = [row for row in rows if row.uploader_user_id == current_user.user_id]
+    elif not is_school_admin(current_user.role):
+        actor = teacher_scope.require_teacher_actor(current_user)
+        album_ids = {row.album_id for row in rows if row.album_id is not None}
+        visible_album_ids = {
+            row[0] for row in db.query(GalleryAlbum.album_id).filter(
+                GalleryAlbum.school_id == school_id,
+                GalleryAlbum.album_id.in_(album_ids) if album_ids else GalleryAlbum.album_id == -1,
+                GalleryAlbum.is_active.is_(True), GalleryAlbum.visibility == "parents",
+                GalleryAlbum.publication_status == "published",
+            ).all()
+        }
+        rows = [
+            row for row in rows
+            if row.uploader_user_id == current_user.user_id
+            or (
+                row.visibility == "parents" and row.publication_status == "published"
+                and (row.album_id is None or row.album_id in visible_album_ids)
+                and (row.class_id is None or teacher_scope.can_monitor_class(
+                    db, actor, row.class_id, school_id=school_id
+                ))
+            )
+        ]
+    result = []
+    for row in rows:
+        item = MediaRead.model_validate(row).model_dump()
+        item["preview_url"] = f"/api/v1/media/{row.media_id}/file"
+        result.append(MediaRead.model_validate(item))
+    return result
 
 
 @router.get("/files/{filename}")
@@ -667,6 +731,68 @@ def _serve_media_file(file_path, expires, token, db):
         media.school_id,
         category,
         school_name=school.name if school else None,
+        nested_school_dir=parts[0] if len(parts) == 3 else None,
+        nested=len(parts) > 1,
+    )
+    return _file_response(path, basename)
+
+
+@router.get("/{media_id}", response_model=MediaRead)
+def media_details(
+    media_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "staff", "admin")),
+):
+    media = db.query(Media).filter(Media.media_id == media_id, Media.school_id == school_id, Media.is_active.is_(True)).first()
+    if not media:
+        raise NotFoundError("Media not found")
+    if not _can_user_view_media(db, media, current_user, school_id):
+        raise ForbiddenError("You cannot access this media")
+    result = MediaRead.model_validate(media).model_dump()
+    result["preview_url"] = f"/api/v1/media/{media.media_id}/file"
+    return result
+
+
+def _can_user_view_media(db: Session, media, current_user: CurrentUser, school_id: int) -> bool:
+    if is_school_admin(current_user.role) or media.uploader_user_id == current_user.user_id:
+        return True
+    if current_user.role != "teacher" or media.visibility != "parents" or media.publication_status != "published":
+        return False
+    if media.album_id is not None:
+        album = db.query(GalleryAlbum).filter(
+            GalleryAlbum.album_id == media.album_id, GalleryAlbum.school_id == school_id,
+            GalleryAlbum.is_active.is_(True), GalleryAlbum.visibility == "parents",
+            GalleryAlbum.publication_status == "published",
+        ).first()
+        if not album:
+            return False
+    return media.class_id is None or teacher_scope.can_monitor_class(
+        db, teacher_scope.require_teacher_actor(current_user), media.class_id,
+        school_id=school_id,
+    )
+
+
+@router.get("/{media_id}/file")
+def authenticated_media_file(
+    media_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "staff", "admin")),
+):
+    media = db.query(Media).filter(
+        Media.media_id == media_id, Media.school_id == school_id,
+        Media.is_active.is_(True),
+    ).first()
+    if not media:
+        raise NotFoundError("Media not found")
+    if not _can_user_view_media(db, media, current_user, school_id):
+        raise ForbiddenError("You cannot access this media")
+    basename, category, parts = _storage_location(
+        media.file_url, media_kind=media.media_kind, school_id=school_id
+    )
+    path = _resolve_media_path(
+        basename, school_id, category, school_name=_get_school_name(db, school_id),
         nested_school_dir=parts[0] if len(parts) == 3 else None,
         nested=len(parts) > 1,
     )
@@ -1226,6 +1352,148 @@ def create_gallery_album(
     )
 
 
+@router.get("/gallery/teacher")
+def teacher_gallery_page(
+    q: str | None = Query(default=None, max_length=150),
+    media_kind: str | None = Query(default=None, pattern="^(image|video)$"),
+    album_id: int | None = None,
+    status: str | None = Query(default=None, pattern="^(published|draft|archived)$"),
+    mine: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "staff", "admin")),
+):
+    query = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
+    assigned = []
+    if is_school_admin(current_user.role):
+        pass
+    elif current_user.role == "teacher":
+        actor = teacher_scope.require_teacher_actor(current_user)
+        assigned = [row.class_id for row in db.query(SchoolClass.class_id).filter(
+            SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)
+        ).all() if teacher_scope.can_monitor_class(db, actor, row.class_id, school_id=school_id)]
+        if mine:
+            query = query.filter(Media.uploader_user_id == current_user.user_id)
+        else:
+            query = query.outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id).filter(or_(
+                Media.uploader_user_id == current_user.user_id,
+                ((Media.visibility == "parents") & (Media.publication_status == "published") & (
+                    Media.class_id.is_(None) | Media.class_id.in_(assigned)
+                ) & (Media.album_id.is_(None) | ((GalleryAlbum.is_active.is_(True)) & (GalleryAlbum.visibility == "parents") & (GalleryAlbum.publication_status == "published")))),
+            ))
+    else:
+        query = query.filter(Media.uploader_user_id == current_user.user_id)
+    if media_kind:
+        query = query.filter(Media.media_kind == media_kind)
+    if album_id is not None:
+        query = query.filter(Media.album_id == album_id)
+    if status:
+        query = query.filter(Media.publication_status == status)
+    if q:
+        pattern = f"%{q.strip()}%"
+        query = query.filter(or_(Media.title.ilike(pattern), Media.description.ilike(pattern)))
+    total = query.count()
+    rows = query.order_by(Media.created_at.desc(), Media.media_id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    summary_query = db.query(Media).filter(Media.school_id == school_id, Media.is_active.is_(True))
+    if not is_school_admin(current_user.role):
+        if current_user.role == "teacher":
+            summary_query = summary_query.outerjoin(GalleryAlbum, Media.album_id == GalleryAlbum.album_id).filter(or_(
+                Media.uploader_user_id == current_user.user_id,
+                (Media.visibility == "parents") & (Media.publication_status == "published") & (
+                    Media.class_id.is_(None) | Media.class_id.in_(assigned)
+                ) & (Media.album_id.is_(None) | ((GalleryAlbum.is_active.is_(True)) & (GalleryAlbum.visibility == "parents") & (GalleryAlbum.publication_status == "published"))),
+            ))
+        else:
+            summary_query = summary_query.filter(Media.uploader_user_id == current_user.user_id)
+    album_summary = db.query(GalleryAlbum.album_id).filter(
+        GalleryAlbum.school_id == school_id, GalleryAlbum.is_active.is_(True)
+    )
+    if not is_school_admin(current_user.role):
+        if current_user.role == "teacher":
+            album_summary = album_summary.filter(or_(
+                GalleryAlbum.created_by == current_user.user_id,
+                (GalleryAlbum.visibility == "parents") & (GalleryAlbum.publication_status == "published") & (
+                    GalleryAlbum.album_id.in_(db.query(Media.album_id).filter(
+                        Media.school_id == school_id, Media.is_active.is_(True),
+                        or_(Media.class_id.is_(None), Media.class_id.in_(assigned)),
+                    ))
+                ),
+            ))
+        else:
+            album_summary = album_summary.filter(GalleryAlbum.created_by == current_user.user_id)
+    return {
+        "items": [
+            {**MediaRead.model_validate(row).model_dump(), "preview_url": f"/api/v1/media/{row.media_id}/file"}
+            for row in rows
+        ],
+        "total": total, "page": page, "page_size": page_size,
+        "total_pages": (total + page_size - 1) // page_size,
+        "summary": {
+            "photos": summary_query.filter(Media.media_kind == "image").count(),
+            "videos": summary_query.filter(Media.media_kind == "video").count(),
+            "drafts": summary_query.filter(Media.publication_status == "draft").count(),
+            "albums": album_summary.count(),
+        },
+    }
+
+
+@router.get("/gallery/categories/managed", response_model=list[GalleryCategoryRead])
+def managed_gallery_categories(
+    db: Session = Depends(get_db), school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "staff", "admin")),
+):
+    return [
+        GalleryCategoryRead(category_id=row.category_id, name=row.name)
+        for row in db.query(GalleryCategory).filter(
+            GalleryCategory.school_id == school_id, GalleryCategory.is_active.is_(True)
+        ).order_by(GalleryCategory.name.asc()).all()
+    ]
+
+
+@router.get("/gallery/academic-years/managed", response_model=list[GalleryAcademicYearRead])
+def managed_gallery_academic_years(
+    db: Session = Depends(get_db), school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "staff", "admin")),
+):
+    return [
+        GalleryAcademicYearRead(year_id=row.year_id, name=row.name)
+        for row in db.query(AcademicYear).filter(
+            AcademicYear.school_id == school_id
+        ).order_by(AcademicYear.start_date.desc()).all()
+    ]
+
+
+@router.get("/gallery/albums/managed")
+def managed_gallery_albums(
+    page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100),
+    q: str | None = Query(default=None, max_length=150),
+    db: Session = Depends(get_db), school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "staff", "admin")),
+):
+    query = db.query(GalleryAlbum).filter(GalleryAlbum.school_id == school_id, GalleryAlbum.is_active.is_(True))
+    if not is_school_admin(current_user.role):
+        if current_user.role == "teacher":
+            actor = teacher_scope.require_teacher_actor(current_user)
+            allowed_classes = [row.class_id for row in db.query(SchoolClass.class_id).filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)).all() if teacher_scope.can_monitor_class(db, actor, row.class_id, school_id=school_id)]
+            query = query.filter(or_(
+                GalleryAlbum.created_by == current_user.user_id,
+                (GalleryAlbum.visibility == "parents") & (GalleryAlbum.publication_status == "published") &
+                GalleryAlbum.album_id.in_(db.query(Media.album_id).filter(
+                    Media.school_id == school_id, Media.is_active.is_(True),
+                    or_(Media.class_id.is_(None), Media.class_id.in_(allowed_classes)),
+                )),
+            ))
+        else:
+            query = query.filter(GalleryAlbum.created_by == current_user.user_id)
+    if q:
+        query = query.filter(GalleryAlbum.title.ilike(f"%{q.strip()}%"))
+    total = query.count()
+    albums = query.order_by(GalleryAlbum.created_at.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    return {"items": [repo.album_view_for_write(db, school_id, a.album_id) for a in albums], "total": total, "page": page, "page_size": page_size, "total_pages": (total + page_size - 1) // page_size}
+
+
 @router.patch("/gallery/albums/{album_id}", response_model=ParentAlbumRead)
 def update_gallery_album(
     album_id: int,
@@ -1235,7 +1503,8 @@ def update_gallery_album(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher", "admin", "staff")),
 ):
-    repo.get_album_for_write(db, school_id, album_id)
+    existing_album = repo.get_album_for_write(db, school_id, album_id)
+    _require_album_owner(existing_album, current_user)
     data = payload.model_dump(exclude_unset=True)
     if "title" in data and (not data["title"] or not data["title"].strip()):
         raise AppError("Album title cannot be empty")
@@ -1261,6 +1530,21 @@ def update_gallery_album(
     )
 
 
+@router.delete("/gallery/albums/{album_id}", status_code=204)
+def delete_gallery_album(
+    album_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher", "admin", "staff")),
+):
+    album = repo.get_album_for_write(db, school_id, album_id)
+    _require_album_owner(album, current_user)
+    album.is_active = False
+    album.modified_by = current_user.user_id
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.post("/gallery/categories", response_model=GalleryCategoryRead, status_code=201)
 def create_gallery_category(
     payload: GalleryCategoryCreate,
@@ -1273,3 +1557,8 @@ def create_gallery_category(
         raise AppError("Category name cannot be empty")
     category = repo.create_gallery_category(db, school_id, name)
     return {"category_id": category.category_id, "name": category.name}
+
+
+# Resource library shares the existing media service deployment and storage.
+from resources_api import router as resources_router
+router.include_router(resources_router)

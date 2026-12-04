@@ -78,6 +78,7 @@ ROUTE_MAP = {
     # the separate plural /api/v1/parents/* directory endpoints.
     "parent": "communication",
     "media": "media",
+    "resources": "media",
     "barter": "barter",
     "activities": "activities",
     "website": "website",
