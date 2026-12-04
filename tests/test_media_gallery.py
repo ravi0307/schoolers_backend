@@ -154,6 +154,10 @@ def _admin(user_id=4):
     return CurrentUser(user_id=user_id, role="admin", school_id=1)
 
 
+def _subadmin(user_id=8):
+    return CurrentUser(user_id=user_id, role="subadmin", school_id=1)
+
+
 def _other_school_admin():
     return CurrentUser(user_id=8, role="admin", school_id=2)
 
@@ -1310,6 +1314,78 @@ class MediaRouterHandlerTests(unittest.TestCase):
                 self.session.commit()
                 with self.assertRaises(NotFoundError):
                     self.router.serve_media_file(**kwargs)
+
+    def test_subadmin_signed_preview_renders_private_draft_media(self):
+        """Sub-Admins get the same management preview grant as Admins:
+        media_details admits them and the signed file route must accept the
+        audience it issued (previously the route only matched literal
+        "admin"/"school_admin", so every Sub-Admin preview 404'd)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("common.storage.get_upload_dir", return_value=Path(tmp)):
+                media = self.session.query(Media).filter(Media.media_id == 2).one()
+                media.visibility = "private"
+                media.publication_status = "draft"
+                self.session.commit()
+                path = self._school_dir(Path(tmp), 1, "Test School", "videos") / "video_a.mp4"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(mp4_bytes())
+
+                details = self.router.media_details(
+                    media.media_id, db=self.session, school_id=1, current_user=_subadmin()
+                )
+                query = parse_qs(urlparse(details["preview_url"]).query)
+                self.assertEqual(query["audience"][0], "subadmin:8")
+                kwargs = {
+                    "filename": "video_a.mp4", "expires": query["expires"][0],
+                    "token": query["token"][0], "audience": query["audience"][0],
+                    "db": self.session,
+                }
+                response = self.router.serve_media_file(**kwargs)
+                self.assertEqual(response.media_type, "video/mp4")
+
+                # A forged audience role that matches no defined role must
+                # still be refused even with a valid signature.
+                forged = signed_media_url(
+                    media.media_id, media.school_id, media.file_url,
+                    expires_in=60, audience="school_admin:8",
+                )
+                forged_query = parse_qs(urlparse(forged).query)
+                with self.assertRaises(NotFoundError):
+                    self.router.serve_media_file(
+                        "video_a.mp4", expires=forged_query["expires"][0],
+                        token=forged_query["token"][0],
+                        audience=forged_query["audience"][0], db=self.session,
+                    )
+
+    def test_album_write_responses_carry_management_metadata(self):
+        """Teacher album create/update responses keep the ownership and
+        publication fields the portal needs for edit/delete actions; the
+        parent read model stays deliberately narrow."""
+        from schemas import ParentAlbumRead, GalleryAlbumCreate, GalleryAlbumUpdate
+
+        created = self.router.create_gallery_album(
+            payload=GalleryAlbumCreate(
+                title="Term Trip", visibility="parents", publication_status="draft",
+            ),
+            background_tasks=None, db=self.session, school_id=1, current_user=_teacher(7),
+        )
+        self.assertEqual(created.visibility, "parents")
+        self.assertEqual(created.publication_status, "draft")
+        self.assertEqual(created.created_by, 7)
+        self.assertIsNotNone(created.created_at)
+        self.assertIsNone(created.academic_year_id)
+
+        updated = self.router.update_gallery_album(
+            album_id=created.album_id,
+            payload=GalleryAlbumUpdate(publication_status="published"),
+            background_tasks=None, db=self.session, school_id=1, current_user=_teacher(7),
+        )
+        self.assertEqual(updated.publication_status, "published")
+        self.assertEqual(updated.created_by, 7)
+        self.assertIsNotNone(updated.created_at)
+
+        self.assertNotIn("visibility", ParentAlbumRead.model_fields)
+        self.assertNotIn("created_by", ParentAlbumRead.model_fields)
 
     def test_admin_mine_gallery_filter_limits_items_and_counts(self):
         result = self.router.teacher_gallery_page(

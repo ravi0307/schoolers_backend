@@ -143,7 +143,25 @@ def _can_access(db: Session, user: CurrentUser, resource: LearningResource) -> b
         return False
     if user.role == "teacher":
         return teacher_scope.can_monitor_class(db, teacher_scope.require_teacher_actor(user), resource.class_id, school_id=resource.school_id)
+    # Staff share the teacher's read-only class scope: they may open
+    # class-visible resources for classes they monitor, but can never edit
+    # or delete a resource they did not upload (see _require_owner).
+    if user.role == "staff":
+        return teacher_scope.can_monitor_class(db, user.linked_person_id, resource.class_id, school_id=resource.school_id)
     return False
+
+
+def _monitored_class_ids(db: Session, user: CurrentUser, school_id: int) -> list[int]:
+    """Class ids whose class-visible resources this reader may list."""
+    if user.linked_person_id is None:
+        return []
+    return [
+        row.class_id
+        for row in db.query(SchoolClass.class_id)
+        .filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True))
+        .all()
+        if teacher_scope.can_monitor_class(db, user.linked_person_id, row.class_id, school_id=school_id)
+    ]
 
 
 def _require_owner(user: CurrentUser, resource: LearningResource, verb: str) -> None:
@@ -171,8 +189,13 @@ def list_resources(
 ):
     query = db.query(LearningResource).filter(LearningResource.school_id == school_id, LearningResource.is_active.is_(True))
     if user.role == "teacher":
-        actor = teacher_scope.require_teacher_actor(user)
-        allowed = [row.class_id for row in db.query(SchoolClass.class_id).filter(SchoolClass.school_id == school_id, SchoolClass.is_active.is_(True)).all() if teacher_scope.can_monitor_class(db, actor, row.class_id, school_id=school_id)]
+        # Raises when the teacher account isn't linked to a staff record.
+        teacher_scope.require_teacher_actor(user)
+        allowed = _monitored_class_ids(db, user, school_id)
+        query = query.filter((LearningResource.uploader_user_id == user.user_id) | ((LearningResource.visibility == "class") & LearningResource.class_id.in_(allowed)))
+    elif user.role == "staff":
+        # Staff read the same class-visible pool teachers do, read-only.
+        allowed = _monitored_class_ids(db, user, school_id)
         query = query.filter((LearningResource.uploader_user_id == user.user_id) | ((LearningResource.visibility == "class") & LearningResource.class_id.in_(allowed)))
     elif not is_school_admin(user.role):
         query = query.filter(LearningResource.uploader_user_id == user.user_id)

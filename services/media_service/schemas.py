@@ -89,6 +89,22 @@ class ParentAlbumRead(BaseModel):
     media_count: int = 0
 
 
+class TeacherAlbumRead(ParentAlbumRead):
+    """Write-response variant for the teacher album endpoints.
+
+    The teacher portal needs ownership and publication metadata to decide
+    which edit/delete actions to offer, so these fields must survive the
+    response model. The parent read endpoints deliberately keep the narrower
+    ParentAlbumRead shape.
+    """
+
+    visibility: str | None = None
+    publication_status: str | None = None
+    created_by: int | None = None
+    created_at: datetime | None = None
+    academic_year_id: int | None = None
+
+
 class ParentAlbumPage(BaseModel):
     items: list[ParentAlbumRead]
     total: int

@@ -62,6 +62,7 @@ from schemas import (
     ParentGalleryMediaRead,
     ParentGalleryPage,
     ParentGallerySummaryRead,
+    TeacherAlbumRead,
 )
 
 router = APIRouter(prefix="/media", tags=["media"])
@@ -743,7 +744,11 @@ def _serve_media_file(file_path, expires, token, db, audience=None):
         except (AttributeError, ValueError):
             raise NotFoundError("File not found") from None
         owner_preview = role in {"teacher", "staff"} and media.uploader_user_id == audience_user_id
-        admin_preview = role in {"admin", "school_admin"} and is_school_admin(role)
+        # The audience role string comes from the signed URL we issued, so it
+        # must be validated against the same predicate that defines admin
+        # access everywhere else — this keeps Sub-Admin previews working
+        # (the literal "school_admin" string matches no defined role).
+        admin_preview = is_school_admin(role)
         if not media.is_active or not (owner_preview or admin_preview):
             raise NotFoundError("File not found")
 
@@ -1351,7 +1356,7 @@ def _notify_gallery(
         schedule_deliveries(background_tasks, created)
 
 
-@router.post("/gallery/albums", response_model=ParentAlbumRead, status_code=201)
+@router.post("/gallery/albums", response_model=TeacherAlbumRead, status_code=201)
 def create_gallery_album(
     payload: GalleryAlbumCreate,
     background_tasks: BackgroundTasks = None,
@@ -1378,7 +1383,7 @@ def create_gallery_album(
             event_key=f"album:{album.album_id}:published",
             album_id=album.album_id,
         )
-    return ParentAlbumRead.model_validate(
+    return TeacherAlbumRead.model_validate(
         repo.album_view_for_write(db, school_id, album.album_id)
     )
 
@@ -1528,7 +1533,7 @@ def managed_gallery_albums(
     return {"items": [repo.album_view_for_write(db, school_id, a.album_id) for a in albums], "total": total, "page": page, "page_size": page_size, "total_pages": (total + page_size - 1) // page_size}
 
 
-@router.patch("/gallery/albums/{album_id}", response_model=ParentAlbumRead)
+@router.patch("/gallery/albums/{album_id}", response_model=TeacherAlbumRead)
 def update_gallery_album(
     album_id: int,
     payload: GalleryAlbumUpdate,
@@ -1559,7 +1564,7 @@ def update_gallery_album(
             event_key=f"album:{album.album_id}:updated",
             album_id=album.album_id,
         )
-    return ParentAlbumRead.model_validate(
+    return TeacherAlbumRead.model_validate(
         repo.album_view_for_write(db, school_id, album_id)
     )
 

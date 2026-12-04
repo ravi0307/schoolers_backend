@@ -56,5 +56,45 @@ class LearningResourceValidationTests(unittest.TestCase):
                 self.assertEqual(resolve_document_path("notes.pdf", 41, "Renamed Academy"), expected)
 
 
+class StaffReadScopeTests(unittest.TestCase):
+    """Staff share the teacher's read-only class scope on class-visible
+    resources: they may view and download what teachers in the same class
+    see, but ownership rules for edits and deletes are untouched."""
+
+    def _resource(self, visibility="class", class_id=5, uploader_user_id=7):
+        return LearningResource(
+            school_id=1, uploader_user_id=uploader_user_id,
+            visibility=visibility, class_id=class_id,
+        )
+
+    def test_staff_monitoring_the_class_can_read_class_resources(self):
+        staff = CurrentUser(user_id=9, role="staff", school_id=1, linked_person_id=9)
+        with patch("common.teacher_scope.can_monitor_class", return_value=True) as monitor:
+            self.assertTrue(_can_access(None, staff, self._resource()))
+            monitor.assert_called_once_with(None, 9, 5, school_id=1)
+
+    def test_staff_outside_the_class_scope_cannot_read(self):
+        staff = CurrentUser(user_id=9, role="staff", school_id=1, linked_person_id=9)
+        with patch("common.teacher_scope.can_monitor_class", return_value=False):
+            self.assertFalse(_can_access(None, staff, self._resource()))
+
+    def test_staff_private_resources_stay_restricted(self):
+        staff = CurrentUser(user_id=9, role="staff", school_id=1, linked_person_id=9)
+        with patch("common.teacher_scope.can_monitor_class", return_value=True):
+            self.assertFalse(_can_access(None, staff, self._resource(visibility="private")))
+
+    def test_unlinked_staff_account_reads_nothing(self):
+        # can_monitor_class refuses a missing staff id without touching the db.
+        staff = CurrentUser(user_id=9, role="staff", school_id=1, linked_person_id=None)
+        self.assertFalse(_can_access(None, staff, self._resource()))
+
+    def test_staff_cannot_edit_or_delete_resources_they_did_not_upload(self):
+        staff = CurrentUser(user_id=9, role="staff", school_id=1, linked_person_id=9)
+        with patch("common.teacher_scope.can_monitor_class", return_value=True):
+            with self.assertRaises(ForbiddenError):
+                _require_owner(staff, self._resource(), "edit")
+            _require_owner(staff, self._resource(uploader_user_id=9), "delete")
+
+
 if __name__ == "__main__":
     unittest.main()
