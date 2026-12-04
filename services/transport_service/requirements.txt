@@ -6,3 +6,7 @@ python-jose[cryptography]
 passlib[bcrypt]
 python-multipart
 pydantic-settings
+
+# fastapi 0.165 telemetry calls opentelemetry._logs.get_logger(name, version,
+# provider); opentelemetry-api 1.46 dropped that signature and breaks TestClient.
+opentelemetry-api<1.46
