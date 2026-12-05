@@ -14,6 +14,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from common.database import Base
+from common.models import School, Staff, StaffSalary, StaffAttendance, LeaveRequest, TimetableEntry, SchoolClass, Subject, Period
 from common.dependencies import CurrentUser
 from common.exceptions import ForbiddenError
 import sys
@@ -27,7 +28,21 @@ class MyReportsRedesignTests(unittest.TestCase):
     def setUpClass(cls):
         cls.engine = create_engine("sqlite:///:memory:", echo=False)
         cls.SessionLocal = sessionmaker(bind=cls.engine)
-        Base.metadata.create_all(cls.engine)
+        # Create only the tables needed for My Reports tests to avoid
+        # SQLite incompatibility with JSONB columns (e.g., website_builder_sites.draft)
+        required_tables = [
+            School.__table__,
+            Staff.__table__,
+            StaffSalary.__table__,
+            StaffAttendance.__table__,
+            LeaveRequest.__table__,
+            TimetableEntry.__table__,
+            SchoolClass.__table__,
+            Subject.__table__,
+            Period.__table__,
+        ]
+        for table in required_tables:
+            table.create(cls.engine, checkfirst=True)
 
     def setUp(self):
         self.db = self.SessionLocal()
