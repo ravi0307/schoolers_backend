@@ -19,6 +19,7 @@ from schemas import (
     StudentReportPage,
     StaffReportPage,
     TeacherDashboardRead,
+    MyReportDashboardRead,
 )
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -281,3 +282,106 @@ def staff_report(
     if report is None:
         raise NotFoundError("Staff not found")
     return report
+
+
+# ---- My Reports teacher-scoped report endpoints ---------------------------
+#
+# Identity is resolved from current_user.linked_person_id only. No staff id,
+# class id or school id is accepted from the caller, so these cannot be pointed
+# at a colleague's records.
+
+
+@router.get("/teacher/dashboard", response_model=MyReportDashboardRead)
+def my_report_dashboard(
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """Aggregated My Reports dashboard for the signed-in teacher.
+
+    Returns attendance, salary, leave and teaching summaries composed from the
+    same source tables the existing staff self-service endpoints already read.
+    """
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This account isn't linked to a teacher record")
+    summary = repo.my_report_dashboard(
+        db, school_id, current_user.linked_person_id
+    )
+    if summary is None:
+        raise ForbiddenError("This account isn't linked to an active teacher record")
+    return summary
+
+
+@router.get("/teacher/attendance")
+def my_report_attendance(
+    month: str | None = Query(None, pattern=MONTH_PATTERN),
+    year: int | None = Query(None, ge=1900, le=2200),
+    date_from: date | None = Query(None),
+    date_to: date | None = Query(None),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """Teacher's personal attendance summary and daily rows.
+
+    The month/year/date filters narrow the caller's own register. Identity is
+    still resolved from the session, so no filter can point the query at a
+    colleague.
+    """
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This account isn't linked to a teacher record")
+    return repo.my_report_attendance_summary(
+        db, school_id, current_user.linked_person_id,
+        month=month, year=year, date_from=date_from, date_to=date_to,
+    )
+
+
+@router.get("/teacher/salary/history")
+def my_report_salary_history(
+    year: int | None = Query(None, ge=1900, le=2200),
+    month: str | None = Query(None, pattern=MONTH_PATTERN),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """Teacher's salary history records, optionally narrowed to a period."""
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This account isn't linked to a teacher record")
+    return repo.my_report_salary_history(
+        db, school_id, current_user.linked_person_id, year=year, month=month,
+    )
+
+
+@router.get("/teacher/leave")
+def my_report_leave(
+    year: int | None = Query(None, ge=1900, le=2200),
+    leave_type: str | None = Query(None, max_length=30),
+    status: str | None = Query(None, max_length=10),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """Teacher's leave summary and history."""
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This account isn't linked to a teacher record")
+    return repo.my_report_leave_summary(
+        db, school_id, current_user.linked_person_id,
+        year=year, leave_type=leave_type, status=status,
+    )
+
+
+@router.get("/teacher/teaching")
+def my_report_teaching(
+    academic_year: str | None = Query(None, max_length=20),
+    term: str | None = Query(None, max_length=40),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """Teacher's teaching activity and workload summary."""
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This account isn't linked to a teacher record")
+    return repo.my_report_teaching_summary(
+        db, school_id, current_user.linked_person_id,
+        academic_year=academic_year, term=term,
+    )
