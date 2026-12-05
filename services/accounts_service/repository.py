@@ -275,6 +275,11 @@ def record_salary(db: Session, school_id: int, data: dict) -> dict:
     )
     if existing:
         existing.amount = data["amount"]
+        # Breakdown keys are only touched when the payload carries them, so an
+        # older caller that knows nothing about payslip detail cannot erase it.
+        for key in ("basic_salary", "allowances", "deductions", "gross_salary"):
+            if key in data:
+                setattr(existing, key, data.get(key))
         # Editing the figure is not a second payment, so the paid date is kept
         # unless one is explicitly sent.
         if data.get("paid_on") is not None:
@@ -292,6 +297,10 @@ def record_salary(db: Session, school_id: int, data: dict) -> dict:
             staff_id=staff.staff_id,
             month=data["month"],
             amount=data["amount"],
+            basic_salary=data.get("basic_salary"),
+            allowances=data.get("allowances"),
+            deductions=data.get("deductions"),
+            gross_salary=data.get("gross_salary"),
             # Recording a payment without a date means it was paid today.
             paid_on=data.get("paid_on") or date.today(),
             note=data.get("note"),
@@ -303,6 +312,10 @@ def record_salary(db: Session, school_id: int, data: dict) -> dict:
         "staff_id": row.staff_id,
         "month": row.month,
         "amount": _amount(row.amount),
+        "basic_salary": _amount(row.basic_salary) if row.basic_salary is not None else None,
+        "allowances": _amount(row.allowances) if row.allowances is not None else None,
+        "deductions": _amount(row.deductions) if row.deductions is not None else None,
+        "gross_salary": _amount(row.gross_salary) if row.gross_salary is not None else None,
         "paid_on": row.paid_on,
         "note": row.note,
     }

@@ -1,3 +1,4 @@
+from __future__ import annotations
 from datetime import date, datetime, time
 
 from pydantic import BaseModel
@@ -771,3 +772,179 @@ class TeacherDashboardRead(BaseModel):
     leave_visibility: list[TeacherLeaveVisibilityClass] = []
     upcoming_activities: list[TeacherUpcomingActivityRead] = []
     recent_broadcasts: list[TeacherRecentBroadcastRead] = []
+
+
+# ---- My Reports teacher-scoped reports ----------------------------------
+#
+# Each endpoint below returns the authenticated teacher's own personal records
+# only. Identity is resolved from current_user.linked_person_id -- no staff id
+# is ever accepted from the caller -- so these cannot be pointed at a colleague.
+
+
+class MyReportDashboardRead(BaseModel):
+    """Aggregated view of teacher's personal reports - KPI cards and summary data."""
+    staff_id: int
+    name: str
+    role_title: str | None = None
+    employee_id: str | None = None
+    designation: str | None = None
+    department: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    today: date
+    # The summaries are composed dicts that evolve with the source modules;
+    # typing them as models here would silently drop newly-added keys.
+    attendance_summary: dict | None = None
+    salary_summary: dict | None = None
+    leave_summary: dict | None = None
+    teaching_summary: dict | None = None
+    recent_reports: list[dict] = []
+
+
+class MyReportAttendanceSummary(BaseModel):
+    """Summary cards for attendance report."""
+    total_working_days: int = 0
+    present_days: int = 0
+    absent_days: int = 0
+    approved_leave_days: int = 0
+    half_days: int = 0
+    attendance_percentage: float | None = None
+    trend_data: list[dict] = []
+    days: list[dict] = []
+
+
+class MyReportTrendPoint(BaseModel):
+    """Monthly attendance trend point."""
+    month: str | None = None
+    label: str | None = None
+    present: int = 0
+    absent: int = 0
+    leave: int = 0
+    marked: int = 0
+    percentage: float | None = None
+
+
+class MyReportSalarySummary(BaseModel):
+    """Summary cards for salary report."""
+    latest_salary: MyReportSalaryRecord | None = None
+    salary_history: list[MyReportSalaryRecord] = []
+    total_paid: float = 0.0
+    outstanding_months: int = 0
+
+
+class MyReportSalaryRecord(BaseModel):
+    """Single salary record. Breakdown fields are None when not recorded."""
+    salary_id: int | None = None
+    month: str
+    amount: float
+    net_salary: float | None = None
+    basic_salary: float | None = None
+    allowances: float | None = None
+    deductions: float | None = None
+    gross_salary: float | None = None
+    paid_on: date | None = None
+    status: str  # Paid, Pending, etc.
+    note: str | None = None
+    generated_on: date | None = None
+
+
+class MyReportLeaveSummary(BaseModel):
+    """Summary cards for leave report.
+
+    Allocated/remaining leave are left null: leave entitlement is school
+    policy and not stored in any table, so we never invent a balance.
+    """
+    used_leave_days: int = 0
+    pending_requests: int = 0
+    approved_requests: int = 0
+    rejected_requests: int = 0
+    total_allocation: int | None = None
+    remaining_leave: int | None = None
+
+
+class MyReportTeachingSummary(BaseModel):
+    """Summary cards for teaching activity report."""
+    assigned_classes: int = 0
+    assigned_subjects: int = 0
+    weekly_periods: int = 0
+    estimated_hours_week: float = 0.0
+
+
+class MyReportRecentReport(BaseModel):
+    """Single row in the Recent Reports table."""
+    report: str
+    period: str
+    generated_date: date
+    action: str
+
+
+class MyReportLeaveRecord(BaseModel):
+    """Single leave record row."""
+    leave_id: int
+    leave_type: str
+    from_date: date
+    to_date: date
+    days: int
+    applied_on: date | None = None
+    status: str
+    reason: str | None = None
+    review_remark: str | None = None
+
+
+class MyReportTeachingRow(BaseModel):
+    """Single teaching activity row."""
+    class_id: int
+    class_name: str
+    subject_id: int | None = None
+    subject_name: str | None = None
+    weekly_periods: int = 0
+    scheduled_hours: float = 0.0
+
+
+class MyReportAttendanceDay(BaseModel):
+    """Single attendance day record."""
+    date: date
+    status: str
+    check_in: time | None = None
+    check_out: time | None = None
+    working_hours: float | None = None
+    remarks: str | None = None
+
+
+class MyReportSalaryDetail(BaseModel):
+    """Single salary detail record."""
+    record_id: int
+    month: str
+    amount: float
+    paid_on: date | None = None
+    status: str
+    generated_on: date | None = None
+
+
+class MyReportLeaveDetail(BaseModel):
+    """Single leave detail record."""
+    request_id: int
+    request_type: str
+    from_date: date
+    to_date: date
+    days: int
+    status: str
+    reason: str | None = None
+    application_date: date | None = None
+    reviewer: str | None = None
+
+
+class MyReportTeachingDetail(BaseModel):
+    """Single teaching activity detail."""
+    class_id: int
+    class_name: str
+    subject_id: int | None = None
+    subject_name: str | None = None
+    period_id: int | None = None
+    period_start_time: time | None = None
+    period_end_time: time | None = None
+    teacher_id: int | None = None
+    teacher_name: str | None = None
+    day_of_week: str
+    date: date
+    is_active_on_date: bool = False
