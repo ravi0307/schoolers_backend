@@ -848,6 +848,7 @@ def _staff_or_none(db: Session, school_id: int, staff_id: int):
 def _attendance_days(db: Session, school_id: int, staff_id: int,
                      month: str | None) -> list[dict]:
     """Every marked day, newest first, optionally narrowed to one 'YYYY-MM'."""
+    _validate_month(month)
     q = db.query(
         StaffAttendance.date, StaffAttendance.status,
         StaffAttendance.check_in, StaffAttendance.check_out,
@@ -857,10 +858,12 @@ def _attendance_days(db: Session, school_id: int, staff_id: int,
         StaffAttendance.school_id == school_id,
     )
     if month:
-        year, mon = int(month[:4]), int(month[5:7])
+        month_start = _period_month(month)
+        nxt = date(month_start.year + (month_start.month == 12),
+                   month_start.month % 12 + 1, 1)
         q = q.filter(
-            StaffAttendance.date >= date(year, mon, 1),
-            StaffAttendance.date < date(year + (mon == 12), mon % 12 + 1, 1),
+            StaffAttendance.date >= month_start,
+            StaffAttendance.date < nxt,
         )
     return [
         {
@@ -880,15 +883,18 @@ def _attendance_counts(db: Session, school_id: int, staff_id: int,
                        month: str | None) -> dict:
     """Present/absent/leave/half-day tallies over the whole register, or one
     month when `month` is given."""
+    _validate_month(month)
     q = db.query(StaffAttendance.status, func.count()).filter(
         StaffAttendance.staff_id == staff_id,
         StaffAttendance.school_id == school_id,
     )
     if month:
-        year, mon = int(month[:4]), int(month[5:7])
+        month_start = _period_month(month)
+        nxt = date(month_start.year + (month_start.month == 12),
+                   month_start.month % 12 + 1, 1)
         q = q.filter(
-            StaffAttendance.date >= date(year, mon, 1),
-            StaffAttendance.date < date(year + (mon == 12), mon % 12 + 1, 1),
+            StaffAttendance.date >= month_start,
+            StaffAttendance.date < nxt,
         )
     counts = dict(q.group_by(StaffAttendance.status).all())
     return _staff_status_counts(counts)
@@ -2890,9 +2896,23 @@ def _period_month(month: str | None) -> date | None:
     if not month:
         return None
     try:
-        return date(int(month[:4]), int(month[5:7]), 1)
+        year, month_num = int(month[:4]), int(month[5:7])
     except (ValueError, TypeError):
         return None
+    # Validate month bounds: reject months outside 1-12 or years outside a reasonable range.
+    if not (1 <= month_num <= 12) or not (1900 <= year <= 2100):
+        return None
+    try:
+        return date(year, month_num, 1)
+    except (ValueError, TypeError):
+        return None
+
+
+def _validate_month(month: str | None) -> None:
+    """Raise ValueError if month is present but invalid (out of bounds)."""
+    if month is not None:
+        if _period_month(month) is None:
+            raise ValueError(f"Invalid month: {month}. Must be YYYY-MM with month 01-12 and year 1900-2100.")
 
 
 def _time_minutes(value) -> int | None:
@@ -2956,6 +2976,10 @@ def _my_attendance_rows(
     date_to: date | None = None,
 ) -> list[dict]:
     """Attendance rows oldest-first, with working hours where both punches exist."""
+    # Validate month bounds before applying filter. Reject invalid months
+    # instead of silently dropping the filter.
+    _validate_month(month)
+
     q = db.query(
         StaffAttendance.date,
         StaffAttendance.status,
@@ -3070,18 +3094,19 @@ def _salary_breakdown(record: dict) -> dict:
     `amount` is always the net figure the ledger stores. Gross and deductions
     are returned only when the row actually carries them; otherwise they stay
     None so the UI shows "not recorded" instead of a fabricated split.
+
+    Unrecorded breakdown components remain None. They are not derived from
+    partial data (e.g., missing allowances are not treated as zero).
     """
     net = float(record["amount"])
     basic = record.get("basic_salary")
     allowances = record.get("allowances")
     deductions = record.get("deductions")
     gross = record.get("gross_salary")
-    if gross is None and basic is not None:
-        gross = float(basic) + float(allowances or 0)
-    if deductions is None and gross is not None:
-        deductions = round(float(gross) - net, 2)
-    if gross is None and deductions is not None:
-        gross = round(net + float(deductions), 2)
+
+    # Do not derive missing components. If the ledger didn't record it,
+    # the report shows None so the UI can display "not recorded".
+    # Only pass through values that were actually stored.
     return {
         "salary_id": record.get("salary_id"),
         "month": record["month"],
@@ -3152,6 +3177,11 @@ def my_report_leave_summary(
     matching the existing leave service. Filters are applied server-side; the
     identity is still the authenticated staff member, never a caller-supplied
     name or id.
+
+    NOTE: The LeaveRequest table currently lacks a staff_id column, so the
+    query filters by requester_name. If two teachers in the same school share
+    a name, their leave requests will be conflated. A schema migration adding
+    staff_id to LeaveRequest is required to fully resolve this.
     """
     staff = _staff_or_none(db, school_id, linked_person_id)
     name = staff.name if staff else None
@@ -3170,6 +3200,7 @@ def my_report_leave_summary(
         LeaveRequest.school_id == school_id,
         LeaveRequest.requester_name == name,
         LeaveRequest.requester_type == "Teacher",
+        LeaveRequest.is_active.is_(True),
     )
     if year:
         q = q.filter(

@@ -312,6 +312,14 @@ def my_report_dashboard(
     return summary
 
 
+def _resolve_teacher(db: Session, school_id: int, linked_person_id: int):
+    """Resolve the staff record for the linked person. Raises 403 if not found."""
+    staff = repo._staff_or_none(db, school_id, linked_person_id)
+    if staff is None:
+        raise ForbiddenError("This account isn't linked to an active teacher record in this school")
+    return staff
+
+
 @router.get("/teacher/attendance")
 def my_report_attendance(
     month: str | None = Query(None, pattern=MONTH_PATTERN),
@@ -330,6 +338,7 @@ def my_report_attendance(
     """
     if not current_user.linked_person_id:
         raise ForbiddenError("This account isn't linked to a teacher record")
+    _resolve_teacher(db, school_id, current_user.linked_person_id)
     return repo.my_report_attendance_summary(
         db, school_id, current_user.linked_person_id,
         month=month, year=year, date_from=date_from, date_to=date_to,
@@ -347,6 +356,7 @@ def my_report_salary_history(
     """Teacher's salary history records, optionally narrowed to a period."""
     if not current_user.linked_person_id:
         raise ForbiddenError("This account isn't linked to a teacher record")
+    _resolve_teacher(db, school_id, current_user.linked_person_id)
     return repo.my_report_salary_history(
         db, school_id, current_user.linked_person_id, year=year, month=month,
     )
@@ -364,6 +374,7 @@ def my_report_leave(
     """Teacher's leave summary and history."""
     if not current_user.linked_person_id:
         raise ForbiddenError("This account isn't linked to a teacher record")
+    _resolve_teacher(db, school_id, current_user.linked_person_id)
     return repo.my_report_leave_summary(
         db, school_id, current_user.linked_person_id,
         year=year, leave_type=leave_type, status=status,
@@ -378,6 +389,14 @@ def my_report_teaching(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher")),
 ):
+    """Teacher's teaching activity and workload summary."""
+    if not current_user.linked_person_id:
+        raise ForbiddenError("This account isn't linked to a teacher record")
+    _resolve_teacher(db, school_id, current_user.linked_person_id)
+    return repo.my_report_teaching_summary(
+        db, school_id, current_user.linked_person_id,
+        academic_year=academic_year, term=term,
+    )
     """Teacher's teaching activity and workload summary."""
     if not current_user.linked_person_id:
         raise ForbiddenError("This account isn't linked to a teacher record")
