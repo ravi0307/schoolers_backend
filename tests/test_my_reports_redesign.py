@@ -20,10 +20,40 @@ from common.database import Base
 from common.models import School, Staff, StaffSalary, StaffAttendance, LeaveRequest, TimetableEntry, SchoolClass, Subject, Period
 from common.dependencies import CurrentUser, get_db, require_school_scope, require_role, get_current_user
 from common.exceptions import ForbiddenError, UnauthorizedError
+
+import importlib.util
 import sys
-sys.path.insert(0, 'services/reports_service')
-from router import router
-from repository import my_report_dashboard, my_report_attendance_summary, my_report_salary_history, my_report_leave_summary, my_report_teaching_summary, _validate_month
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPORTS_DIR = ROOT / "services" / "reports_service"
+
+# The reports service resolves flat module names ("router", "repository",
+# "schemas") through sys.path. Those names are shared with other services
+# (e.g. leave_service), so snapshot and restore sys.modules around the import
+# to avoid polluting module resolution for the rest of the test suite.
+_SHARED_MODULE_NAMES = ("router", "repository", "schemas")
+_saved_modules = {name: sys.modules.pop(name, None) for name in _SHARED_MODULE_NAMES}
+_saved_sys_path = list(sys.path)
+sys.path.insert(0, str(REPORTS_DIR))
+try:
+    _reports_router_module = importlib.import_module("router")
+    _reports_repository_module = importlib.import_module("repository")
+finally:
+    sys.path[:] = _saved_sys_path
+    for _name in _SHARED_MODULE_NAMES:
+        if _saved_modules[_name] is not None:
+            sys.modules[_name] = _saved_modules[_name]
+        else:
+            sys.modules.pop(_name, None)
+
+router = _reports_router_module.router
+my_report_dashboard = _reports_repository_module.my_report_dashboard
+my_report_attendance_summary = _reports_repository_module.my_report_attendance_summary
+my_report_salary_history = _reports_repository_module.my_report_salary_history
+my_report_leave_summary = _reports_repository_module.my_report_leave_summary
+my_report_teaching_summary = _reports_repository_module.my_report_teaching_summary
+_validate_month = _reports_repository_module._validate_month
 
 
 class MyReportsRedesignTests(unittest.TestCase):
