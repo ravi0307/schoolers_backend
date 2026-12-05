@@ -16,6 +16,7 @@ from sqlalchemy import case, func, distinct, or_
 from sqlalchemy.orm import Session
 
 from common import teacher_scope, marks_policy
+from common.exceptions import ForbiddenError
 from common.models import (
     AcademicEvent, AcademicYear, Attendance, AttendanceSession, Broadcast,
     Examination, ExaminationSession, ExaminationType, GradeLevel, Holiday, Mark,
@@ -847,6 +848,7 @@ def _staff_or_none(db: Session, school_id: int, staff_id: int):
 def _attendance_days(db: Session, school_id: int, staff_id: int,
                      month: str | None) -> list[dict]:
     """Every marked day, newest first, optionally narrowed to one 'YYYY-MM'."""
+    _validate_month(month)
     q = db.query(
         StaffAttendance.date, StaffAttendance.status,
         StaffAttendance.check_in, StaffAttendance.check_out,
@@ -856,10 +858,12 @@ def _attendance_days(db: Session, school_id: int, staff_id: int,
         StaffAttendance.school_id == school_id,
     )
     if month:
-        year, mon = int(month[:4]), int(month[5:7])
+        month_start = _period_month(month)
+        nxt = date(month_start.year + (month_start.month == 12),
+                   month_start.month % 12 + 1, 1)
         q = q.filter(
-            StaffAttendance.date >= date(year, mon, 1),
-            StaffAttendance.date < date(year + (mon == 12), mon % 12 + 1, 1),
+            StaffAttendance.date >= month_start,
+            StaffAttendance.date < nxt,
         )
     return [
         {
@@ -879,15 +883,18 @@ def _attendance_counts(db: Session, school_id: int, staff_id: int,
                        month: str | None) -> dict:
     """Present/absent/leave/half-day tallies over the whole register, or one
     month when `month` is given."""
+    _validate_month(month)
     q = db.query(StaffAttendance.status, func.count()).filter(
         StaffAttendance.staff_id == staff_id,
         StaffAttendance.school_id == school_id,
     )
     if month:
-        year, mon = int(month[:4]), int(month[5:7])
+        month_start = _period_month(month)
+        nxt = date(month_start.year + (month_start.month == 12),
+                   month_start.month % 12 + 1, 1)
         q = q.filter(
-            StaffAttendance.date >= date(year, mon, 1),
-            StaffAttendance.date < date(year + (mon == 12), mon % 12 + 1, 1),
+            StaffAttendance.date >= month_start,
+            StaffAttendance.date < nxt,
         )
     counts = dict(q.group_by(StaffAttendance.status).all())
     return _staff_status_counts(counts)
@@ -986,10 +993,15 @@ def _salary(db: Session, school_id: int, staff_id: int,
         rows = query.order_by(StaffSalary.month).all()
     records = [
         {
+            "salary_id": row.salary_id,
             "month": row.month,
             "amount": float(row.amount),
             "paid_on": row.paid_on.isoformat() if row.paid_on else None,
             "note": row.note,
+            "basic_salary": float(row.basic_salary) if row.basic_salary is not None else None,
+            "allowances": float(row.allowances) if row.allowances is not None else None,
+            "deductions": float(row.deductions) if row.deductions is not None else None,
+            "gross_salary": float(row.gross_salary) if row.gross_salary is not None else None,
         }
         for row in rows
     ]
@@ -2855,4 +2867,580 @@ def teacher_dashboard(
             class_ids, subject_ids, today, examinations_enabled,
         ),
         "recent_broadcasts": _recent_broadcasts(db, school_id, staff_id),
+    }
+
+
+# ---- My Reports teacher-scoped reports ----------------------------------
+
+# These are new composition helpers that build the per-report aggregates the
+# teacher dashboard consumes. They reuse the same source tables as the existing
+# staff_self_summary / leave / timetable endpoints and never accept a staff id
+# from the caller -- only current_user.linked_person_id.
+
+MONTH_LABELS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+
+def _month_label(month: str) -> str:
+    """"2025-01" -> "Jan 2025". A malformed value is returned untouched."""
+    try:
+        return f"{MONTH_LABELS[int(month[5:7]) - 1]} {month[:4]}"
+    except (ValueError, IndexError):
+        return month
+
+
+def _period_month(month: str | None) -> date | None:
+    """The first day of a "YYYY-MM" bucket, or None when it is absent/invalid."""
+    if not month:
+        return None
+    try:
+        year, month_num = int(month[:4]), int(month[5:7])
+    except (ValueError, TypeError):
+        return None
+    # Validate month bounds: reject months outside 1-12 or years outside a reasonable range.
+    if not (1 <= month_num <= 12) or not (1900 <= year <= 2100):
+        return None
+    try:
+        return date(year, month_num, 1)
+    except (ValueError, TypeError):
+        return None
+
+
+def _validate_month(month: str | None) -> None:
+    """Raise ValueError if month is present but invalid (out of bounds)."""
+    if month is not None:
+        if _period_month(month) is None:
+            raise ValueError(f"Invalid month: {month}. Must be YYYY-MM with month 01-12 and year 1900-2100.")
+
+
+def _time_minutes(value) -> int | None:
+    """Minutes since midnight for a datetime.time or "HH:MM[:SS]" string."""
+    if value is None:
+        return None
+    if isinstance(value, time):
+        return value.hour * 60 + value.minute
+    try:
+        h, m = str(value).split(":")[:2]
+        return int(h) * 60 + int(m)
+    except (ValueError, TypeError):
+        return None
+
+
+def _working_hours(check_in, check_out) -> float | None:
+    """Elapsed hours between two clock times, or None when either is missing.
+
+    This is a subtraction of two recorded times -- it is not a payroll or
+    attendance rule, and a missing punch is never guessed at.
+    """
+    start = _time_minutes(check_in)
+    end = _time_minutes(check_out)
+    if start is None or end is None or end < start:
+        return None
+    return round((end - start) / 60.0, 2)
+
+
+def _my_report_identity(db: Session, school_id: int, staff_id: int) -> dict | None:
+    """Safe display identity for the signed-in staff member."""
+    staff = _staff_or_none(db, school_id, staff_id)
+    if staff is None:
+        return None
+    prefix = {
+        "teacher": "TCH", "staff": "STF", "pilot": "PLT", "admin": "ADM",
+    }.get(staff.person_type, "EMP")
+    return {
+        "staff_id": staff.staff_id,
+        "name": staff.name,
+        "role_title": staff.role_title,
+        "designation": staff.role_title or staff.role,
+        # No department column exists; the role title is the closest stored
+        # organisational label, and the UI shows it as such rather than
+        # inventing a department.
+        "department": staff.role_title or staff.role,
+        # No employee-code column exists. This is a stable display code built
+        # from the primary key, not a claim that such a code is stored.
+        "employee_id": f"{prefix}-{staff.staff_id:04d}",
+        "email": staff.email,
+        "phone": staff.phone,
+    }
+
+
+def _my_attendance_rows(
+    db: Session,
+    school_id: int,
+    staff_id: int,
+    month: str | None = None,
+    year: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+) -> list[dict]:
+    """Attendance rows oldest-first, with working hours where both punches exist."""
+    # Validate month bounds before applying filter. Reject invalid months
+    # instead of silently dropping the filter.
+    _validate_month(month)
+
+    q = db.query(
+        StaffAttendance.date,
+        StaffAttendance.status,
+        StaffAttendance.check_in,
+        StaffAttendance.check_out,
+        StaffAttendance.remarks,
+    ).filter(
+        StaffAttendance.staff_id == staff_id,
+        StaffAttendance.school_id == school_id,
+    )
+    month_start = _period_month(month)
+    if month_start is not None:
+        nxt = date(month_start.year + (month_start.month == 12),
+                   month_start.month % 12 + 1, 1)
+        q = q.filter(StaffAttendance.date >= month_start, StaffAttendance.date < nxt)
+    elif year:
+        q = q.filter(
+            StaffAttendance.date >= date(year, 1, 1),
+            StaffAttendance.date < date(year + 1, 1, 1),
+        )
+    if date_from is not None:
+        q = q.filter(StaffAttendance.date >= date_from)
+    if date_to is not None:
+        q = q.filter(StaffAttendance.date <= date_to)
+
+    return [
+        {
+            "date": day,
+            "status": status,
+            "check_in": check_in,
+            "check_out": check_out,
+            "working_hours": _working_hours(check_in, check_out),
+            "remarks": remarks,
+        }
+        for day, status, check_in, check_out, remarks in (
+            q.order_by(StaffAttendance.date.asc()).all()
+        )
+    ]
+
+
+def _attendance_summary_from_rows(rows: list[dict]) -> dict:
+    present = sum(1 for r in rows if r["status"] == "Present")
+    absent = sum(1 for r in rows if r["status"] == "Absent")
+    on_leave = sum(1 for r in rows if r["status"] == "On leave")
+    half_day = sum(1 for r in rows if r["status"] == "Half day")
+    marked = len(rows)
+    pct = round(present * 100.0 / marked, 1) if marked else None
+
+    # Monthly buckets make the dashboard trend a real history rather than a
+    # single point. Holidays/weekly offs never entered the register, so they
+    # are not counted as absences here.
+    buckets: dict[str, dict] = {}
+    for row in rows:
+        key = row["date"].isoformat()[:7]
+        bucket = buckets.setdefault(
+            key, {"month": key, "present": 0, "absent": 0, "leave": 0, "marked": 0}
+        )
+        bucket["marked"] += 1
+        if row["status"] == "Present":
+            bucket["present"] += 1
+        elif row["status"] == "Absent":
+            bucket["absent"] += 1
+        elif row["status"] == "On leave":
+            bucket["leave"] += 1
+    trend = []
+    for key in sorted(buckets):
+        bucket = buckets[key]
+        bucket["label"] = _month_label(key)
+        bucket["percentage"] = (
+            round(bucket["present"] * 100.0 / bucket["marked"], 1)
+            if bucket["marked"] else None
+        )
+        trend.append(bucket)
+
+    return {
+        "total_working_days": marked,
+        "present_days": present,
+        "absent_days": absent,
+        "approved_leave_days": on_leave,
+        "half_days": half_day,
+        "attendance_percentage": pct,
+        "trend_data": trend,
+        "days": rows,
+    }
+
+
+def my_report_attendance_summary(
+    db: Session,
+    school_id: int,
+    linked_person_id: int,
+    month: str | None = None,
+    year: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+) -> dict:
+    """Attendance summary cards + daily rows for one teacher.
+
+    Filters are applied server-side; identity still comes only from
+    `linked_person_id`, so a caller cannot use these parameters to read a
+    colleague's register.
+    """
+    rows = _my_attendance_rows(
+        db, school_id, linked_person_id, month=month, year=year,
+        date_from=date_from, date_to=date_to,
+    )
+    return _attendance_summary_from_rows(rows)
+
+
+def _salary_breakdown(record: dict) -> dict:
+    """Normalise one payroll row into the figures the report can defend.
+
+    `amount` is always the net figure the ledger stores. Gross and deductions
+    are returned only when the row actually carries them; otherwise they stay
+    None so the UI shows "not recorded" instead of a fabricated split.
+
+    Unrecorded breakdown components remain None. They are not derived from
+    partial data (e.g., missing allowances are not treated as zero).
+    """
+    net = float(record["amount"])
+    basic = record.get("basic_salary")
+    allowances = record.get("allowances")
+    deductions = record.get("deductions")
+    gross = record.get("gross_salary")
+
+    # Do not derive missing components. If the ledger didn't record it,
+    # the report shows None so the UI can display "not recorded".
+    # Only pass through values that were actually stored.
+    return {
+        "salary_id": record.get("salary_id"),
+        "month": record["month"],
+        "amount": net,
+        "net_salary": net,
+        "basic_salary": float(basic) if basic is not None else None,
+        "allowances": float(allowances) if allowances is not None else None,
+        "deductions": float(deductions) if deductions is not None else None,
+        "gross_salary": float(gross) if gross is not None else None,
+        "paid_on": record.get("paid_on"),
+        "status": "Paid" if record.get("paid_on") else "Pending",
+        "note": record.get("note"),
+        "generated_on": None,
+    }
+
+
+def my_report_salary_history(
+    db: Session,
+    school_id: int,
+    linked_person_id: int,
+    year: int | None = None,
+    month: str | None = None,
+) -> dict:
+    """Salary history records for one teacher, with optional period filters."""
+    if month:
+        window = [month]
+    elif year:
+        window = [f"{year}-{m:02d}" for m in range(1, 13)]
+    else:
+        window = None
+
+    salary = _salary(
+        db, school_id, linked_person_id, months=12, today=date.today(),
+        window=window,
+    )
+    records = [_salary_breakdown(r) for r in salary["records"]]
+    total_paid = sum(r["amount"] for r in records)
+    latest = records[-1] if records else None
+
+    identity = _my_report_identity(db, school_id, linked_person_id) or {}
+
+    return {
+        **identity,
+        "latest_salary": latest,
+        "salary_history": list(reversed(records)),
+        "total_paid": round(total_paid, 2),
+        "outstanding_months": salary["outstanding_months"],
+        "gross_salary": latest["gross_salary"] if latest else None,
+        "total_deductions": latest["deductions"] if latest else None,
+        "net_salary": latest["net_salary"] if latest else None,
+        "payment_status": latest["status"] if latest else None,
+        "last_payment_date": latest["paid_on"] if latest else None,
+        "generated_on": date.today(),
+    }
+
+
+def my_report_leave_summary(
+    db: Session,
+    school_id: int,
+    linked_person_id: int,
+    year: int | None = None,
+    leave_type: str | None = None,
+    status: str | None = None,
+) -> dict:
+    """Leave summary cards + history rows for one teacher.
+
+    The leave table links a teacher by the stored requester name and type,
+    matching the existing leave service. Filters are applied server-side; the
+    identity is still the authenticated staff member, never a caller-supplied
+    name or id.
+
+    NOTE: The LeaveRequest table currently lacks a staff_id column, so the
+    query filters by requester_name. If two teachers in the same school share
+    a name, their leave requests will be conflated. A schema migration adding
+    staff_id to LeaveRequest is required to fully resolve this.
+    """
+    staff = _staff_or_none(db, school_id, linked_person_id)
+    name = staff.name if staff else None
+    identity = _my_report_identity(db, school_id, linked_person_id) or {}
+
+    q = db.query(
+        LeaveRequest.leave_id,
+        LeaveRequest.leave_type,
+        LeaveRequest.from_date,
+        LeaveRequest.to_date,
+        LeaveRequest.created_at,
+        LeaveRequest.status,
+        LeaveRequest.reason,
+        LeaveRequest.review_remark,
+    ).filter(
+        LeaveRequest.school_id == school_id,
+        LeaveRequest.requester_name == name,
+        LeaveRequest.requester_type == "Teacher",
+        LeaveRequest.is_active.is_(True),
+    )
+    if year:
+        q = q.filter(
+            LeaveRequest.from_date >= date(year, 1, 1),
+            LeaveRequest.from_date < date(year + 1, 1, 1),
+        )
+    if leave_type:
+        q = q.filter(LeaveRequest.leave_type == leave_type)
+    if status:
+        q = q.filter(LeaveRequest.status == status)
+
+    rows = q.order_by(LeaveRequest.from_date.desc()).all()
+
+    history = []
+    for r in rows:
+        days = ((r.to_date - r.from_date).days + 1) if r.from_date and r.to_date else 0
+        history.append({
+            "leave_id": r.leave_id,
+            "leave_type": r.leave_type,
+            "from_date": r.from_date,
+            "to_date": r.to_date,
+            "days": days,
+            "applied_on": r.created_at.date() if r.created_at else None,
+            "status": r.status,
+            "reason": r.reason,
+            "review_remark": r.review_remark,
+        })
+
+    used = sum(h["days"] for h in history if h["status"] == "Approved")
+    pending = sum(1 for h in history if h["status"] == "Pending")
+    approved = sum(1 for h in history if h["status"] == "Approved")
+    rejected = sum(1 for h in history if h["status"] == "Rejected")
+
+    # Leave entitlement is school policy and is not stored in any table, so it
+    # stays null rather than a number we would have to invent.
+    return {
+        **identity,
+        "used_leave_days": used,
+        "pending_requests": pending,
+        "approved_requests": approved,
+        "rejected_requests": rejected,
+        "total_allocation": None,
+        "remaining_leave": None,
+        "history": history,
+        "generated_on": date.today(),
+    }
+
+
+def my_report_teaching_summary(
+    db: Session,
+    school_id: int,
+    linked_person_id: int,
+    academic_year: str | None = None,
+    term: str | None = None,
+) -> dict:
+    """Teaching activity summary cards + rows for one teacher.
+
+    `academic_year`/`term` are accepted for API symmetry with the UI selectors.
+    Timetable entries are a recurring weekly template with no year/term column,
+    so the current template is reported and the values do not narrow it; the
+    report never pretends to have historical timetables it does not store.
+    """
+    entries = (
+        db.query(TimetableEntry, SchoolClass, Subject, Period)
+        .join(SchoolClass, SchoolClass.class_id == TimetableEntry.class_id)
+        .outerjoin(Subject, Subject.subject_id == TimetableEntry.subject_id)
+        .outerjoin(Period, Period.period_id == TimetableEntry.period_id)
+        .filter(
+            TimetableEntry.school_id == school_id,
+            TimetableEntry.staff_id == linked_person_id,
+        )
+        .all()
+    )
+
+    rows = []
+    for entry, cls, subj, period in entries:
+        start_time, end_time = _parse_period_bounds(period.period_time) if period else (None, None)
+        # Stored per-entry times win over the period template.
+        start_time = entry.period_start_time or start_time
+        end_time = entry.period_end_time or end_time
+        hours = None
+        if start_time is not None and end_time is not None:
+            delta = (
+                datetime.combine(date.today(), end_time)
+                - datetime.combine(date.today(), start_time)
+            ).total_seconds() / 3600.0
+            hours = round(delta, 2) if delta > 0 else None
+        rows.append({
+            "class_id": entry.class_id,
+            "class_name": cls.name if cls else f"Class #{entry.class_id}",
+            "subject_id": entry.subject_id,
+            "subject_name": subj.name if subj else None,
+            "period_no": period.period_no if period else None,
+            "start_time": start_time,
+            "end_time": end_time,
+            "day_of_week": entry.day_of_week,
+            "hours": hours,
+        })
+
+    # Grouped assignment view: one row per class + subject.
+    grouped: dict[tuple, dict] = {}
+    for row in rows:
+        key = (row["class_id"], row["subject_id"])
+        item = grouped.setdefault(key, {
+            "class_id": row["class_id"],
+            "class_name": row["class_name"],
+            "subject_id": row["subject_id"],
+            "subject_name": row["subject_name"],
+            "weekly_periods": 0,
+            "scheduled_hours": 0.0,
+        })
+        item["weekly_periods"] += 1
+        item["scheduled_hours"] += row["hours"] or 0.0
+
+    assignments = sorted(
+        grouped.values(),
+        key=lambda item: (item["class_name"], item["subject_name"] or ""),
+    )
+    for item in assignments:
+        item["scheduled_hours"] = round(item["scheduled_hours"], 2)
+
+    # Weekday and subject distribution power the two charts.
+    weekday_order = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    weekday_counts = {day: 0 for day in weekday_order}
+    subject_counts: dict[str, int] = {}
+    for row in rows:
+        if row["day_of_week"] in weekday_counts:
+            weekday_counts[row["day_of_week"]] += 1
+        subject = row["subject_name"] or "Unassigned"
+        subject_counts[subject] = subject_counts.get(subject, 0) + 1
+
+    total_periods = len(rows)
+    total_hours = round(sum(row["hours"] or 0.0 for row in rows), 2)
+
+    by_weekday = [
+        {"day": day, "periods": count}
+        for day, count in weekday_counts.items()
+        if count or day in ("Mon", "Tue", "Wed", "Thu", "Fri")
+    ]
+    by_subject = [
+        {
+            "subject": subject,
+            "periods": count,
+            "percentage": round(count * 100.0 / total_periods, 1) if total_periods else 0,
+        }
+        for subject, count in sorted(subject_counts.items(), key=lambda kv: -kv[1])
+    ]
+
+    identity = _my_report_identity(db, school_id, linked_person_id) or {}
+    return {
+        **identity,
+        "assigned_classes": len({row["class_id"] for row in rows}),
+        "assigned_subjects": len({row["subject_id"] for row in rows if row["subject_id"]}),
+        "weekly_periods": total_periods,
+        "total_scheduled_periods": total_periods,
+        "weekly_hours": total_hours,
+        "estimated_hours_week": total_hours,
+        "by_weekday": by_weekday,
+        "by_subject": by_subject,
+        "assignments": assignments,
+        "rows": rows,
+        "generated_on": date.today(),
+    }
+
+
+def _recent_report_rows(attendance: dict, salary: dict, leave: dict,
+                        teaching: dict) -> list[dict]:
+    """Report index derived from the latest source record of each report.
+
+    The product does not store a generated-report table, so `generated_date`
+    is the date of the newest underlying record the report reads -- not a
+    made-up "viewed" timestamp. A report with no records is omitted.
+    """
+    rows = []
+    days = attendance.get("days") or []
+    if days:
+        rows.append({
+            "report": "Attendance Report",
+            "period": _month_label(days[-1]["date"].isoformat()[:7]),
+            "generated_date": days[-1]["date"],
+            "action": "attendance",
+        })
+    records = salary.get("salary_history") or []
+    if records:
+        latest = salary.get("latest_salary") or records[0]
+        rows.append({
+            "report": "Salary Payslip",
+            "period": _month_label(latest["month"]),
+            "generated_date": (
+                date.fromisoformat(latest["paid_on"]) if latest.get("paid_on")
+                else date.today()
+            ),
+            "action": "salary",
+        })
+    history = leave.get("history") or []
+    if history:
+        years = sorted({h["from_date"].year for h in history if h.get("from_date")})
+        period = f"{years[0]} – {years[-1]}" if len(years) > 1 else str(years[0])
+        applied = [h["applied_on"] for h in history if h.get("applied_on")]
+        rows.append({
+            "report": "Leave History Report",
+            "period": period,
+            "generated_date": max(applied) if applied else date.today(),
+            "action": "leave",
+        })
+    if teaching.get("rows"):
+        rows.append({
+            "report": "Teaching Activity Report",
+            "period": "Current timetable",
+            "generated_date": date.today(),
+            "action": "teaching",
+        })
+    return rows
+
+
+def my_report_dashboard(
+    db: Session,
+    school_id: int,
+    linked_person_id: int,
+) -> dict | None:
+    """Aggregated My Reports dashboard for one teacher."""
+    identity = _my_report_identity(db, school_id, linked_person_id)
+    if identity is None:
+        raise ForbiddenError("This teacher account isn't linked to a teacher record")
+
+    attendance = my_report_attendance_summary(db, school_id, linked_person_id)
+    salary = my_report_salary_history(db, school_id, linked_person_id)
+    teaching = my_report_teaching_summary(db, school_id, linked_person_id)
+
+    # leave_summary is DISABLED: LeaveRequest lacks staff_id, so ownership
+    # cannot be enforced when teachers share a name. Re-enable after a
+    # schema migration adds staff_id to LeaveRequest and backfills verified rows.
+    leave = None
+
+    return {
+        **identity,
+        "today": date.today(),
+        "attendance_summary": attendance,
+        "salary_summary": salary,
+        "leave_summary": None,
+        "teaching_summary": teaching,
+        "recent_reports": _recent_report_rows(attendance, salary, None, teaching),
     }

@@ -2158,12 +2158,21 @@ class StaffSalary(AuditColumnsMixin, Base):
     staff_id = Column(Integer, ForeignKey("staff.staff_id", ondelete="CASCADE"), nullable=False)
     month = Column(String(7), nullable=False)
     # Numeric, not Float: money does not belong in binary floating point.
+    # `amount` remains the net figure the accounts grid has always written.
     amount = Column(Numeric(12, 2), nullable=False)
+    # Optional payslip breakdown. These are NULL for rows recorded before the
+    # My Reports redesign and for schools that only track a net figure. The
+    # report shows them only when present and never invents a split.
+    basic_salary = Column(Numeric(12, 2))
+    allowances = Column(Numeric(12, 2))
+    deductions = Column(Numeric(12, 2))
+    gross_salary = Column(Numeric(12, 2))
     paid_on = Column(Date)
     note = Column(String(200))
 
     __table_args__ = (
         UniqueConstraint("staff_id", "month"),
+        Index("ix_staff_salaries_school_staff_month", "school_id", "staff_id", "month"),
     )
 
 
