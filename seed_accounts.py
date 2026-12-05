@@ -34,6 +34,23 @@ def _paid_on(month: str) -> date:
     return date(int(month[:4]), int(month[5:7]), 28)
 
 
+def _breakdown(net: float) -> dict:
+    """A demo-only payslip split for seeded rows.
+
+    Production rows may leave these NULL; the report then shows only the net
+    figure. Seeding them keeps the redesigned payslip preview populated.
+    """
+    deductions = round(net * 0.1, 2)
+    gross = round(net + deductions, 2)
+    basic = round(gross * 0.7, 2)
+    return {
+        "basic_salary": basic,
+        "allowances": round(gross - basic, 2),
+        "deductions": deductions,
+        "gross_salary": gross,
+    }
+
+
 def seed(engine, salary=DEFAULT_SALARY, fee=DEFAULT_FEE, force=False, months=6, today=None):
     """Seed the grid for the ``months`` ending ``today``.
 
@@ -68,6 +85,8 @@ def seed(engine, salary=DEFAULT_SALARY, fee=DEFAULT_FEE, force=False, months=6, 
                         continue
                     exists.amount = salary
                     exists.paid_on = _paid_on(month)
+                    for key, value in _breakdown(salary).items():
+                        setattr(exists, key, value)
                     salaries += 1
                     continue
                 db.add(
@@ -77,6 +96,7 @@ def seed(engine, salary=DEFAULT_SALARY, fee=DEFAULT_FEE, force=False, months=6, 
                         month=month,
                         amount=salary,
                         paid_on=_paid_on(month),
+                        **_breakdown(salary),
                     )
                 )
                 salaries += 1
