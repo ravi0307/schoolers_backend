@@ -3131,6 +3131,8 @@ def my_report_salary_history(
     month: str | None = None,
 ) -> dict:
     """Salary history records for one teacher, with optional period filters."""
+    # Reject invalid calendar months instead of silently matching nothing.
+    _validate_month(month)
     if month:
         window = [month]
     elif year:
