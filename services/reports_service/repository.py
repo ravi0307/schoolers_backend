@@ -9,6 +9,7 @@ The reporting endpoints aggregate server-side so the tables and the dashboard
 cannot disagree about a percentage, and every query is scoped by school_id at
 the point where the rows are read.
 """
+import calendar
 from datetime import date, datetime, time, timedelta
 from math import ceil
 
@@ -848,7 +849,6 @@ def _staff_or_none(db: Session, school_id: int, staff_id: int):
 def _attendance_days(db: Session, school_id: int, staff_id: int,
                      month: str | None) -> list[dict]:
     """Every marked day, newest first, optionally narrowed to one 'YYYY-MM'."""
-    _validate_month(month)
     q = db.query(
         StaffAttendance.date, StaffAttendance.status,
         StaffAttendance.check_in, StaffAttendance.check_out,
@@ -858,13 +858,12 @@ def _attendance_days(db: Session, school_id: int, staff_id: int,
         StaffAttendance.school_id == school_id,
     )
     if month:
-        month_start = _period_month(month)
-        nxt = date(month_start.year + (month_start.month == 12),
-                   month_start.month % 12 + 1, 1)
-        q = q.filter(
-            StaffAttendance.date >= month_start,
-            StaffAttendance.date < nxt,
-        )
+        bounds = _month_bounds(month)
+        if bounds is not None:
+            q = q.filter(
+                StaffAttendance.date >= bounds[0],
+                StaffAttendance.date <= bounds[1],
+            )
     return [
         {
             "date": str(day),
@@ -883,19 +882,17 @@ def _attendance_counts(db: Session, school_id: int, staff_id: int,
                        month: str | None) -> dict:
     """Present/absent/leave/half-day tallies over the whole register, or one
     month when `month` is given."""
-    _validate_month(month)
     q = db.query(StaffAttendance.status, func.count()).filter(
         StaffAttendance.staff_id == staff_id,
         StaffAttendance.school_id == school_id,
     )
     if month:
-        month_start = _period_month(month)
-        nxt = date(month_start.year + (month_start.month == 12),
-                   month_start.month % 12 + 1, 1)
-        q = q.filter(
-            StaffAttendance.date >= month_start,
-            StaffAttendance.date < nxt,
-        )
+        bounds = _month_bounds(month)
+        if bounds is not None:
+            q = q.filter(
+                StaffAttendance.date >= bounds[0],
+                StaffAttendance.date <= bounds[1],
+            )
     counts = dict(q.group_by(StaffAttendance.status).all())
     return _staff_status_counts(counts)
 
@@ -2899,8 +2896,11 @@ def _period_month(month: str | None) -> date | None:
         year, month_num = int(month[:4]), int(month[5:7])
     except (ValueError, TypeError):
         return None
-    # Validate month bounds: reject months outside 1-12 or years outside a reasonable range.
-    if not (1 <= month_num <= 12) or not (1900 <= year <= 2100):
+    # Reject a non-month (13, 00) and years Python's date cannot represent.
+    # Any representable calendar month is accepted: the attendance helpers are
+    # also used by the staff self-report, whose route already allows 4-digit
+    # years outside the payroll window.
+    if not (1 <= month_num <= 12) or not (1 <= year <= 9999):
         return None
     try:
         return date(year, month_num, 1)
@@ -2908,11 +2908,27 @@ def _period_month(month: str | None) -> date | None:
         return None
 
 
+def _month_bounds(month: str | None) -> tuple[date, date] | None:
+    """First and last day of a valid "YYYY-MM", or None when absent/invalid.
+
+    The last day is computed directly instead of building the first day of the
+    following month, which would overflow for December 9999.
+    """
+    first = _period_month(month)
+    if first is None:
+        return None
+    last = date(
+        first.year, first.month,
+        calendar.monthrange(first.year, first.month)[1],
+    )
+    return first, last
+
+
 def _validate_month(month: str | None) -> None:
     """Raise ValueError if month is present but invalid (out of bounds)."""
     if month is not None:
         if _period_month(month) is None:
-            raise ValueError(f"Invalid month: {month}. Must be YYYY-MM with month 01-12 and year 1900-2100.")
+            raise ValueError(f"Invalid month: {month}. Must be YYYY-MM with month 01-12 and year 0001-9999.")
 
 
 def _time_minutes(value) -> int | None:
@@ -2992,9 +3008,11 @@ def _my_attendance_rows(
     )
     month_start = _period_month(month)
     if month_start is not None:
-        nxt = date(month_start.year + (month_start.month == 12),
-                   month_start.month % 12 + 1, 1)
-        q = q.filter(StaffAttendance.date >= month_start, StaffAttendance.date < nxt)
+        bounds = _month_bounds(month)
+        q = q.filter(
+            StaffAttendance.date >= bounds[0],
+            StaffAttendance.date <= bounds[1],
+        )
     elif year:
         q = q.filter(
             StaffAttendance.date >= date(year, 1, 1),
@@ -3397,7 +3415,7 @@ def _recent_report_rows(attendance: dict, salary: dict, leave: dict,
             ),
             "action": "salary",
         })
-    history = leave.get("history") or []
+    history = (leave or {}).get("history") or []
     if history:
         years = sorted({h["from_date"].year for h in history if h.get("from_date")})
         period = f"{years[0]} – {years[-1]}" if len(years) > 1 else str(years[0])
@@ -3444,5 +3462,5 @@ def my_report_dashboard(
         "salary_summary": salary,
         "leave_summary": None,
         "teaching_summary": teaching,
-        "recent_reports": _recent_report_rows(attendance, salary, None, teaching),
+        "recent_reports": _recent_report_rows(attendance, salary, {}, teaching),
     }

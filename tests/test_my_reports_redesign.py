@@ -151,13 +151,19 @@ class MyReportsRedesignTests(unittest.TestCase):
         salary_summary = my_report_salary_history(self.db, school_id=1, linked_person_id=1, month="2025-12")
         self.assertIsInstance(salary_summary, dict)
 
+        # December 9999 is representable: the inclusive last-day bound must not
+        # overflow by trying to build 10000-01-01.
+        _validate_month("9999-12")
+        summary = my_report_attendance_summary(self.db, school_id=1, linked_person_id=1, month="9999-12")
+        self.assertIsInstance(summary, dict)
+
         # Invalid months should raise ValueError
         with self.assertRaises(ValueError):
             _validate_month("0000-01")
         with self.assertRaises(ValueError):
-            _validate_month("9999-12")
-        with self.assertRaises(ValueError):
             _validate_month("2025-13")
+        with self.assertRaises(ValueError):
+            _validate_month("2025-00")
 
     # --- Route-level HTTP tests (new - CodeRabbit follow-up) ---
     @classmethod
@@ -236,24 +242,27 @@ class MyReportsRedesignTests(unittest.TestCase):
     def test_route_attendance_invalid_months_return_403(self):
         """Invalid months should return appropriate error codes.
 
-        - 0000-01 and 9999-12: pass FastAPI pattern, fail _validate_month() → 403
+        - 0000-01: passes the FastAPI pattern but is not a real year →
+          _validate_month rejects it → 403
         - 2025-13: rejected by FastAPI MONTH_PATTERN validation → 422
         """
         client = self._teacher_client(user_id=1, school_id=1, linked_person_id=1)
 
-        # Year below 1900
         resp = client.get("/reports/teacher/attendance", params={"month": "0000-01"})
-        self.assertEqual(resp.status_code, 403)
-        self.assertIn("month", resp.json().get("detail", "").lower())
-
-        # Year above 2100
-        resp = client.get("/reports/teacher/attendance", params={"month": "9999-12"})
         self.assertEqual(resp.status_code, 403)
         self.assertIn("month", resp.json().get("detail", "").lower())
 
         # Invalid month (13) - rejected by FastAPI query pattern validation
         resp = client.get("/reports/teacher/attendance", params={"month": "2025-13"})
         self.assertEqual(resp.status_code, 422)
+
+    def test_route_attendance_accepts_representable_year_9999(self):
+        """9999-12 is a valid calendar month and must not 500 on rollover."""
+        client = self._teacher_client(user_id=1, school_id=1, linked_person_id=1)
+
+        resp = client.get("/reports/teacher/attendance", params={"month": "9999-12"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("total_working_days", resp.json())
 
     def test_route_salary_history_valid_month_and_december_rollover(self):
         """Valid month and December rollover should return 200 with data."""
@@ -273,7 +282,8 @@ class MyReportsRedesignTests(unittest.TestCase):
     def test_route_salary_history_invalid_months_return_403(self):
         """Invalid months should return appropriate error codes.
 
-        - 0000-01 and 9999-12: pass FastAPI pattern, fail _validate_month() → 403
+        - 0000-01: passes the FastAPI pattern but is not a real year →
+          _validate_month rejects it → 403
         - 2025-13: rejected by FastAPI MONTH_PATTERN validation → 422
         """
         client = self._teacher_client(user_id=1, school_id=1, linked_person_id=1)
@@ -282,13 +292,44 @@ class MyReportsRedesignTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 403)
         self.assertIn("month", resp.json().get("detail", "").lower())
 
-        resp = client.get("/reports/teacher/salary/history", params={"month": "9999-12"})
-        self.assertEqual(resp.status_code, 403)
-        self.assertIn("month", resp.json().get("detail", "").lower())
-
         # Invalid month (13) - rejected by FastAPI query pattern validation
         resp = client.get("/reports/teacher/salary/history", params={"month": "2025-13"})
         self.assertEqual(resp.status_code, 422)
+
+    def test_route_salary_history_accepts_representable_year_9999(self):
+        """9999-12 is a valid calendar month and must not 500."""
+        client = self._teacher_client(user_id=1, school_id=1, linked_person_id=1)
+
+        resp = client.get("/reports/teacher/salary/history", params={"month": "9999-12"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("salary_history", resp.json())
+
+    def test_route_staff_self_summary_preserves_high_calendar_month(self):
+        """The self-report route accepts 4-digit years; the repo must not 500."""
+        client = self._teacher_client(user_id=1, school_id=1, linked_person_id=1)
+
+        for month in ("2101-01", "9999-12"):
+            resp = client.get("/reports/staff/me", params={"attendance_month": month})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.json()["attendance"]["month"], month)
+
+    def test_route_dashboard_linked_teacher_returns_200_without_leave(self):
+        """The dashboard must not 500 when leave data is disabled.
+
+        The fixture has no attendance, salary or teaching rows for this
+        teacher, so this also covers the all-empty case.
+        """
+        client = self._teacher_client(user_id=1, school_id=1, linked_person_id=1)
+
+        resp = client.get("/reports/teacher/dashboard")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        data = resp.json()
+        self.assertIsNone(data["leave_summary"])
+        self.assertIsInstance(data["recent_reports"], list)
+        self.assertNotIn(
+            "leave",
+            [row["action"] for row in data["recent_reports"]],
+        )
 
     def test_route_unlinked_account_returns_403(self):
         """Unlinked teacher account should get 403 on all My Reports endpoints."""

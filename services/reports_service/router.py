@@ -205,12 +205,12 @@ def my_staff_summary(
     months: int = Query(repo.DEFAULT_SALARY_MONTHS, ge=1, le=24),
     salary_end: str | None = Query(
         None,
-        pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+        pattern=MONTH_PATTERN,
         description="Anchor month for the salary window, YYYY-MM. Defaults to the current month.",
     ),
     attendance_month: str | None = Query(
         None,
-        pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+        pattern=MONTH_PATTERN,
         description="Narrow the attendance history to one month, YYYY-MM. Omit for the whole register.",
     ),
     salary_all: bool = Query(
