@@ -3428,15 +3428,19 @@ def my_report_dashboard(
 
     attendance = my_report_attendance_summary(db, school_id, linked_person_id)
     salary = my_report_salary_history(db, school_id, linked_person_id)
-    leave = my_report_leave_summary(db, school_id, linked_person_id)
     teaching = my_report_teaching_summary(db, school_id, linked_person_id)
+
+    # leave_summary is DISABLED: LeaveRequest lacks staff_id, so ownership
+    # cannot be enforced when teachers share a name. Re-enable after a
+    # schema migration adds staff_id to LeaveRequest and backfills verified rows.
+    leave = None
 
     return {
         **identity,
         "today": date.today(),
         "attendance_summary": attendance,
         "salary_summary": salary,
-        "leave_summary": leave,
+        "leave_summary": None,
         "teaching_summary": teaching,
-        "recent_reports": _recent_report_rows(attendance, salary, leave, teaching),
+        "recent_reports": _recent_report_rows(attendance, salary, None, teaching),
     }

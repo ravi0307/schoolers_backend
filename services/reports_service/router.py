@@ -339,10 +339,13 @@ def my_report_attendance(
     if not current_user.linked_person_id:
         raise ForbiddenError("This account isn't linked to a teacher record")
     _resolve_teacher(db, school_id, current_user.linked_person_id)
-    return repo.my_report_attendance_summary(
-        db, school_id, current_user.linked_person_id,
-        month=month, year=year, date_from=date_from, date_to=date_to,
-    )
+    try:
+        return repo.my_report_attendance_summary(
+            db, school_id, current_user.linked_person_id,
+            month=month, year=year, date_from=date_from, date_to=date_to,
+        )
+    except ValueError as e:
+        raise ForbiddenError(str(e))
 
 
 @router.get("/teacher/salary/history")
@@ -357,9 +360,12 @@ def my_report_salary_history(
     if not current_user.linked_person_id:
         raise ForbiddenError("This account isn't linked to a teacher record")
     _resolve_teacher(db, school_id, current_user.linked_person_id)
-    return repo.my_report_salary_history(
-        db, school_id, current_user.linked_person_id, year=year, month=month,
-    )
+    try:
+        return repo.my_report_salary_history(
+            db, school_id, current_user.linked_person_id, year=year, month=month,
+        )
+    except ValueError as e:
+        raise ForbiddenError(str(e))
 
 
 @router.get("/teacher/leave")
@@ -371,13 +377,16 @@ def my_report_leave(
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("teacher")),
 ):
-    """Teacher's leave summary and history."""
-    if not current_user.linked_person_id:
-        raise ForbiddenError("This account isn't linked to a teacher record")
-    _resolve_teacher(db, school_id, current_user.linked_person_id)
-    return repo.my_report_leave_summary(
-        db, school_id, current_user.linked_person_id,
-        year=year, leave_type=leave_type, status=status,
+    """Teacher's leave summary and history.
+
+    DISABLED: LeaveRequest lacks staff_id, so ownership cannot be enforced
+    when teachers share a name. This endpoint is disabled until a schema
+    migration adds staff_id to LeaveRequest and backfills verified rows.
+    """
+    raise ForbiddenError(
+        "Leave report is temporarily disabled: ownership cannot be "
+        "reliably enforced without staff_id on LeaveRequest. "
+        "A schema migration is required."
     )
 
 
