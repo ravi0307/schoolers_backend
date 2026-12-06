@@ -1362,6 +1362,10 @@ class LeaveRequest(AuditColumnsMixin, Base):
     # Verified child identity for Student requests. Name matching alone is not
     # an identity and must never decide which family receives a notification.
     student_id = Column(Integer, ForeignKey("students.student_id", ondelete="SET NULL"))
+    # Verified staff identity for Teacher/Staff/Pilot requests. Binds leave to
+    # a stable staff_id so renaming the staff member does not break ownership
+    # or allow history to be redirected to another person with the same name.
+    staff_id = Column(Integer, ForeignKey("staff.staff_id", ondelete="SET NULL"))
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
     reason = Column(String(255))

@@ -87,6 +87,10 @@ def create_leave_request(
         own_name = repo.staff_name(db, school_id, current_user.linked_person_id)
         if own_name:
             data["requester_name"] = own_name
+        # Bind the leave request to the caller's staff_id so ownership
+        # survives name changes and cannot be redirected to another person.
+        if current_user.linked_person_id is not None:
+            data["staff_id"] = current_user.linked_person_id
 
     if data.get("requester_type") == "Student":
         # An unlinked parent must never reach the resolver with parent_id=None:
@@ -139,8 +143,8 @@ def list_my_leave_requests(
     """Leave history the caller is allowed to see.
 
     Parents see requests filed for their own children; teachers, staff and
-    pilots see the requests filed in their own name. Never cross-school and
-    never another requester's rows.
+    pilots see the requests filed under their stable staff_id. Never cross-
+    school and never another requester's rows.
     """
     if current_user.role == "parent":
         names = repo.child_names_of_parent(db, school_id, current_user.linked_person_id)
@@ -148,13 +152,15 @@ def list_my_leave_requests(
             db, school_id, current_user.linked_person_id
         )
         requester_types = ["Student"]
+        staff_id = None
     else:
-        name = repo.staff_name(db, school_id, current_user.linked_person_id)
-        names = [name] if name else []
+        # Use the stable staff_id instead of the editable name.
+        staff_id = current_user.linked_person_id
+        names = []
         student_ids = None
         requester_types = [current_user.role.capitalize()]
     return repo.list_for_requester_names(
-        db, school_id, names, requester_types, student_ids=student_ids
+        db, school_id, names, requester_types, student_ids=student_ids, staff_id=staff_id
     )
 
 

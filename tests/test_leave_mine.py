@@ -140,6 +140,7 @@ def seed(db):
                 school_id=1,
                 requester_type="Pilot",
                 requester_name="Rohan Kulkarni",
+                staff_id=25,
                 from_date=date(2026, 6, 1),
                 to_date=date(2026, 6, 2),
                 reason="Family",

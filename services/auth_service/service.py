@@ -213,7 +213,7 @@ _PARENT_PROFILE_FIELDS = ("full_name", "address", "emergency_number")
 _AVATAR_URL_PREFIX = "/api/v1/auth/avatars/"
 
 
-def editable_profile_fields(role: str) -> tuple[str, ...]:
+def editable_profile_fields(db: Session | None, role: str, linked_person_id: int | None) -> tuple[str, ...]:
     """The profile fields a role may change on its own record.
 
     Admins, Sub-Admins, Masters and Sub-Masters own no self-editable personal
@@ -227,8 +227,31 @@ def editable_profile_fields(role: str) -> tuple[str, ...]:
     (``match_parent_by_phone``), so letting a caller rewrite it could redirect
     another household's future enrolment onto their account. Contact-phone
     changes stay with the school.
+
+    For pilot/teacher/staff roles: if the linked staff record is a Sub-Admin
+    (``person_type == "admin"`` or has an active ``subadmin`` login), no fields
+    are editable — the Sub-Admin guard must not be bypassed through a lingering
+    pilot login. Ordinary pilot profiles remain editable.
     """
     if role in ("teacher", "staff", "pilot"):
+        if db is not None and linked_person_id is not None:
+            staff = db.query(Staff).filter(Staff.staff_id == linked_person_id).first()
+            if staff is not None:
+                # Sub-Admin staff records have person_type == "admin" (set when
+                # the role label is "Sub-Admin") or a linked subadmin login.
+                if staff.person_type == "admin":
+                    return ()
+                # Also check for any subadmin login linked to this staff record
+                subadmin_login = (
+                    db.query(User)
+                    .filter(
+                        User.linked_person_id == linked_person_id,
+                        User.role == "subadmin",
+                    )
+                    .first()
+                )
+                if subadmin_login is not None:
+                    return ()
         return _STAFF_PROFILE_FIELDS
     if role == "parent":
         return _PARENT_PROFILE_FIELDS
@@ -312,7 +335,7 @@ def _build_my_profile(db: Session, user: User) -> dict:
         "emergency_number": None,
         "designation": None,
         "person_type": None,
-        "editable_fields": list(editable_profile_fields(user.role)),
+        "editable_fields": list(editable_profile_fields(db, user.role, user.linked_person_id)),
     }
 
     if user.role == ADMIN_ROLE:
@@ -380,7 +403,7 @@ def update_my_profile(db: Session, current_user, payload) -> dict:
     if not supplied:
         raise AppError("No profile changes were submitted.", 400)
 
-    editable = editable_profile_fields(user.role)
+    editable = editable_profile_fields(db, user.role, user.linked_person_id)
     denied = sorted(set(supplied) - set(editable))
     if denied:
         raise ForbiddenError(
