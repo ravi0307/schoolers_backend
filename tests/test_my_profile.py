@@ -599,5 +599,47 @@ class MyProfileTests(unittest.TestCase):
         self.assertIn(("/auth/avatars/{filename}", "GET"), paths)
 
 
+class RasterPixelBudgetTests(unittest.TestCase):
+    """Regression tests for the thread-safe pixel budget in _validate_raster.
+
+    The budget must come from the module's own MAX_IMAGE_PIXELS constant
+    (checked as width * height), not from mutating Pillow's shared
+    Image.MAX_IMAGE_PIXELS global, which concurrent avatar uploads can race on.
+    """
+
+    PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+    def test_oversized_raster_is_rejected_before_pixels_are_decoded(self):
+        from unittest.mock import MagicMock, patch  # noqa: PLC0415
+
+        from PIL import Image  # noqa: PLC0415
+
+        from common.storage import MAX_IMAGE_PIXELS, _validate_raster  # noqa: PLC0415
+
+        fake_image = MagicMock()
+        fake_image.__enter__.return_value = fake_image
+        fake_image.format = "PNG"
+        fake_image.width = 1
+        fake_image.height = MAX_IMAGE_PIXELS + 1
+        fake_image.load.side_effect = AssertionError("pixels were decoded")
+        with patch("PIL.Image.open", return_value=fake_image):
+            with self.assertRaisesRegex(ValueError, "40,000,000-pixel limit"):
+                _validate_raster(self.PNG_MAGIC, "image/png")
+        fake_image.load.assert_not_called()
+
+    def test_pixel_budget_check_does_not_mutate_pillow_global(self):
+        from io import BytesIO  # noqa: PLC0415
+
+        from PIL import Image  # noqa: PLC0415
+
+        from common.storage import _validate_raster  # noqa: PLC0415
+
+        buffer = BytesIO()
+        Image.new("RGB", (2, 2), "green").save(buffer, format="PNG")
+        before = Image.MAX_IMAGE_PIXELS
+        _validate_raster(buffer.getvalue(), "image/png")
+        self.assertEqual(Image.MAX_IMAGE_PIXELS, before)
+
+
 if __name__ == "__main__":
     unittest.main()

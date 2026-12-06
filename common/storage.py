@@ -76,6 +76,10 @@ _AVATAR_FILENAME = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|webp)$")
 MAX_IMAGE_PIXELS = 40_000_000
 
 
+class _PixelBudgetExceeded(Exception):
+    """Internal: an opened raster exceeds :data:`MAX_IMAGE_PIXELS`."""
+
+
 def _slugify(name: str) -> str:
     """Return a URL-safe, lowercase slug for a school name.
 
@@ -439,7 +443,15 @@ def verify_media_signature(token: str, expires: str, media_id: int, school_id: i
 
 
 def _validate_raster(data: bytes, content_type: str) -> None:
-    """Decode the bytes with Pillow and require the declared raster format."""
+    """Decode the bytes with Pillow and require the declared raster format.
+
+    The pixel budget is enforced from this module's own constant by checking
+    ``width * height`` after opening, rather than by mutating Pillow's shared
+    ``Image.MAX_IMAGE_PIXELS`` global. The global is not thread-safe: FastAPI
+    runs the avatar route on its threadpool, and concurrent uploads can race to
+    restore the global to Pillow's default while another upload is still inside
+    ``Image.open``, letting an oversized compressed raster decode.
+    """
     try:
         from PIL import Image, UnidentifiedImageError
     except ImportError:  # pragma: no cover - declared in the service requirements
@@ -453,8 +465,6 @@ def _validate_raster(data: bytes, content_type: str) -> None:
         "image/gif": "GIF",
         "image/webp": "WEBP",
     }[content_type]
-    previous_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -463,15 +473,17 @@ def _validate_raster(data: bytes, content_type: str) -> None:
                     raise ValueError("File content does not match its media type")
                 if image.width <= 0 or image.height <= 0:
                     raise ValueError("File content does not match its media type")
+                # Enforce the pixel budget explicitly instead of relying on the
+                # shared Pillow global, which concurrent uploads can corrupt.
+                if image.width * image.height > MAX_IMAGE_PIXELS:
+                    raise _PixelBudgetExceeded()
                 image.verify()
             with Image.open(BytesIO(data)) as image:
                 image.load()
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning, _PixelBudgetExceeded):
         raise ValueError(f"Image exceeds the {MAX_IMAGE_PIXELS:,}-pixel limit") from None
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
         raise ValueError("File content does not match its media type") from None
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
 
 
 def validate_media_content(data: bytes, content_type: str) -> None:
