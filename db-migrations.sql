@@ -2046,3 +2046,9 @@ CREATE INDEX IF NOT EXISTS idx_learning_resources_school_created
     ON schoolers.learning_resources (school_id, is_active, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_learning_resources_class
     ON schoolers.learning_resources (school_id, class_id, is_active);
+
+-- Unified My Profile (wave 1): the account's own profile photo. Stored as the
+-- public API URL (/api/v1/auth/avatars/<uuid>.<ext>), never a filesystem path.
+-- Mirrors db-migration-my-profile.sql.
+ALTER TABLE IF EXISTS schoolers.users
+    ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(255);

@@ -17,6 +17,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 import warnings
 from datetime import datetime, timezone
 from io import BytesIO
@@ -56,6 +57,19 @@ EXTENSION_TO_MEDIA_TYPE.update({ext: mime for mime, ext in ALLOWED_VIDEO_TYPES.i
 CATEGORY_IMAGES = "images"
 CATEGORY_DOCUMENTS = "documents"
 CATEGORY_VIDEOS = "videos"
+
+# Account avatars are not school-owned assets: a Master or Sub-Master has no
+# school at all, and a single account keeps its photo if it moves between
+# portals. They live in one flat directory under the media root, named by an
+# unguessable UUID so a public URL cannot be enumerated.
+CATEGORY_AVATARS = "avatars"
+AVATAR_MAX_BYTES = 2 * 1024 * 1024
+ALLOWED_AVATAR_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+_AVATAR_FILENAME = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|webp)$")
 
 # A compressed image can be small on disk and huge after decoding. Keep the
 # same budget for thumbnail generation and upload validation.
@@ -200,6 +214,63 @@ def save_media(
     path = get_category_dir(school_id, school_name, CATEGORY_IMAGES if kind == "image" else CATEGORY_VIDEOS) / filename
     _write_atomically(path, file_bytes)
     return filename
+
+
+def get_avatar_dir() -> Path:
+    """Return the account-avatar directory: <root>/avatars/."""
+    directory = get_upload_dir() / CATEGORY_AVATARS
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def save_avatar(file_bytes: bytes, content_type: str) -> str:
+    """Save an account avatar and return its generated filename.
+
+    Only raster photos are accepted (JPEG/PNG/WebP): SVG is excluded because
+    an avatar is served inline from the API origin, and an SVG can carry
+    script. The bytes are re-checked against the declared type so a renamed
+    HTML/PDF/text file cannot masquerade as a photo. The caller stores the
+    returned filename behind a URL prefix; the on-disk path is never exposed.
+    """
+    if content_type not in ALLOWED_AVATAR_TYPES:
+        raise ValueError("Profile photo must be a JPEG, PNG, or WebP image")
+    if not file_bytes:
+        raise ValueError("The selected image is empty")
+    if len(file_bytes) > AVATAR_MAX_BYTES:
+        raise ValueError("Profile photo must be 2 MB or smaller")
+    # Raises ValueError when the declared type contradicts the bytes. The
+    # raster decoder (Pillow) is optional here: the header sniff still blocks
+    # markup and PDF payloads when it is not installed.
+    validate_media_content(file_bytes, content_type)
+
+    filename = f"{uuid.uuid4().hex}{ALLOWED_AVATAR_TYPES[content_type]}"
+    _write_atomically(get_avatar_dir() / filename, file_bytes)
+    return filename
+
+
+def resolve_avatar_path(filename: str) -> Path:
+    """Resolve an avatar filename to its path, rejecting anything not minted here."""
+    if not _AVATAR_FILENAME.fullmatch(filename or ""):
+        raise FileNotFoundError(filename)
+    path = get_avatar_dir() / filename
+    if not path.is_file():
+        raise FileNotFoundError(filename)
+    return path
+
+
+def delete_avatar_file(filename: str | None) -> bool:
+    """Best-effort delete of a replaced/removed avatar. Never raises."""
+    if not filename:
+        return False
+    try:
+        path = resolve_avatar_path(filename)
+    except FileNotFoundError:
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def resolve_upload_path(
