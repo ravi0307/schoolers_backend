@@ -2204,6 +2204,11 @@ class User(AuditColumnsMixin, Base):
     role = Column(String(10), nullable=False)
     username = Column(String(100), unique=True, nullable=False)
     email = Column(String(255))
+    # Profile photo URL for the account itself. Person-specific photos do not
+    # exist on staff/parents, and master/submaster have no person row at all,
+    # so the avatar belongs to the login row. NULL means "no photo": the UI
+    # falls back to the account's initials.
+    avatar_url = Column(String(255))
     password_hash = Column(String(255), nullable=False)
     linked_person_id = Column(Integer)
     password_reset_token = Column(String(255))
