@@ -441,6 +441,7 @@ def set_my_avatar(db: Session, current_user, file_bytes: bytes, content_type: st
         # A failed commit normally means the URL never landed, but a transport
         # error can leave the result ambiguous. Only delete the file when the
         # database definitely does not reference it.
+        stored = None
         try:
             stored = (
                 db.query(User.avatar_url)
@@ -448,7 +449,9 @@ def set_my_avatar(db: Session, current_user, file_bytes: bytes, content_type: st
                 .scalar()
             )
         except Exception:
-            stored = None
+            # Query failed (e.g., transport error). Commit may have succeeded.
+            # Retain the new file; a future reconciliation can clean up if needed.
+            stored = new_url
         if stored != new_url:
             delete_avatar_file(filename)
         raise
