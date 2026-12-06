@@ -124,6 +124,7 @@ class MyProfileTests(unittest.TestCase):
         self.db.query(Parent).delete()
         self.db.query(School).delete()
         self.db.commit()
+        self._clear_avatar_dir()
 
         db = self.db
         db.add(School(
@@ -188,6 +189,12 @@ class MyProfileTests(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+
+    def _clear_avatar_dir(self):
+        from common.storage import get_avatar_dir
+
+        for p in get_avatar_dir().iterdir():
+            p.unlink(missing_ok=True)
 
     # -- helpers -------------------------------------------------------------
 
@@ -458,34 +465,60 @@ class MyProfileTests(unittest.TestCase):
             resolve_avatar_path(old_filename)
 
     def test_definite_rollback_removes_new_file(self):
-        """When commit fails and query confirms new URL absent, new file is removed."""
-        # First upload to have a previous avatar
-        self._upload(1)
-        # Corrupt the session to force a commit error on next upload
-        self.db.close()
-        with self.assertRaises(Exception):
-            self._upload(1, data=b"x" * 100)
-        # New file should be cleaned up since DB doesn't reference it
-        # (We can't easily verify file deletion here without mocking,
-        # but the code path is exercised.)
-
-    def test_ambiguous_commit_retains_new_file_on_query_failure(self):
-        """If commit may have succeeded but query fails, new file is retained."""
+        """Commit fails and the reference check confirms the old URL: the new
+        file is deleted from disk and the previous avatar is untouched."""
         from unittest.mock import patch
 
-        # Upload once to have a file
-        result = self._upload(1)
-        filename = result["avatar_url"].rsplit("/", 1)[-1]
-        self.assertTrue(resolve_avatar_path(filename).is_file())
+        from common.storage import get_avatar_dir
 
-        # Patch the query to simulate a transport error
-        with patch.object(self.db, 'query') as mock_query:
-            mock_query.side_effect = Exception("transport error")
-            # This should raise, but the file should be retained
+        previous = self._upload(1)["avatar_url"].rsplit("/", 1)[-1]
+
+        # A valid PNG passes validation and is written to disk, then the commit
+        # raises; the reference check finds the previous URL, so the new file
+        # must be removed.
+        with patch.object(self.db, "commit", side_effect=Exception("commit failed")):
             with self.assertRaises(Exception):
-                self._upload(1, data=b"y" * 100)
-        # The previous file should still exist (not deleted due to query failure)
-        self.assertTrue(resolve_avatar_path(filename).is_file())
+                self._upload(1)
+
+        on_disk = {p.name for p in get_avatar_dir().iterdir()}
+        self.assertEqual(on_disk, {previous})
+        self.assertTrue(resolve_avatar_path(previous).is_file())
+
+    def test_ambiguous_commit_retains_new_file_on_query_failure(self):
+        """Commit may have landed but the confirmation read fails (transport
+        error): the new file is retained rather than deleted speculatively."""
+        from unittest.mock import patch
+
+        from common.storage import get_avatar_dir
+
+        previous = self._upload(1)["avatar_url"].rsplit("/", 1)[-1]
+
+        original_query = self.db.query
+        reads = {"n": 0}
+
+        def failing_reference_read(*args, **kwargs):
+            reads["n"] += 1
+            if reads["n"] > 1:
+                # First db.query is the locked row read; the second is the
+                # post-failure reference check. Simulate a transport error
+                # there so the commit's outcome stays ambiguous.
+                raise Exception("transport error")
+            return original_query(*args, **kwargs)
+
+        with patch.object(
+            self.db, "commit", side_effect=Exception("commit ack lost")
+        ), patch.object(self.db, "query", side_effect=failing_reference_read):
+            with self.assertRaises(Exception):
+                self._upload(1)
+
+        self.assertEqual(reads["n"], 2)
+        on_disk = {p.name for p in get_avatar_dir().iterdir()}
+        new_files = on_disk - {previous}
+        # The just-written file survives the ambiguous failure...
+        self.assertEqual(len(new_files), 1)
+        self.assertTrue(resolve_avatar_path(new_files.pop()).is_file())
+        # ...and the previous avatar is untouched too.
+        self.assertTrue(resolve_avatar_path(previous).is_file())
 
     def test_rejects_svg_and_other_types(self):
         for content_type in ("image/svg+xml", "image/gif", "text/plain"):
