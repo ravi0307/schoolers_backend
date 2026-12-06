@@ -17,6 +17,7 @@ bare module names are swapped out for the duration of the class.
 import asyncio
 import base64
 import inspect
+import io
 import sys
 import tempfile
 import unittest
@@ -55,7 +56,7 @@ TEACHER_FIELDS = (
     "permanent_address",
     "emergency_number",
 )
-PARENT_FIELDS = ("full_name", "phone", "address", "emergency_number")
+PARENT_FIELDS = ("full_name", "address", "emergency_number")
 
 
 class _FakeUpload:
@@ -64,8 +65,10 @@ class _FakeUpload:
     def __init__(self, data: bytes, content_type: str):
         self._data = data
         self.content_type = content_type
+        # Sync file-like object for the now-synchronous upload handler
+        self.file = io.BytesIO(data)
 
-    async def read(self, size: int = -1) -> bytes:
+    def read(self, size: int = -1) -> bytes:
         if size is None or size < 0:
             return self._data
         return self._data[:size]
@@ -208,14 +211,12 @@ class MyProfileTests(unittest.TestCase):
         )
 
     def _upload(self, user_id, data=PNG_1X1, content_type="image/png"):
-        return asyncio.run(
-            self.upload_my_avatar(
-                file=_FakeUpload(data, content_type),
-                db=self.db,
-                current_user=CurrentUser(
-                    user_id=user_id, role="teacher", school_id=SCHOOL_A, linked_person_id=None
-                ),
-            )
+        return self.upload_my_avatar(
+            file=_FakeUpload(data, content_type),
+            db=self.db,
+            current_user=CurrentUser(
+                user_id=user_id, role="teacher", school_id=SCHOOL_A, linked_person_id=None
+            ),
         )
 
     def _delete_avatar(self, user_id):
@@ -275,10 +276,9 @@ class MyProfileTests(unittest.TestCase):
                 self.assertIsNone(out["school_name"])
                 self.assertEqual(out["editable_fields"], [])
 
-    def test_pilot_subadmin_and_staff_are_staff_like(self):
+    def test_pilot_and_staff_are_staff_like(self):
         cases = [
             (2, "pilot", "Asha Menon", "Pilot"),
-            (3, "subadmin", "Deepa Rao", "Transport Sub-Admin"),
             (8, "staff", "Gopal Iyer", "Staff"),
         ]
         for user_id, role, name, designation in cases:
@@ -287,6 +287,12 @@ class MyProfileTests(unittest.TestCase):
                 self.assertEqual(out["display_name"], name)
                 self.assertEqual(out["designation"], designation)
                 self.assertEqual(tuple(out["editable_fields"]), TEACHER_FIELDS)
+
+    def test_subadmin_profile_is_read_only(self):
+        out = self._get(3, "subadmin")
+        self.assertEqual(out["display_name"], "Deepa Rao")
+        self.assertEqual(out["designation"], "Transport Sub-Admin")
+        self.assertEqual(out["editable_fields"], [])
 
     def test_account_email_wins_and_admin_falls_back_to_the_school(self):
         self.db.query(User).filter(User.user_id == 3).update({"email": None})
@@ -343,13 +349,14 @@ class MyProfileTests(unittest.TestCase):
 
     def test_parent_can_edit_only_parent_fields(self):
         out = self._patch(
-            4, role="parent", full_name="Priya S.", phone="9333333333",
-            address="30 New Lane", emergency_number="9444444444",
+            4, role="parent", full_name="Priya S.", address="30 New Lane",
+            emergency_number="9444444444",
         )
         self.assertEqual(out["display_name"], "Priya S.")
         self.assertEqual(out["address"], "30 New Lane")
 
         for field, value in (
+            ("phone", "9333333333"),
             ("date_of_birth", date(1980, 1, 1)),
             ("gender", "Female"),
             ("marital_status", "Married"),

@@ -238,9 +238,9 @@ def save_avatar(file_bytes: bytes, content_type: str) -> str:
         raise ValueError("The selected image is empty")
     if len(file_bytes) > AVATAR_MAX_BYTES:
         raise ValueError("Profile photo must be 2 MB or smaller")
-    # Raises ValueError when the declared type contradicts the bytes. The
-    # raster decoder (Pillow) is optional here: the header sniff still blocks
-    # markup and PDF payloads when it is not installed.
+    # Raises ValueError when the declared type contradicts the bytes. Pillow is
+    # required in the auth image; if it is missing the raster check fails closed
+    # instead of publishing unverified bytes.
     validate_media_content(file_bytes, content_type)
 
     filename = f"{uuid.uuid4().hex}{ALLOWED_AVATAR_TYPES[content_type]}"
@@ -442,8 +442,10 @@ def _validate_raster(data: bytes, content_type: str) -> None:
     """Decode the bytes with Pillow and require the declared raster format."""
     try:
         from PIL import Image, UnidentifiedImageError
-    except ImportError:  # pragma: no cover - Pillow is a service dependency
-        return
+    except ImportError:  # pragma: no cover - declared in the service requirements
+        # Fail closed: without the decoder a non-image payload that shares the
+        # declared type's magic bytes would be published unverified.
+        raise ValueError("Server cannot verify image content") from None
 
     expected_format = {
         "image/jpeg": "JPEG",

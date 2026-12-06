@@ -42,6 +42,13 @@ services:
   auth_service:
     <<: *service_defaults
     build: { context: ., dockerfile: services/auth_service/Dockerfile }
+    # Account avatars are database references plus bytes on disk. Keep the
+    # bytes on a named volume so rebuilding the container cannot erase them.
+    environment:
+      <<: *default_environment
+      UPLOAD_LOCAL_PATH: /srv/auth-media
+    volumes:
+      - auth_media:/srv/auth-media
 
   schools_service:
     <<: *service_defaults
@@ -120,3 +127,4 @@ services:
 
 volumes:
   barter_media:
+  auth_media:

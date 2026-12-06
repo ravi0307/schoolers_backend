@@ -209,19 +209,26 @@ _STAFF_PROFILE_FIELDS = (
     "permanent_address",
     "emergency_number",
 )
-_PARENT_PROFILE_FIELDS = ("full_name", "phone", "address", "emergency_number")
+_PARENT_PROFILE_FIELDS = ("full_name", "address", "emergency_number")
 _AVATAR_URL_PREFIX = "/api/v1/auth/avatars/"
 
 
 def editable_profile_fields(role: str) -> tuple[str, ...]:
     """The profile fields a role may change on its own record.
 
-    Admins, Masters and Sub-Masters own no self-editable personal row: an
-    admin's name/phone belong to the school record and the admin workflow,
-    and the platform accounts have no person row in wave 1. Returning an
-    empty tuple is what makes every field on those profiles read-only.
+    Admins, Sub-Admins, Masters and Sub-Masters own no self-editable personal
+    row. An admin's name/phone belong to the school record; a Sub-Admin's staff
+    row is a privileged account that ``assert_can_manage_school_account`` keeps
+    even a Sub-Admin from editing, so self-service must not bypass that guard;
+    and the platform accounts have no person row in wave 1. Returning an empty
+    tuple is what makes every field on those profiles read-only.
+
+    Parents may not edit ``phone``: it is the enrolment matching key
+    (``match_parent_by_phone``), so letting a caller rewrite it could redirect
+    another household's future enrolment onto their account. Contact-phone
+    changes stay with the school.
     """
-    if role in ("teacher", "staff", "subadmin", "pilot"):
+    if role in ("teacher", "staff", "pilot"):
         return _STAFF_PROFILE_FIELDS
     if role == "parent":
         return _PARENT_PROFILE_FIELDS
@@ -253,6 +260,27 @@ def _avatar_filename(avatar_url: str | None) -> str | None:
     if not avatar_url or not avatar_url.startswith(_AVATAR_URL_PREFIX):
         return None
     return avatar_url[len(_AVATAR_URL_PREFIX):]
+
+
+def _locked_user(db: Session, current_user) -> User:
+    """Load the caller's row under a row lock for a read-modify-write.
+
+    The auth dependency has already loaded this user into the session, so
+    ``populate_existing`` is required: without it SQLAlchemy would return the
+    cached instance and we would read a stale ``avatar_url`` instead of the
+    committed value the lock protects. SQLite (used by the tests) ignores
+    ``FOR UPDATE``; its writes are already serialized.
+    """
+    user = (
+        db.query(User)
+        .filter(User.user_id == current_user.user_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if user is None:
+        raise UnauthorizedError("User no longer exists")
+    return user
 
 
 def _build_my_profile(db: Session, user: User) -> dict:
@@ -365,9 +393,6 @@ def update_my_profile(db: Session, current_user, payload) -> dict:
 
     if "full_name" in supplied and not _text(supplied["full_name"]):
         raise AppError("Full name cannot be empty.", 400)
-    if user.role == "parent" and "phone" in supplied and not _text(supplied["phone"]):
-        # parents.phone is NOT NULL; clearing it would fail at the database.
-        raise AppError("Phone number cannot be empty.", 400)
 
     if "full_name" in supplied:
         person.name = _text(supplied["full_name"])
@@ -397,29 +422,49 @@ def update_my_profile(db: Session, current_user, payload) -> dict:
 def set_my_avatar(db: Session, current_user, file_bytes: bytes, content_type: str) -> dict:
     """Replace the caller's avatar and return the new public URL.
 
-    The old file is removed only after the new URL is committed, so a failed
-    write leaves the previous photo intact instead of blanking the profile.
+    The file is written first, then the account row is locked for the
+    read-replace-commit so two concurrent uploads cannot both delete the same
+    previous file and orphan one another's writes. The old file is removed only
+    after the new URL commits; if the commit definitely fails, the new file is
+    deleted and the previous photo stays intact.
     """
-    user = db.query(User).filter(User.user_id == current_user.user_id).first()
-    if user is None:
-        raise UnauthorizedError("User no longer exists")
-
     filename = save_avatar(file_bytes, content_type)
-    previous = _avatar_filename(user.avatar_url)
-    user.avatar_url = f"{_AVATAR_URL_PREFIX}{filename}"
-    db.add(user)
-    db.commit()
-    db.refresh(user)
+    new_url = f"{_AVATAR_URL_PREFIX}{filename}"
+    try:
+        user = _locked_user(db, current_user)
+        previous = _avatar_filename(user.avatar_url)
+        user.avatar_url = new_url
+        db.add(user)
+        db.commit()
+    except Exception:
+        db.rollback()
+        # A failed commit normally means the URL never landed, but a transport
+        # error can leave the result ambiguous. Only delete the file when the
+        # database definitely does not reference it.
+        try:
+            stored = (
+                db.query(User.avatar_url)
+                .filter(User.user_id == current_user.user_id)
+                .scalar()
+            )
+        except Exception:
+            stored = None
+        if stored != new_url:
+            delete_avatar_file(filename)
+        raise
     if previous and previous != filename:
         delete_avatar_file(previous)
-    return {"avatar_url": user.avatar_url}
+    return {"avatar_url": new_url}
 
 
 def remove_my_avatar(db: Session, current_user) -> None:
-    """Clear the caller's avatar; the UI falls back to their initials."""
-    user = db.query(User).filter(User.user_id == current_user.user_id).first()
-    if user is None:
-        raise UnauthorizedError("User no longer exists")
+    """Clear the caller's avatar; the UI falls back to their initials.
+
+    The row is locked before reading the stored URL so an overlapping upload
+    cannot be cleared by a stale read. The file is removed only after the NULL
+    commits.
+    """
+    user = _locked_user(db, current_user)
     previous = _avatar_filename(user.avatar_url)
     user.avatar_url = None
     db.add(user)

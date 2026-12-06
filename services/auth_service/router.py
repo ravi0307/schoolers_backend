@@ -250,18 +250,21 @@ def update_my_profile(
 
 
 @router.post("/me/avatar", response_model=MyProfileAvatarRead, status_code=201)
-async def upload_my_avatar(
+def upload_my_avatar(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Upload or replace the caller's profile photo (JPEG/PNG/WebP, <= 2 MB).
 
-    The bytes are validated against the declared type server-side, stored under
-    a UUID filename, and served from an unguessable URL. The old file is only
-    removed after the new reference is saved.
+    Synchronous on purpose: validation, hashing, the file write and the database
+    commit all block. A ``def`` handler runs on FastAPI's threadpool, so one
+    upload cannot stall the single-worker auth event loop. The bytes are
+    validated against the declared type server-side, stored under a UUID
+    filename, and served from an unguessable URL. The old file is only removed
+    after the new reference is saved.
     """
-    data = await file.read(AVATAR_MAX_BYTES + 1)
+    data = file.file.read(AVATAR_MAX_BYTES + 1)
     try:
         return service.set_my_avatar(
             db, current_user, data, file.content_type or ""
