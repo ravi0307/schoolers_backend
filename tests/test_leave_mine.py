@@ -489,6 +489,73 @@ class LeaveMineTests(unittest.TestCase):
         self.assertEqual(tasks.tasks, [])
         notify.assert_not_called()
 
+    # --- Legacy / backfill / rename tests (CodeRabbit follow-up) -----------------
+
+    def test_legacy_staff_leave_without_staff_id_falls_back_to_name(self):
+        """Legacy staff leave rows (staff_id=NULL) still visible via name match."""
+        # Seed a legacy teacher leave with staff_id=NULL
+        self.session.add(LeaveRequest(
+            leave_id=20, school_id=1, requester_type="Teacher",
+            requester_name="Rohan Kulkarni",  # same as pilot staff_id=25
+            from_date=date(2026, 8, 1), to_date=date(2026, 8, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        # Pilot (staff_id=25) should NOT see the legacy teacher leave
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertNotIn(20, pilot_ids)
+
+        # Teacher with linked_person_id=2 (if one existed with that name) would see it
+        # via name fallback. Since we don't have a teacher named Rohan, test the fallback
+        # by creating a teacher with that name and linked_person_id.
+        self.session.add(Staff(
+            staff_id=2, school_id=1, name="Rohan Kulkarni", role="Teacher", person_type="teacher",
+        ))
+        self.session.commit()
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 2)}
+        self.assertIn(20, teacher_ids, "legacy row matched by name when staff_id is NULL")
+
+    def test_namesake_staff_do_not_see_each_others_leaves(self):
+        """Two staff with same name in same school - each sees only their own leaves."""
+        # Add a second teacher with the same name "Rohan Kulkarni"
+        self.session.add(Staff(
+            staff_id=26, school_id=1, name="Rohan Kulkarni", role="Teacher", person_type="teacher",
+        ))
+        self.session.commit()
+
+        # Create leave for staff_id=26 (new teacher)
+        self.session.add(LeaveRequest(
+            leave_id=21, school_id=1, requester_type="Teacher",
+            requester_name="Rohan Kulkarni", staff_id=26,
+            from_date=date(2026, 9, 1), to_date=date(2026, 9, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        # Pilot (staff_id=25) sees only their own leave (leave_id=6)
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6}, "pilot must not see namesake teacher's leave")
+
+        # Teacher (staff_id=26) sees only their own leave (leave_id=21)
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 26)}
+        self.assertEqual(teacher_ids, {21}, "teacher must not see pilot's leave")
+
+    def test_rename_does_not_break_leave_ownership(self):
+        """Changing staff.name does not affect /mine - ownership bound to staff_id."""
+        # Rename the pilot from "Rohan Kulkarni" to "Rohan Kulkarni-Updated"
+        pilot = self.session.get(Staff, 25)
+        self.assertEqual(pilot.name, "Rohan Kulkarni")
+        pilot.name = "Rohan Kulkarni-Updated"
+        self.session.commit()
+
+        # /mine for the pilot still returns their leave (leave_id=6)
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6}, "rename must not hide own leave history")
+
+        # The leave row still has the old requester_name, but staff_id still matches
+        leave = self.session.get(LeaveRequest, 6)
+        self.assertEqual(leave.requester_name, "Rohan Kulkarni", "requester_name unchanged")
+        self.assertEqual(leave.staff_id, 25, "staff_id unchanged")
+
     def _payload(self, **overrides):
         data = {
             "requester_type": "Pilot",

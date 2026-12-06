@@ -133,9 +133,12 @@ def list_for_requester_names(
             name_match,
         )
         conditions.append(or_(identity_match, name_only_legacy))
-    # Staff leaves: filter by stable staff_id when provided
+    # Staff leaves: filter by stable staff_id when provided, with legacy
+    # fallback to name matching for rows where staff_id is still NULL.
     elif staff_id is not None:
-        conditions.append(LeaveRequest.staff_id == staff_id)
+        name_match = LeaveRequest.requester_name.in_(names or [])
+        legacy_name_match = and_(LeaveRequest.staff_id.is_(None), name_match)
+        conditions.append(or_(LeaveRequest.staff_id == staff_id, legacy_name_match))
     # Legacy name-only filter (for parents or old data)
     elif names:
         conditions.append(LeaveRequest.requester_name.in_(names))
