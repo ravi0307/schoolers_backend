@@ -82,6 +82,7 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
         pending_user.is_active = False
         db.flush()
         return {
+            "school_id": school.school_id,
             "admin_user_id": pending_user.user_id,
             "admin_username": username,
             "admin_password": password,
@@ -101,6 +102,7 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
             db, school, first_name, last_name
         )
         return {
+            "school_id": school.school_id,
             "admin_user_id": user_id,
             "admin_username": username,
             "admin_password": password,
@@ -119,10 +121,22 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
 
 def _mark_admin_credentials_delivered(db: Session, credentials: dict) -> bool:
     """Activate the provisioned login only if its emailed password is current."""
+    school = (
+        db.query(School)
+        .filter(School.school_id == credentials["school_id"])
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if school is None or not school.is_active:
+        db.rollback()
+        return False
+
     admin = (
         db.query(User)
         .filter(User.user_id == credentials["admin_user_id"])
         .with_for_update()
+        .populate_existing()
         .one_or_none()
     )
     if (
@@ -130,6 +144,7 @@ def _mark_admin_credentials_delivered(db: Session, credentials: dict) -> bool:
         or not admin.admin_credentials_pending
         or not verify_password(credentials["admin_password"], admin.password_hash)
     ):
+        db.rollback()
         return False
     admin.admin_credentials_pending = False
     admin.is_active = True
@@ -144,7 +159,8 @@ def _discard_admin_after_delivery_failure(
     actor_user_id: int | None,
     actor_role: str | None,
 ) -> None:
-    """Remove a just-provisioned login so a later update can retry delivery."""
+    """Remove an undelivered login only if this attempt is still current."""
+    db.query(School).filter(School.school_id == school.school_id).with_for_update().one()
     admin = (
         db.query(User)
         .filter(
@@ -152,9 +168,15 @@ def _discard_admin_after_delivery_failure(
             User.school_id == school.school_id,
             User.role == ADMIN_ROLE,
         )
+        .with_for_update()
+        .populate_existing()
         .one_or_none()
     )
-    if admin is not None:
+    if (
+        admin is not None
+        and admin.admin_credentials_pending
+        and verify_password(credentials["admin_password"], admin.password_hash)
+    ):
         db.delete(admin)
     record_audit(
         db,
