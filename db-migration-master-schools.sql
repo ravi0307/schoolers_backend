@@ -16,7 +16,8 @@ ALTER TABLE IF EXISTS schoolers.schools
     ADD COLUMN IF NOT EXISTS school_type VARCHAR(40),
     ADD COLUMN IF NOT EXISTS category VARCHAR(40),
     ADD COLUMN IF NOT EXISTS established_year INTEGER,
-    ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER;
+    ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER,
+    ADD COLUMN IF NOT EXISTS features_configured BOOLEAN NOT NULL DEFAULT false;
 
 -- A code is unique when set; many rows may leave it NULL.
 CREATE UNIQUE INDEX IF NOT EXISTS ix_schools_code_unique
@@ -71,23 +72,17 @@ BEGIN
         WHERE name = 'master-schools-feature-flags'
     ) THEN
         -- Feature backfill: existing schools get features enabled (preserve pre-existing
-        -- access), new schools start with all features disabled. The schema default is
-        -- false, so we only enable features for schools where all flags are still at
-        -- their default false state (never explicitly set via API). This rule ensures:
-        -- 1. Schools with any feature already enabled keep it
-        -- 2. Schools with all features at default (false) get them enabled (backfill)
-        -- Note: If a Master explicitly disabled a feature before this migration,
-        -- the flag would already be false and would get re-enabled. This is an
-        -- inherent limitation; post-migration, Masters can disable via the API.
+        -- access). The `features_configured` flag tracks whether a Master has ever
+        -- explicitly modified any feature. We only backfill schools that have
+        -- never had their features configured (features_configured = false).
+        -- This preserves explicit Master disables (which set features_configured = true).
         UPDATE schoolers.schools
         SET website_enabled = true,
             route_enabled = true,
             fees_enabled = true,
-            salary_enabled = true
-        WHERE website_enabled = false
-          AND route_enabled = false
-          AND fees_enabled = false
-          AND salary_enabled = false;
+            salary_enabled = true,
+            features_configured = true
+        WHERE features_configured = false;
 
         INSERT INTO schoolers.data_backfills (name)
         VALUES ('master-schools-feature-flags');

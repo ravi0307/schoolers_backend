@@ -107,6 +107,10 @@ class School(AuditColumnsMixin, Base):
     # Master created), so a Sub-Master cannot see it. SET NULL on user removal
     # means deleting a privileged account never deletes a school.
     created_by_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    # Tracks whether any feature flag has been explicitly set by a Master.
+    # Used by the one-time backfill to distinguish untouched schools from
+    # explicitly disabled ones. Default false, set to true on first feature change.
+    features_configured = Column(Boolean, nullable=False, default=False, server_default="false")
     # B1 rollout gate (marks_feature): per-school opt-in for the examination
     # framework. Default off. Checked ONLY by new examination/marks endpoints;
     # legacy paths never read it, so the flag cannot disable legacy marks.

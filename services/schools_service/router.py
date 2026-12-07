@@ -298,6 +298,8 @@ def update_features(
 ):
     school = _require_school(db, school_id, current_user)
     changes = payload.model_dump(exclude_unset=True)
+    # Mark features as explicitly configured (blocks one-time backfill)
+    changes["features_configured"] = True
     updated = repo.update_school(
         db, school, changes,
         actor_user_id=current_user.user_id,

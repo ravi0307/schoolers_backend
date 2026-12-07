@@ -70,10 +70,10 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
         username = _unique_username(db, first_name, last_name, exclude_user_id=user.user_id)
         if username != user.username:
             user.username = username
-            db.commit()
+            db.flush()
     if email and user.email != email:
         user.email = email
-        db.commit()
+        db.flush()
     return None
 
 
