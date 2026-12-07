@@ -46,8 +46,7 @@ def _provision_admin_user(db: Session, school: School, first_name: str, last_nam
         password_hash=hash_password(password),
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    db.flush()
     return username, password
 
 
