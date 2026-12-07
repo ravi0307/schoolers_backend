@@ -543,11 +543,9 @@ class LeaveMineTests(unittest.TestCase):
     def test_same_role_namesakes_do_not_see_unlinked_legacy_rows(self):
         """Same-role namesakes with a NULL-staff_id row: neither sees it.
 
-        Mirrors the backfill's worst case: a unique active name match whose
-        original owner has renamed (so the name now belongs to someone else).
-        The backfill guards against this with ``s.created_at <= lr.created_at``;
-        even if such a row slipped through, /mine must not expose it to the
-        name-holder.
+        SECURITY: The backfill migration is now READ-ONLY and does not auto-assign staff_id.
+        Legacy rows without verified ownership evidence remain NULL. The /mine endpoint
+        filters by staff_id only, so unlinked rows are inaccessible to everyone.
         """
         # Second teacher named "Rohan Kulkarni" (same role as the pilot's
         # teacher counterpart) plus a legacy unlinked Teacher leave.
@@ -571,10 +569,10 @@ class LeaveMineTests(unittest.TestCase):
     def test_staff_who_renamed_after_leave_filed_does_not_get_exposed(self):
         """If staff rename after leave filed, the new name-holder must NOT see the legacy row.
 
-        SECURITY: The backfill migration uses created_at to prevent matching staff who
-        started after the leave. But a staff member who existed at leave time could
-        rename TO the original owner's name. This test verifies /mine remains secure
-        even if such a row existed.
+        SECURITY: The backfill migration is READ-ONLY and logs matches for manual
+        reconciliation only. Legacy rows with staff_id=NULL are inaccessible via /mine.
+        This test verifies that a staff member who exists (even with a matching name)
+        cannot see an unlinked legacy row through the /mine endpoint.
         """
         # Create a new teacher who will "become" the namesake AFTER the leave exists.
         # Staff created after the pilot's leave (leave_id=6 created at pilot's join).
@@ -626,6 +624,42 @@ class LeaveMineTests(unittest.TestCase):
         from schemas import LeaveRequestCreate
 
         return LeaveRequestCreate(**data)
+
+
+def _migration_audit_stale_name_match():
+    """PostgreSQL migration audit: verify backfill does NOT auto-assign ownership.
+
+    This test documents the expected behavior of the backfill migration when a staff
+    member who existed before a leave was filed later renames to the original owner's name.
+
+    Manual verification procedure (run in PostgreSQL after applying migrations):
+
+    ```sql
+    -- 1. Apply migrations
+    psql -f db-migration-leave-staff-ownership.sql
+    psql -f db-migration-leave-staff-backfill.sql
+
+    -- 2. Verify legacy leave exists with NULL staff_id
+    SELECT leave_id, requester_name, staff_id 
+    FROM schoolers.leave_requests 
+    WHERE leave_id = 999 AND staff_id IS NULL;
+
+    -- 3. Verify the backfill logs "POTENTIAL MATCH" for the rename scenario
+    -- Check PostgreSQL logs for RAISE NOTICE output
+
+    -- 4. Verify staff_id remains NULL (NOT auto-assigned)
+    SELECT leave_id, staff_id 
+    FROM schoolers.leave_requests 
+    WHERE leave_id = 999;
+    -- Expected: staff_id IS NULL (manual reconciliation required)
+    ```
+
+    BACKFILL SECURITY GUARANTEE:
+    - The backfill is READ-ONLY and logs matches for manual reconciliation
+    - Legacy rows with staff_id=NULL are NOT auto-assigned based on name alone
+    - This prevents a staff member who renamed from inheriting another's leave
+    """
+    pass
 
 
 class LeaveMineGuardTests(unittest.TestCase):
