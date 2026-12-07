@@ -138,6 +138,20 @@ class FeatureAccessTests(unittest.TestCase):
         self.assertFalse(off.json()["examinations_enabled"])
         self.assertFalse(client.get("/schools/1/features").json()["examinations_enabled"])
 
+    def test_feature_audit_records_the_values_that_were_applied(self):
+        response = self._as(self.master).patch(
+            "/schools/1/features",
+            json={"website_enabled": True, "route_enabled": False},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        audit = self.db.query(SchoolAuditLog).filter_by(
+            school_id=1, action="school.features_updated"
+        ).one()
+        self.assertEqual(audit.details, {
+            "features": {"website_enabled": True, "route_enabled": False}
+        })
+
     def test_master_can_update_school_status_and_audit_it(self):
         self.db.add(User(
             user_id=self.master.user_id,

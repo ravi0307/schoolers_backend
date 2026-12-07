@@ -43,10 +43,10 @@ def get_published_site(db: Session, school_id: int) -> WebsiteBuilderSite | None
     return site if site and site.published is not None else None
 
 
-def is_website_enabled(db: Session, school_id: int) -> bool:
-    """Check if the website feature is enabled for a school."""
+def is_website_enabled(db: Session, school_id: int) -> bool | None:
+    """Return the feature state, or None when the school does not exist."""
     school = db.query(School).filter(School.school_id == school_id).first()
-    return school.website_enabled if school else False
+    return school.website_enabled if school else None
 
 
 def record_version(db: Session, school_id: int, content: dict) -> WebsiteVersion:

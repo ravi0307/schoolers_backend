@@ -1,9 +1,9 @@
 """Create two complete schools through the real gateway API.
 
 Run only after `seed/run.py reset`. Reads nothing from the DB except to attach
-teacher/staff/parent logins (which the API has no endpoint for) and to
-normalise the global periods table, which the timetable API cannot address
-directly.
+teacher/staff/parent logins (which the API has no endpoint for), bootstrap the
+seeded school-admin passwords, and normalise the global periods table, which
+the timetable API cannot address directly.
 """
 from __future__ import annotations
 
@@ -97,12 +97,18 @@ class SchoolSeed:
             "first_name": cfg.first_name, "last_name": cfg.last_name,
         })
         self.school_id = school["school_id"]
-        self.admin_username = school["admin_username"]
-        self._admin_pw = school["admin_password"]
-        log(f"{cfg.name}: created school_id={self.school_id} admin={self.admin_username}")
-        temp_token = self.api.login_token(self.admin_username, self._admin_pw)
-        self.api.change_password(temp_token, self._admin_pw, ADMIN_PW)
+        with self.engine.begin() as conn:
+            self.admin_username = conn.execute(
+                text(
+                    f"SELECT username FROM {SCHEMA}.users "
+                    "WHERE school_id = :school_id AND role = 'admin' "
+                    "AND is_active = true"
+                ),
+                {"school_id": self.school_id},
+            ).scalar_one()
+            db.set_user_password(conn, self.admin_username, ADMIN_PW)
         self._admin_pw = ADMIN_PW
+        log(f"{cfg.name}: created school_id={self.school_id} admin={self.admin_username}")
 
     # -- academics / people ---------------------------------------------
     def create_subjects_classes(self) -> None:

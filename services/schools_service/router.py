@@ -297,13 +297,20 @@ def update_features(
     current_user: CurrentUser = Depends(require_role("master")),
 ):
     school = _require_school(db, school_id, current_user)
-    changes = payload.model_dump(exclude_unset=True)
+    feature_values = {
+        key: value
+        for key, value in payload.model_dump(exclude_unset=True).items()
+        if value is not None
+    }
+    changes = dict(feature_values)
     # Mark features as explicitly configured (blocks one-time backfill)
     changes["features_configured"] = True
     updated = repo.update_school(
         db, school, changes,
         actor_user_id=current_user.user_id,
         actor_role=current_user.role,
+        audit_action="school.features_updated",
+        audit_details={"features": feature_values},
     )
     return updated
 

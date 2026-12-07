@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from common.config import settings
 from common.database import get_db
 from common.dependencies import CurrentUser, require_feature, require_role
-from common.exceptions import AppError, NotFoundError
+from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
     get_upload_dir,
@@ -229,13 +229,15 @@ def _matches_image_signature(content_type: str, data: bytes, signature: bytes | 
 @public_router.get("/by-name/{school_name}", response_model=PublishedWebsite)
 def public_site_by_name(school_name: str, db: Session = Depends(get_db)):
     site = repo.find_published_site_by_slug(db, school_name)
-    if site is None:
-        raise NotFoundError("This school has not published a website yet")
+    if site is None or not repo.is_website_enabled(db, site.school_id):
+        raise NotFoundError("This school website is currently unavailable")
     return _published_response(site)
 
 
 @public_router.get("/{school_id}", response_model=PublishedWebsite)
 def public_site(school_id: int, db: Session = Depends(get_db)):
+    if not repo.is_website_enabled(db, school_id):
+        raise NotFoundError("This school website is currently unavailable")
     site = repo.get_published_site(db, school_id)
     if site is None:
         raise NotFoundError("This school has not published a website yet")
@@ -248,9 +250,12 @@ def submit_website_query(
     payload: WebsiteQueryCreate,
     db: Session = Depends(get_db),
 ):
-    # Check website feature is enabled before allowing submission
-    if not repo.is_website_enabled(db, school_id):
+    # Distinguish a missing school from an existing but disabled inquiry service.
+    website_enabled = repo.is_website_enabled(db, school_id)
+    if website_enabled is None:
         raise NotFoundError("This school has not published a website yet")
+    if not website_enabled:
+        raise ForbiddenError("Contact inquiries are disabled for this school's website")
     if repo.get_published_site(db, school_id) is None:
         raise NotFoundError("This school has not published a website yet")
     return repo.create_website_query(db, school_id, payload.model_dump())

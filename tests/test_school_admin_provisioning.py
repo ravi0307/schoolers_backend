@@ -12,6 +12,7 @@ from unittest import mock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from common.exceptions import AppError
 from common.models import Base, User
 from common.security import verify_password
 import services.schools_service.repository as repo
@@ -88,6 +89,16 @@ class MasterProvisioningTests(unittest.TestCase):
             password=school.admin_password,
         )
 
+    def test_failed_credential_email_is_reported(self, _mail):
+        _mail.return_value = False
+        session = self.Session()
+
+        with self.assertRaises(AppError) as error:
+            repo.create_school(session, school_data("Sunrise Public School"))
+
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertIsNotNone(self._admin_user(1))
+
     def test_create_school_without_names_emails_without_credentials(self, _mail):
         session = self.Session()
         data = school_data("Legacy High")
@@ -141,6 +152,7 @@ class MasterProvisioningTests(unittest.TestCase):
         data["last_name"] = None
         school = repo.create_school(session, data)
         self.assertIsNone(self._admin_user(school.school_id))
+        _mail.reset_mock()
         school = repo.update_school(session, school, {"first_name": "Meera", "last_name": "Nair"})
         admin = self._admin_user(school.school_id)
         self.assertIsNotNone(admin)
@@ -148,6 +160,29 @@ class MasterProvisioningTests(unittest.TestCase):
         self.assertEqual(admin.email, "heritagehigh@school.example")
         self.assertEqual(school.admin_username, "meera.nair")
         self.assertTrue(school.admin_password)
+        _mail.assert_called_once_with(
+            "Heritage High",
+            ["heritagehigh@school.example"],
+            username="meera.nair",
+            password=school.admin_password,
+        )
+
+    def test_failed_update_credential_email_is_reported(self, _mail):
+        session = self.Session()
+        data = school_data("Heritage High")
+        data["first_name"] = None
+        data["last_name"] = None
+        school = repo.create_school(session, data)
+        _mail.reset_mock()
+        _mail.return_value = False
+
+        with self.assertRaises(AppError) as error:
+            repo.update_school(
+                session, school, {"first_name": "Meera", "last_name": "Nair"}
+            )
+
+        self.assertEqual(error.exception.status_code, 503)
+        self.assertIsNotNone(self._admin_user(school.school_id))
 
     def test_update_school_syncs_admin_email_when_primary_changes(self, _mail):
         session = self.Session()

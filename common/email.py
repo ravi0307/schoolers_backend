@@ -372,8 +372,8 @@ def send_school_registered_email(
     password: str | None = None,
 ) -> bool:
     paragraphs = [
-        f"Your school, {collapse(school_name)}, and its administrator account "
-        "have been created on the Schoolers platform.",
+        f"An administrator account for {collapse(school_name)} has been created "
+        "on the Schoolers platform.",
         "Sign in to the Schoolers portal with your administrator credentials "
         "to set up students, staff, classes, and more.",
     ]

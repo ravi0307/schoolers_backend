@@ -9,7 +9,7 @@ from common.email import (
     send_school_registered_email,
 )
 from common.models import School, Staff, Student, Parent, User, Mark, SchoolAuditLog
-from common.exceptions import ConflictError
+from common.exceptions import AppError, ConflictError
 from common.security import generate_temp_password, hash_password
 from services.people_service import repository as people_repo
 
@@ -202,16 +202,32 @@ def create_school(
     )
     db.commit()  # Single atomic commit for school + audit
     # Send email after commit succeeds
-    send_school_registered_email(
+    credentials_delivered = send_school_registered_email(
         school.name,
         school_recipients(school),
         username=getattr(school, "admin_username", None),
         password=getattr(school, "admin_password", None),
     )
+    if school.first_name and school.last_name and not credentials_delivered:
+        raise AppError(
+            f"School {school.school_id} and its administrator account were created, "
+            "but the credentials "
+            "email could not be delivered. Do not retry school creation; contact "
+            "support to reset the administrator account.",
+            status_code=503,
+        )
     return school
 
 
-def update_school(db: Session, school: School, data: dict, actor_user_id: int | None = None, actor_role: str | None = None) -> School:
+def update_school(
+    db: Session,
+    school: School,
+    data: dict,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+    audit_action: str = "school.updated",
+    audit_details: dict | None = None,
+) -> School:
     data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
@@ -235,16 +251,30 @@ def update_school(db: Session, school: School, data: dict, actor_user_id: int | 
     record_audit(
         db,
         school_id=school.school_id,
-        action="school.updated",
+        action=audit_action,
         actor_user_id=actor_user_id,
         actor_role=actor_role,
-        details={"fields": sorted(data.keys())},
+        details=audit_details if audit_details is not None else {"fields": sorted(data.keys())},
     )
     db.commit()
     db.refresh(school)
     if credentials:
         school.admin_username = credentials["admin_username"]
         school.admin_password = credentials["admin_password"]
+        credentials_delivered = send_school_registered_email(
+            school.name,
+            school_recipients(school),
+            username=credentials["admin_username"],
+            password=credentials["admin_password"],
+        )
+        if not credentials_delivered:
+            raise AppError(
+                f"School {school.school_id} was updated and its administrator account "
+                "was saved, but the "
+                "credentials email could not be delivered. Contact support to reset "
+                "the administrator account.",
+                status_code=503,
+            )
     if changes:
         labeled = [
             (FIELD_LABELS.get(k, k.replace("_", " ").title()), str(old) if old else "(not set)", str(new))
