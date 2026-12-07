@@ -241,6 +241,11 @@ class MasterProvisioningTests(unittest.TestCase):
             )
 
         self.assertEqual(error.exception.status_code, 503)
+        self.assertIn(
+            "Cleanup did not remove the admin login because its state no longer "
+            "matched this delivery attempt.",
+            error.exception.message,
+        )
         admin = self._admin_user(school.school_id)
         self.assertIsNotNone(admin)
         self.assertTrue(admin.is_active)

@@ -158,7 +158,7 @@ def _discard_admin_after_delivery_failure(
     credentials: dict,
     actor_user_id: int | None,
     actor_role: str | None,
-) -> None:
+) -> bool:
     """Remove an undelivered login only if this attempt is still current."""
     db.query(School).filter(School.school_id == school.school_id).with_for_update().one()
     admin = (
@@ -172,12 +172,14 @@ def _discard_admin_after_delivery_failure(
         .populate_existing()
         .one_or_none()
     )
+    removed = False
     if (
         admin is not None
         and admin.admin_credentials_pending
         and verify_password(credentials["admin_password"], admin.password_hash)
     ):
         db.delete(admin)
+        removed = True
     record_audit(
         db,
         school_id=school.school_id,
@@ -187,6 +189,7 @@ def _discard_admin_after_delivery_failure(
         details={"admin_username": credentials["admin_username"]},
     )
     db.commit()
+    return removed
 
 
 def list_schools(db: Session, created_by_user_id: int | None = None) -> list[School]:
@@ -323,13 +326,19 @@ def create_school(
         password=getattr(school, "admin_password", None),
     )
     if school.first_name and school.last_name and not credentials_delivered:
-        _discard_admin_after_delivery_failure(
+        removed = _discard_admin_after_delivery_failure(
             db, school, credentials, actor_user_id, actor_role
+        )
+        cleanup_result = (
+            "The administrator login was removed."
+            if removed
+            else "Cleanup did not remove the administrator login because its state "
+            "no longer matched this delivery attempt."
         )
         raise AppError(
             f"School {school.school_id} was created, but its administrator "
-            "credentials could not be delivered and the login was removed. Do not "
-            "retry school creation. Retry PATCH /schools/"
+            "credentials could not be delivered. "
+            f"{cleanup_result} Do not retry school creation. Retry PATCH /schools/"
             f"{school.school_id} after resolving email delivery.",
             status_code=503,
         )
@@ -401,12 +410,18 @@ def update_school(
             password=credentials["admin_password"],
         )
         if not credentials_delivered:
-            _discard_admin_after_delivery_failure(
+            removed = _discard_admin_after_delivery_failure(
                 db, school, credentials, actor_user_id, actor_role
+            )
+            cleanup_result = (
+                "The new admin login was removed."
+                if removed
+                else "Cleanup did not remove the admin login because its state "
+                "no longer matched this delivery attempt."
             )
             raise AppError(
                 f"School {school.school_id} was updated, but credentials could not "
-                "be delivered and the new admin login was removed. Retry PATCH "
+                f"be delivered. {cleanup_result} Retry PATCH "
                 f"/schools/{school.school_id} after resolving email delivery.",
                 status_code=503,
             )
