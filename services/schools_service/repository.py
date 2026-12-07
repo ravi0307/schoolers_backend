@@ -10,7 +10,8 @@ from common.email import (
 )
 from common.models import School, Staff, Student, Parent, User, Mark, SchoolAuditLog
 from common.exceptions import AppError, ConflictError
-from common.security import generate_temp_password, hash_password
+from common.security import generate_temp_password, hash_password, verify_password
+from common.authz import ADMIN_ROLE
 from services.people_service import repository as people_repo
 
 
@@ -42,10 +43,12 @@ def _provision_admin_user(
     password = generate_temp_password()
     user = User(
         school_id=school.school_id,
-        role="admin",
+        role=ADMIN_ROLE,
         username=username,
         email=school.primary_email or school.alternative_email,
         password_hash=hash_password(password),
+        is_active=False,
+        admin_credentials_pending=True,
     )
     db.add(user)
     db.flush()
@@ -55,12 +58,42 @@ def _provision_admin_user(
 def _sync_admin_user(db: Session, school: School, first_name: str, last_name: str) -> dict | None:
     """Provision or rename the school's admin login from first/last name.
 
-    Returns fresh credentials only when a new account is created (an existing
-    school that predates the feature gets one on its next edit).
+    Returns fresh credentials when a login is created or an interrupted
+    credential-delivery attempt is retried.
     """
+    pending_user = (
+        db.query(User)
+        .filter(
+            User.school_id == school.school_id,
+            User.role == ADMIN_ROLE,
+            User.admin_credentials_pending.is_(True),
+        )
+        .with_for_update()
+        .first()
+    )
+    if pending_user is not None:
+        username = _unique_username(
+            db, first_name, last_name, exclude_user_id=pending_user.user_id
+        )
+        password = generate_temp_password()
+        pending_user.username = username
+        pending_user.email = school.primary_email or school.alternative_email
+        pending_user.password_hash = hash_password(password)
+        pending_user.is_active = False
+        db.flush()
+        return {
+            "admin_user_id": pending_user.user_id,
+            "admin_username": username,
+            "admin_password": password,
+        }
+
     user = (
         db.query(User)
-        .filter(User.school_id == school.school_id, User.role == "admin", User.is_active.is_(True))
+        .filter(
+            User.school_id == school.school_id,
+            User.role == "admin",
+            User.is_active.is_(True),
+        )
         .first()
     )
     if user is None:
@@ -84,6 +117,26 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
     return None
 
 
+def _mark_admin_credentials_delivered(db: Session, credentials: dict) -> bool:
+    """Activate the provisioned login only if its emailed password is current."""
+    admin = (
+        db.query(User)
+        .filter(User.user_id == credentials["admin_user_id"])
+        .with_for_update()
+        .one_or_none()
+    )
+    if (
+        admin is None
+        or not admin.admin_credentials_pending
+        or not verify_password(credentials["admin_password"], admin.password_hash)
+    ):
+        return False
+    admin.admin_credentials_pending = False
+    admin.is_active = True
+    db.commit()
+    return True
+
+
 def _discard_admin_after_delivery_failure(
     db: Session,
     school: School,
@@ -97,7 +150,7 @@ def _discard_admin_after_delivery_failure(
         .filter(
             User.user_id == credentials["admin_user_id"],
             User.school_id == school.school_id,
-            User.role == "admin",
+            User.role == ADMIN_ROLE,
         )
         .one_or_none()
     )
@@ -224,6 +277,7 @@ def create_school(
     school = School(**data)
     db.add(school)
     db.flush()  # Generate school_id without committing
+    credentials = None
     if school.first_name and school.last_name:
         credentials = _sync_admin_user(db, school, school.first_name, school.last_name)
         if credentials:
@@ -257,6 +311,15 @@ def create_school(
             f"{school.school_id} after resolving email delivery.",
             status_code=503,
         )
+    if credentials and credentials_delivered and not _mark_admin_credentials_delivered(
+        db, credentials
+    ):
+        raise AppError(
+            f"School {school.school_id} was created, but administrator credentials "
+            "could not be finalized. Retry PATCH "
+            f"/schools/{school.school_id}.",
+            status_code=503,
+        )
     return school
 
 
@@ -269,6 +332,13 @@ def update_school(
     audit_action: str = "school.updated",
     audit_details: dict | None = None,
 ) -> School:
+    school = (
+        db.query(School)
+        .filter(School.school_id == school.school_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
     data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
@@ -316,6 +386,13 @@ def update_school(
                 f"School {school.school_id} was updated, but credentials could not "
                 "be delivered and the new admin login was removed. Retry PATCH "
                 f"/schools/{school.school_id} after resolving email delivery.",
+                status_code=503,
+            )
+        if not _mark_admin_credentials_delivered(db, credentials):
+            raise AppError(
+                f"School {school.school_id} was updated, but administrator "
+                "credentials could not be finalized. Retry PATCH "
+                f"/schools/{school.school_id}.",
                 status_code=503,
             )
     if changes:

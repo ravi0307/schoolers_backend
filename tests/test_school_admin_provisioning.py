@@ -73,6 +73,8 @@ class MasterProvisioningTests(unittest.TestCase):
         self.assertIsNotNone(admin)
         self.assertEqual(admin.username, "ravi.kumar")
         self.assertEqual(admin.email, "sunrisepublicschool@school.example")
+        self.assertTrue(admin.is_active)
+        self.assertFalse(admin.admin_credentials_pending)
         self.assertEqual(school.admin_username, "ravi.kumar")
         self.assertTrue(school.admin_password)
         self.assertTrue(verify_password(school.admin_password, admin.password_hash))

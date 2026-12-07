@@ -2262,6 +2262,9 @@ class User(AuditColumnsMixin, Base):
     last_login = Column(DateTime)
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    admin_credentials_pending = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     __table_args__ = (
         Index("users_lower_username_idx", func.lower(username)),

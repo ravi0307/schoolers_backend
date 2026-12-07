@@ -7,6 +7,7 @@ the timetable API cannot address directly.
 """
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import io
 import sys
@@ -23,9 +24,8 @@ from seed.fixtures import (
 )
 
 SCHEMA = "schoolers"
-PNG = bytes.fromhex(
-    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-    "0000000d4944415478da63fcffff3f0300050001a5f6453f0000000049454e44ae426082"
+PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
 
 

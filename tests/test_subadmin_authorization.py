@@ -73,7 +73,7 @@ from common.models import (
 )
 from common.permissions import PERMISSIONS
 from common.enums import Role
-from common.security import create_access_token, hash_password
+from common.security import create_access_token, hash_password, verify_password
 
 # Every distinct require_role(...) combination the routers ship that admits
 # Admin (schools/reports/notifications/marks/attendance/transport/timetable/
@@ -240,7 +240,7 @@ class SubAdminAddStaffTests(unittest.TestCase):
 
         cls.app = FastAPI()
         for mod in (cls.auth_router, cls.people_router, cls.reports_router,
-                    cls.notifications_router, cls.attendance_router,
+                    cls.notifications_router, cls.schools_router, cls.attendance_router,
                     cls.communication_router):
             cls.app.include_router(mod.router)
         register_exception_handlers(cls.app)
@@ -892,13 +892,70 @@ class SubAdminAddStaffTests(unittest.TestCase):
         fresh = self.db.query(User).filter(
             User.username == creds["admin_username"]).one()
         self.assertEqual(fresh.role, "admin")
-        self.assertTrue(fresh.is_active)
+        self.assertFalse(fresh.is_active)
+        self.assertTrue(fresh.admin_credentials_pending)
         self.assertEqual(fresh.school_id, 1)
         sub_after = self.db.query(User).filter(User.user_id == 201).one()
         self.assertEqual((sub_after.username, sub_after.password_hash,
                           sub_after.role), snapshot)
         other_school_sub = self.db.query(User).filter(User.user_id == 202).one()
         self.assertEqual(other_school_sub.role, "subadmin")
+
+    def test_patch_retries_credentials_after_delivery_worker_interruption(self):
+        school = School(
+            school_id=3,
+            name="Retry Academy",
+            address="3 Test Road",
+            pincode="560003",
+            city="Bengaluru",
+            state="Karnataka",
+            primary_contact="9000000003",
+            primary_email="retry@example.com",
+        )
+        self.db.add(school)
+        self.db.commit()
+        payload = {"first_name": "Meera", "last_name": "Nair"}
+        interrupted_delivery = mock.patch.object(
+            self.schools_router.repo,
+            "send_school_registered_email",
+            side_effect=RuntimeError("worker stopped after commit"),
+        )
+        with interrupted_delivery as send_email:
+            with self.assertRaisesRegex(RuntimeError, "worker stopped"):
+                self.client.patch(
+                    "/schools/3", headers=self.master_headers, json=payload
+                )
+            first_password = send_email.call_args.kwargs["password"]
+
+        self.db.expire_all()
+        pending_admin = self.db.query(User).filter(
+            User.school_id == 3, User.role == "admin"
+        ).one()
+        self.assertFalse(pending_admin.is_active)
+        self.assertTrue(pending_admin.admin_credentials_pending)
+
+        with mock.patch.object(
+            self.schools_router.repo,
+            "send_school_registered_email",
+            return_value=True,
+        ) as retry_delivery:
+            response = self.client.patch(
+                "/schools/3", headers=self.master_headers, json=payload
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("admin_password", response.json())
+        self.assertNotIn("admin_username", response.json())
+        retry_password = retry_delivery.call_args.kwargs["password"]
+        self.assertNotEqual(retry_password, first_password)
+
+        self.db.expire_all()
+        admin = self.db.query(User).filter(
+            User.school_id == 3, User.role == "admin"
+        ).one()
+        self.assertTrue(admin.is_active)
+        self.assertFalse(admin.admin_credentials_pending)
+        self.assertTrue(verify_password(retry_password, admin.password_hash))
 
 
 

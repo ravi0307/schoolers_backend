@@ -1,8 +1,9 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from common.storage import validate_media_content
 from seed.fixtures import ADMIN_PW, SCHOOLS
-from seed.seed import SchoolSeed
+from seed.seed import PNG, SchoolSeed
 
 
 class _Connection:
@@ -29,6 +30,9 @@ class _Engine:
 
 
 class SeedSchoolAdminBootstrapTests(unittest.TestCase):
+    def test_seed_gallery_png_is_a_valid_decodable_image(self):
+        validate_media_content(PNG, "image/png")
+
     def test_seed_bootstraps_admin_without_credentials_in_api_response(self):
         connection = _Connection()
         api = Mock()
