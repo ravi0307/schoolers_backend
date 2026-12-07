@@ -248,6 +248,9 @@ def submit_website_query(
     payload: WebsiteQueryCreate,
     db: Session = Depends(get_db),
 ):
+    # Check website feature is enabled before allowing submission
+    if not repo.is_website_enabled(db, school_id):
+        raise NotFoundError("This school has not published a website yet")
     if repo.get_published_site(db, school_id) is None:
         raise NotFoundError("This school has not published a website yet")
     return repo.create_website_query(db, school_id, payload.model_dump())

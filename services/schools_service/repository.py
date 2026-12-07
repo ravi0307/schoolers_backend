@@ -94,18 +94,34 @@ def get_school(db: Session, school_id: int) -> School | None:
     return db.query(School).filter(School.school_id == school_id, School.is_active.is_(True)).first()
 
 
+def get_school_for_audit(db: Session, school_id: int) -> School | None:
+    """Lookup school for audit read operations, including soft-deleted schools.
+    
+    Keeps active/inactive schools blocked on operational routes; audit history
+    remains accessible for Master and Sub-Master ownership verification.
+    Sub-Master ownership is verified in the router.
+    """
+    return db.query(School).filter(School.school_id == school_id).first()
+
+
 def _clean_school_data(data: dict) -> dict:
     """Normalise the optional onboarding descriptors before persisting.
 
     An all-blank code becomes NULL (so the unique index allows many unset
-    schools) and codes are stored upper-case.
+    schools) and codes are stored upper-case. Explicitly passed null values
+    are preserved to allow clearing fields (except for required fields).
     """
     if "code" in data:
         code = (data.get("code") or "").strip()
         data["code"] = code.upper() or None
     for key in ("school_type", "category"):
-        if key in data and data.get(key) is not None:
-            data[key] = data[key].strip() or None
+        if key in data:
+            if data[key] is not None:
+                value = data[key].strip()
+                data[key] = value or None
+    # Allow explicit null for established_year (optional field)
+    if "established_year" in data and data["established_year"] is None:
+        pass  # Keep the explicit None to allow clearing
     return data
 
 
@@ -170,21 +186,13 @@ def create_school(
         data["created_by_user_id"] = actor_user_id
     school = School(**data)
     db.add(school)
-    db.commit()
-    db.refresh(school)
+    db.flush()  # Generate school_id without committing
     if school.first_name and school.last_name:
         credentials = _sync_admin_user(db, school, school.first_name, school.last_name)
         if credentials:
             school.admin_username = credentials["admin_username"]
             school.admin_password = credentials["admin_password"]
-    # No holiday seeding: holidays are named, dated rows the admin adds, so a
-    # new school correctly starts with none.
-    send_school_registered_email(
-        school.name,
-        school_recipients(school),
-        username=getattr(school, "admin_username", None),
-        password=getattr(school, "admin_password", None),
-    )
+    # Audit write in same transaction as school creation
     record_audit(
         db,
         school_id=school.school_id,
@@ -193,11 +201,18 @@ def create_school(
         actor_role=actor_role,
         details={"name": school.name, "code": school.code},
     )
-    db.commit()
+    db.commit()  # Single atomic commit for school + audit
+    # Send email after commit succeeds
+    send_school_registered_email(
+        school.name,
+        school_recipients(school),
+        username=getattr(school, "admin_username", None),
+        password=getattr(school, "admin_password", None),
+    )
     return school
 
 
-def update_school(db: Session, school: School, data: dict) -> School:
+def update_school(db: Session, school: School, data: dict, actor_user_id: int | None = None, actor_role: str | None = None) -> School:
     data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
@@ -206,12 +221,26 @@ def update_school(db: Session, school: School, data: dict) -> School:
     for k in ("primary_email", "alternative_email"):
         if k in data and data[k] is not None and str(getattr(school, k)) != str(data[k]):
             changes.append((k, getattr(school, k), data[k]))
+    # Nullable descriptor fields that can be explicitly set to null
+    nullable_descriptors = {"code", "school_type", "category", "established_year"}
     for k, v in data.items():
         if v is not None:
             setattr(school, k, v)
+        elif k in nullable_descriptors:
+            # Allow explicit null for these fields to clear them
+            setattr(school, k, None)
     credentials = None
     if school.first_name and school.last_name:
         credentials = _sync_admin_user(db, school, school.first_name, school.last_name)
+    # Audit write in same transaction as school update
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.updated",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"fields": sorted(data.keys())},
+    )
     db.commit()
     db.refresh(school)
     if credentials:
@@ -234,6 +263,29 @@ def update_school(db: Session, school: School, data: dict) -> School:
                 school_email=school.primary_email,
                 school_phone=school.primary_contact,
             )
+    return school
+
+
+def update_school_status(
+    db: Session,
+    school: School,
+    status: str,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+) -> School:
+    """Update school status and record the transition in audit log."""
+    previous = school.status
+    school.status = status
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.status_changed",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"from": previous, "to": status},
+    )
+    db.commit()
+    db.refresh(school)
     return school
 
 

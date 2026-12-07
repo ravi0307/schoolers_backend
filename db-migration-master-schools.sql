@@ -70,13 +70,24 @@ BEGIN
         SELECT 1 FROM schoolers.data_backfills
         WHERE name = 'master-schools-feature-flags'
     ) THEN
-        -- Existing schools keep the access they already had in the UI. New
-        -- schools still start with every feature off.
+        -- Feature backfill: existing schools get features enabled (preserve pre-existing
+        -- access), new schools start with all features disabled. The schema default is
+        -- false, so we only enable features for schools where all flags are still at
+        -- their default false state (never explicitly set via API). This rule ensures:
+        -- 1. Schools with any feature already enabled keep it
+        -- 2. Schools with all features at default (false) get them enabled (backfill)
+        -- Note: If a Master explicitly disabled a feature before this migration,
+        -- the flag would already be false and would get re-enabled. This is an
+        -- inherent limitation; post-migration, Masters can disable via the API.
         UPDATE schoolers.schools
         SET website_enabled = true,
             route_enabled = true,
             fees_enabled = true,
-            salary_enabled = true;
+            salary_enabled = true
+        WHERE website_enabled = false
+          AND route_enabled = false
+          AND fees_enabled = false
+          AND salary_enabled = false;
 
         INSERT INTO schoolers.data_backfills (name)
         VALUES ('master-schools-feature-flags');

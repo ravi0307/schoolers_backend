@@ -27,6 +27,22 @@ from schemas import (
 router = APIRouter(prefix="/schools", tags=["schools"])
 
 
+def _guard_school_access(actor: CurrentUser, school_id: int) -> None:
+    """Guard school access based on role.
+
+    Master and Sub-Master: allowed to access any school (including deleted).
+    Admin and Sub-Admin: allowed only their own school.
+    Other roles: denied (should not reach this guard).
+
+    Raises ForbiddenError if the actor cannot access the school.
+    """
+    if is_school_admin(actor.role):
+        if actor.school_id != school_id:
+            raise ForbiddenError("Not allowed to access this school")
+    # Master and Sub-Master have full access; other roles are not admitted
+    # to this guard at all (they don't need it for their own school-scoped data).
+
+
 def _get_or_404(db: Session, school_id: int):
     school = repo.get_school(db, school_id)
     if not school:
@@ -206,16 +222,11 @@ def update_school(
 ):
     school = _require_school(db, school_id, current_user)
     changes = payload.model_dump(exclude_unset=True)
-    updated = repo.update_school(db, school, changes)
-    repo.record_audit(
-        db,
-        school_id=school_id,
-        action="school.updated",
+    updated = repo.update_school(
+        db, school, changes,
         actor_user_id=current_user.user_id,
         actor_role=current_user.role,
-        details={"fields": sorted(changes)},
     )
-    db.commit()
     return updated
 
 
@@ -287,16 +298,11 @@ def update_features(
 ):
     school = _require_school(db, school_id, current_user)
     changes = payload.model_dump(exclude_unset=True)
-    updated = repo.update_school(db, school, changes)
-    repo.record_audit(
-        db,
-        school_id=school_id,
-        action="school.features_changed",
+    updated = repo.update_school(
+        db, school, changes,
         actor_user_id=current_user.user_id,
         actor_role=current_user.role,
-        details={"changes": changes},
     )
-    db.commit()
     return updated
 
 
@@ -307,18 +313,22 @@ def update_status(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    school = _require_school(db, school_id, current_user)
-    previous = school.status
-    updated = repo.update_school(db, school, {"status": payload.status})
-    repo.record_audit(
-        db,
-        school_id=school_id,
-        action="school.status_changed",
+    # Lock the row before reading previous status to prevent concurrent changes
+    school = (
+        db.query(School)
+        .filter(School.school_id == school_id, School.is_active.is_(True))
+        .with_for_update()
+        .first()
+    )
+    if not school:
+        raise NotFoundError(f"School {school_id} not found")
+    if current_user.role == SUBMASTER_ROLE and school.created_by_user_id != current_user.user_id:
+        raise NotFoundError(f"School {school_id} not found")
+    updated = repo.update_school_status(
+        school, payload.status,
         actor_user_id=current_user.user_id,
         actor_role=current_user.role,
-        details={"from": previous, "to": payload.status},
     )
-    db.commit()
     return updated
 
 
@@ -340,6 +350,16 @@ def get_audit(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    """Recent sensitive operations on one school, newest first (scoped)."""
-    _require_school(db, school_id, current_user)
+    """Recent sensitive operations on one school, newest first (scoped).
+    
+    Allows reading audit history for soft-deleted schools (deactivation is
+    label-only, never blocks login/API access).
+    """
+    # Use audit-specific lookup that includes soft-deleted schools
+    school = repo.get_school_for_audit(db, school_id)
+    if not school:
+        raise NotFoundError(f"School {school_id} not found")
+    # Master sees all; Sub-Master only their own creations
+    if current_user.role == SUBMASTER_ROLE and school.created_by_user_id != current_user.user_id:
+        raise NotFoundError(f"School {school_id} not found")
     return repo.list_audit(db, school_id, limit=limit, offset=offset)

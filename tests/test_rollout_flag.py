@@ -17,7 +17,7 @@ from common.dependencies import CurrentUser
 from common.exceptions import ForbiddenError, NotFoundError
 from common.models import (
     Base, AcademicYear, Examination, ExaminationSession, ExaminationType,
-    School, SchoolClass, Student, Subject, TeacherClassSubject,
+    School, SchoolAuditLog, SchoolClass, Student, Subject, TeacherClassSubject,
 )
 import services.marks_service.repository as marks_repo
 
@@ -31,6 +31,8 @@ TABLES = [
     # transaction, so the fixture needs the parent inbox tables too.
     "users", "parents", "parent_student", "parent_notifications",
     "parent_notification_deliveries", "parent_notification_preferences",
+    # School audit log for feature flag updates and status changes
+    "school_audit_log",
 ]
 
 

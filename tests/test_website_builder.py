@@ -440,16 +440,18 @@ class WebsiteBuilderPersistenceTests(unittest.TestCase):
             created_at=datetime.now(timezone.utc),
         )
         db = object()
-        with patch.object(self.router.repo, "get_published_site", return_value=object()) as published, \
-                patch.object(self.router.repo, "create_website_query", return_value=query) as create:
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "get_published_site", return_value=object()) as published, \
+             patch.object(self.router.repo, "create_website_query", return_value=query) as create:
             response = self.router.submit_website_query(17, payload, db)
         published.assert_called_once_with(db, 17)
         create.assert_called_once_with(db, 17, payload.model_dump())
         self.assertEqual(response.query_id, 23)
         self.assertEqual(response.school_id, 17)
 
-        with patch.object(self.router.repo, "get_published_site", return_value=None), \
-                patch.object(self.router.repo, "create_website_query") as create:
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "get_published_site", return_value=None), \
+             patch.object(self.router.repo, "create_website_query") as create:
             with self.assertRaises(NotFoundError):
                 self.router.submit_website_query(17, payload, db)
         create.assert_not_called()
