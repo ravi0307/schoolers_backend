@@ -20,7 +20,7 @@ from common.storage import (
 import repository as repo
 from common.models import School
 from schemas import (
-    SchoolCreate, SchoolUpdate, SchoolRead, SchoolWithCredentials, FeatureFlags, SchoolStatusUpdate, SchoolStats,
+    SchoolCreate, SchoolUpdate, SchoolRead, FeatureFlags, SchoolStatusUpdate, SchoolStats,
     MarkingSystemUpdate, SchoolFeatures, SchoolAuditRead,
 )
 
@@ -190,7 +190,7 @@ def list_schools(
     return repo.list_schools(db, created_by_user_id=owner_id)
 
 
-@router.post("", response_model=SchoolWithCredentials, status_code=201)
+@router.post("", response_model=SchoolRead, status_code=201)
 def create_school(
     payload: SchoolCreate,
     db: Session = Depends(get_db),
@@ -213,7 +213,7 @@ def get_school(
     return _require_school(db, school_id, current_user)
 
 
-@router.patch("/{school_id}", response_model=SchoolWithCredentials)
+@router.patch("/{school_id}", response_model=SchoolRead)
 def update_school(
     school_id: int,
     payload: SchoolUpdate,

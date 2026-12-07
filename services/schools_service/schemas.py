@@ -44,6 +44,7 @@ class SchoolCreate(SchoolBase):
     fees_enabled: bool = False
     salary_enabled: bool = False
     examinations_enabled: bool = False
+    status: Literal["Active", "Inactive"] = "Active"
 
 
 class SchoolUpdate(BaseModel):
@@ -126,17 +127,6 @@ class SchoolRead(SchoolBase):
 
     class Config:
         from_attributes = True
-
-
-class SchoolWithCredentials(SchoolRead):
-    """SchoolRead plus the freshly-issued admin login credentials.
-
-    Returned only when a school admin account is provisioned/rotated by the
-    create/update endpoints; every other school endpoint stays on SchoolRead.
-    """
-
-    admin_username: str | None = None
-    admin_password: str | None = None
 
 
 class SchoolStats(BaseModel):

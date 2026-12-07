@@ -495,6 +495,37 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         own = self.client.get("/schools/1/features", headers=self.admin1_headers)
         self.assertEqual(own.status_code, 200)
 
+    def test_school_create_accepts_status_without_returning_admin_credentials(self):
+        payload = {
+            "name": "Status Choice Academy",
+            "code": "STATUS01",
+            "school_type": "Co-educational",
+            "category": "Private",
+            "status": "Inactive",
+            "address": "4 Example Road",
+            "city": "Bengaluru",
+            "state": "Karnataka",
+            "country": "India",
+            "pincode": "560004",
+            "first_name": "Asha",
+            "last_name": "Rao",
+            "primary_contact": "9000000014",
+            "primary_email": "status-admin@example.test",
+        }
+        with mock.patch.object(
+            self.schools_router.repo, "send_school_registered_email"
+        ):
+            response = self.client.post(
+                "/schools", headers=self.master_headers, json=payload
+            )
+
+        self.assertEqual(response.status_code, 201)
+        body = response.json()
+        self.assertEqual(body["status"], "Inactive")
+        self.assertEqual(body["code"], "STATUS01")
+        self.assertNotIn("admin_username", body)
+        self.assertNotIn("admin_password", body)
+
     def test_marks_master_scope_requires_explicit_school_for_submaster(self):
         scope = self.marks_router._master_scope
         sub = CurrentUser(user_id=2, role=SUBMASTER_ROLE, school_id=None)
