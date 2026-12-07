@@ -29,7 +29,7 @@ from common.models import School, SchoolClass, Subject
 
 ROOT = Path(__file__).resolve().parents[1]
 
-TABLES = ["schools", "classes", "subjects", "class_subjects"]
+TABLES = ["users", "schools", "school_audit_log", "classes", "subjects", "class_subjects"]
 
 
 def _load(service_dir, package):

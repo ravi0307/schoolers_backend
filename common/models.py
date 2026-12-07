@@ -69,6 +69,14 @@ class School(AuditColumnsMixin, Base):
 
     school_id = Column(Integer, primary_key=True)
     name = Column(String(150), nullable=False)
+    # Short human-readable identifier (e.g. "SUNRISE01"). Unique when present;
+    # existing schools keep it NULL until a Master/Sub-Master sets one.
+    code = Column(String(20), unique=True)
+    # Optional onboarding descriptors. Kept free-form (bounded length) because
+    # there is no authoritative school-type/category enumeration.
+    school_type = Column(String(40))
+    category = Column(String(40))
+    established_year = Column(Integer)
     address = Column(String(200), nullable=False)
     pincode = Column(String(12), nullable=False)
     city = Column(String(80), nullable=False)
@@ -94,6 +102,11 @@ class School(AuditColumnsMixin, Base):
     marking_system = Column(String(10), nullable=False, default="marks", server_default="marks")
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
+    # Ownership for scoped roles: a Sub-Master only ever sees schools they
+    # created. NULL means "platform-owned" (pre-existing rows and any school a
+    # Master created), so a Sub-Master cannot see it. SET NULL on user removal
+    # means deleting a privileged account never deletes a school.
+    created_by_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     # B1 rollout gate (marks_feature): per-school opt-in for the examination
     # framework. Default off. Checked ONLY by new examination/marks endpoints;
     # legacy paths never read it, so the flag cannot disable legacy marks.
@@ -111,6 +124,31 @@ class SchoolNotification(AuditColumnsMixin, Base):
     message = Column(Text, nullable=False)
     sent_at = Column(DateTime, server_default=func.now())
     status = Column(String(10), nullable=False, default="Sent")
+
+
+class SchoolAuditLog(Base):
+    """Append-only record of sensitive school-management operations.
+
+    This is deliberately separate from the ``modified_by/modified_at`` audit
+    stamping on every row: that only answers "who touched this last", while
+    this table answers "what happened, to which school, by whom, and when".
+    ``details`` holds a small JSON payload (changed field names, status
+    transition, feature keys) and never credentials or message bodies.
+    """
+
+    __tablename__ = "school_audit_log"
+
+    audit_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
+    actor_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    actor_role = Column(String(20))
+    action = Column(String(40), nullable=False)
+    details = Column(JSON)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_school_audit_log_school_created", "school_id", "created_at"),
+    )
 
 
 # ============================================================================

@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.dependencies import require_role, require_school_scope, CurrentUser
+from common.dependencies import require_feature, require_role, require_school_scope, CurrentUser
 from common.exceptions import ForbiddenError
 from common.models import Parent, ParentStudent, Student
 import repository as repo
@@ -31,7 +31,7 @@ def salary_sheet(
         description="Last month of the window, YYYY-MM. Defaults to the current month.",
     ),
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("salary_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.salary_sheet(db, school_id, repo.month_window(months, end))
@@ -46,7 +46,7 @@ def fee_sheet(
         description="Last month of the window, YYYY-MM. Defaults to the current month.",
     ),
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("fees_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.fee_sheet(db, school_id, repo.month_window(months, end))
@@ -83,7 +83,7 @@ def student_fee_history(
 def record_salary(
     payload: SalaryCreate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("salary_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     # exclude_unset: a field the caller did not send is left alone, so a
@@ -96,7 +96,7 @@ def record_salary(
 def record_fee(
     payload: FeeCreate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("fees_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.record_fee(db, school_id, payload.model_dump(exclude_unset=True))
@@ -107,7 +107,7 @@ def clear_salary(
     staff_id: int,
     month: str,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("salary_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     repo.delete_salary(db, school_id, staff_id, month)
@@ -135,7 +135,7 @@ def fee_plans(
 def preview_fee_deposit(
     payload: FeeDeposit,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("fees_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     """What a deposit would write, without writing it.
@@ -151,7 +151,7 @@ def preview_fee_deposit(
 def deposit_fee(
     payload: FeeDeposit,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("fees_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.deposit_fee(db, school_id, payload.model_dump(exclude_unset=True))
@@ -162,7 +162,7 @@ def clear_fee(
     student_id: int,
     month: str,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("fees_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     repo.delete_fee(db, school_id, student_id, month)

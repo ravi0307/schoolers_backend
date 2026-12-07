@@ -96,8 +96,43 @@ def require_examinations_enabled(db: Session, school_id: int) -> None:
     Legacy paths never call this, so the flag cannot disable legacy marks
     by construction. Missing rows and False both deny (fail safe).
     """
+    require_feature_enabled(db, school_id, "examinations_enabled")
+
+
+# User-facing denial copy per enforced feature flag. Kept here so every
+# endpoint that guards a feature returns the same message.
+FEATURE_DENIALS = {
+    "route_enabled": "Route management is not enabled for this school",
+    "website_enabled": "School website is not enabled for this school",
+    "fees_enabled": "Fee management is not enabled for this school",
+    "salary_enabled": "Salary management is not enabled for this school",
+    "examinations_enabled": "Examinations are not enabled for this school",
+}
+
+
+def require_feature_enabled(db: Session, school_id: int, feature: str) -> None:
+    """Deny when a school's feature flag is off (fail safe on a missing row).
+
+    The school id must already be resolved server-side; this never reads an id
+    supplied by the client for a different school.
+    """
     from common.models import School
 
     school = db.query(School).filter(School.school_id == school_id).first()
-    if school is None or not school.examinations_enabled:
-        raise ForbiddenError("Examinations are not enabled for this school")
+    if school is None or not getattr(school, feature, False):
+        raise ForbiddenError(FEATURE_DENIALS.get(feature, "Feature is not enabled for this school"))
+
+
+def require_feature(feature: str):
+    """Dependency: resolve the caller's own school, then require one feature.
+
+    Drop-in replacement for ``require_school_scope`` on an endpoint that only
+    exists when the school has bought/been granted that feature.
+    """
+    def _checker(
+        school_id: int = Depends(require_school_scope),
+        db: Session = Depends(get_db),
+    ) -> int:
+        require_feature_enabled(db, school_id, feature)
+        return school_id
+    return _checker

@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.authz import is_master_like
+from common.authz import SUBMASTER_ROLE
 from common.authz import is_school_admin
 from common.dependencies import require_role, require_examinations_enabled, CurrentUser
 from common.exceptions import NotFoundError, ForbiddenError, AppError
@@ -21,7 +21,7 @@ import repository as repo
 from common.models import School
 from schemas import (
     SchoolCreate, SchoolUpdate, SchoolRead, SchoolWithCredentials, FeatureFlags, SchoolStatusUpdate, SchoolStats,
-    MarkingSystemUpdate, SchoolFeatures,
+    MarkingSystemUpdate, SchoolFeatures, SchoolAuditRead,
 )
 
 router = APIRouter(prefix="/schools", tags=["schools"])
@@ -34,13 +34,22 @@ def _get_or_404(db: Session, school_id: int):
     return school
 
 
-def _guard_school_access(current_user: CurrentUser, school_id: int):
-    """Master Admin and Sub-Master can touch any school; School Admin only their own."""
-    if is_master_like(current_user.role):
-        return
-    if is_school_admin(current_user.role) and current_user.school_id == school_id:
-        return
-    raise ForbiddenError("Not allowed to access this school")
+def _require_school(db: Session, school_id: int, current_user: CurrentUser) -> School:
+    """Resolve a school the caller is actually allowed to touch.
+
+    Master: any active school. Sub-Master: only schools they created — a
+    school owned by anyone else is reported as not found, so scope misses
+    cannot be used to probe which ids exist. School Admin: own school only,
+    keeping the historical 403 for another school.
+    """
+    school = repo.get_school(db, school_id)
+    if not school:
+        raise NotFoundError(f"School {school_id} not found")
+    if current_user.role == SUBMASTER_ROLE and school.created_by_user_id != current_user.user_id:
+        raise NotFoundError(f"School {school_id} not found")
+    if is_school_admin(current_user.role) and current_user.school_id != school_id:
+        raise ForbiddenError("Not allowed to access this school")
+    return school
 
 
 async def _save_school_logo(
@@ -49,8 +58,7 @@ async def _save_school_logo(
     db: Session,
     current_user: CurrentUser,
 ):
-    _guard_school_access(current_user, school_id)
-    school = _get_or_404(db, school_id)
+    school = _require_school(db, school_id, current_user)
 
     content_type = file.content_type or ""
     if content_type not in ALLOWED_IMAGE_TYPES:
@@ -99,8 +107,7 @@ async def upload_student_document(
     current_user: CurrentUser = Depends(require_role("master", "admin")),
 ):
     """Upload a student document (PDF, DOC/DOCX, or JPEG/PNG) to file storage."""
-    _guard_school_access(current_user, school_id)
-    school = _get_or_404(db, school_id)
+    school = _require_school(db, school_id, current_user)
 
     content_type = file.content_type or ""
     data = await file.read()
@@ -162,7 +169,9 @@ def list_schools(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    return repo.list_schools(db)
+    # A Sub-Master's list is their own onboarding only; Master sees everything.
+    owner_id = current_user.user_id if current_user.role == SUBMASTER_ROLE else None
+    return repo.list_schools(db, created_by_user_id=owner_id)
 
 
 @router.post("", response_model=SchoolWithCredentials, status_code=201)
@@ -171,7 +180,12 @@ def create_school(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    return repo.create_school(db, payload.model_dump())
+    return repo.create_school(
+        db,
+        payload.model_dump(),
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+    )
 
 
 @router.get("/{school_id}", response_model=SchoolRead)
@@ -180,8 +194,7 @@ def get_school(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master", "admin")),
 ):
-    _guard_school_access(current_user, school_id)
-    return _get_or_404(db, school_id)
+    return _require_school(db, school_id, current_user)
 
 
 @router.patch("/{school_id}", response_model=SchoolWithCredentials)
@@ -191,8 +204,19 @@ def update_school(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    school = _get_or_404(db, school_id)
-    return repo.update_school(db, school, payload.model_dump(exclude_unset=True))
+    school = _require_school(db, school_id, current_user)
+    changes = payload.model_dump(exclude_unset=True)
+    updated = repo.update_school(db, school, changes)
+    repo.record_audit(
+        db,
+        school_id=school_id,
+        action="school.updated",
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+        details={"fields": sorted(changes)},
+    )
+    db.commit()
+    return updated
 
 
 @router.patch("/{school_id}/marking-system", response_model=SchoolRead)
@@ -209,8 +233,7 @@ def update_marking_system(
     with existing marks requires confirm=true (409 carries the impact
     counts); published history always keeps its captured format.
     """
-    _guard_school_access(current_user, school_id)
-    school = _get_or_404(db, school_id)
+    school = _require_school(db, school_id, current_user)
     require_examinations_enabled(db, school_id)
     return repo.set_marking_system(db, school, payload.marking_system, payload.confirm)
 
@@ -221,8 +244,13 @@ def delete_school(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    school = _get_or_404(db, school_id)
-    repo.delete_school(db, school)
+    school = _require_school(db, school_id, current_user)
+    repo.delete_school(
+        db,
+        school,
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+    )
 
 
 @router.get("/{school_id}/features", response_model=SchoolFeatures)
@@ -238,8 +266,7 @@ def get_features(
     cross schools). This is the config the School Admin UI loads to
     drive sidebar visibility and route guards.
     """
-    _guard_school_access(current_user, school_id)
-    school = _get_or_404(db, school_id)
+    school = _require_school(db, school_id, current_user)
     return SchoolFeatures(
         school_id=school.school_id,
         route_enabled=school.route_enabled,
@@ -258,8 +285,19 @@ def update_features(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    school = _get_or_404(db, school_id)
-    return repo.update_school(db, school, payload.model_dump(exclude_unset=True))
+    school = _require_school(db, school_id, current_user)
+    changes = payload.model_dump(exclude_unset=True)
+    updated = repo.update_school(db, school, changes)
+    repo.record_audit(
+        db,
+        school_id=school_id,
+        action="school.features_changed",
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+        details={"changes": changes},
+    )
+    db.commit()
+    return updated
 
 
 @router.patch("/{school_id}/status", response_model=SchoolRead)
@@ -269,8 +307,19 @@ def update_status(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    school = _get_or_404(db, school_id)
-    return repo.update_school(db, school, {"status": payload.status})
+    school = _require_school(db, school_id, current_user)
+    previous = school.status
+    updated = repo.update_school(db, school, {"status": payload.status})
+    repo.record_audit(
+        db,
+        school_id=school_id,
+        action="school.status_changed",
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+        details={"from": previous, "to": payload.status},
+    )
+    db.commit()
+    return updated
 
 
 @router.get("/{school_id}/stats", response_model=SchoolStats)
@@ -279,6 +328,18 @@ def get_stats(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master", "admin")),
 ):
-    _guard_school_access(current_user, school_id)
-    _get_or_404(db, school_id)
+    _require_school(db, school_id, current_user)
     return repo.compute_stats(db, school_id)
+
+
+@router.get("/{school_id}/audit", response_model=list[SchoolAuditRead])
+def get_audit(
+    school_id: int,
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_role("master")),
+):
+    """Recent sensitive operations on one school, newest first (scoped)."""
+    _require_school(db, school_id, current_user)
+    return repo.list_audit(db, school_id, limit=limit, offset=offset)

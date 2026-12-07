@@ -1,10 +1,13 @@
 from datetime import datetime
-from pydantic import BaseModel
+from typing import Literal
+from pydantic import BaseModel, Field
 
 
 class NotificationCreate(BaseModel):
-    type: str  # 'Dues' | 'Activation' | 'General'
-    message: str
+    # The three categories the product actually sends. The column is
+    # varchar(20), so an unvalidated free string could also overflow.
+    type: Literal["Dues", "Activation", "General"]
+    message: str = Field(min_length=1, max_length=2000)
 
 
 class NotificationRead(BaseModel):

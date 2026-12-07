@@ -8,7 +8,7 @@ from common.email import (
     send_school_removed_email,
     send_school_registered_email,
 )
-from common.models import School, Staff, Student, Parent, User, Mark
+from common.models import School, Staff, Student, Parent, User, Mark, SchoolAuditLog
 from common.exceptions import ConflictError
 from common.security import generate_temp_password, hash_password
 from services.people_service import repository as people_repo
@@ -77,15 +77,97 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
     return None
 
 
-def list_schools(db: Session) -> list[School]:
-    return db.query(School).filter(School.is_active.is_(True)).order_by(School.school_id).all()
+def list_schools(db: Session, created_by_user_id: int | None = None) -> list[School]:
+    """Active schools, optionally narrowed to one Sub-Master's own creations.
+
+    ``created_by_user_id`` is only passed for a Sub-Master; Master and school
+    admins keep their existing visibility. NULL ownership rows (pre-existing
+    and Master-created schools) never match a Sub-Master filter.
+    """
+    query = db.query(School).filter(School.is_active.is_(True))
+    if created_by_user_id is not None:
+        query = query.filter(School.created_by_user_id == created_by_user_id)
+    return query.order_by(School.school_id).all()
 
 
 def get_school(db: Session, school_id: int) -> School | None:
     return db.query(School).filter(School.school_id == school_id, School.is_active.is_(True)).first()
 
 
-def create_school(db: Session, data: dict) -> School:
+def _clean_school_data(data: dict) -> dict:
+    """Normalise the optional onboarding descriptors before persisting.
+
+    An all-blank code becomes NULL (so the unique index allows many unset
+    schools) and codes are stored upper-case.
+    """
+    if "code" in data:
+        code = (data.get("code") or "").strip()
+        data["code"] = code.upper() or None
+    for key in ("school_type", "category"):
+        if key in data and data.get(key) is not None:
+            data[key] = data[key].strip() or None
+    return data
+
+
+def record_audit(
+    db: Session,
+    *,
+    school_id: int,
+    action: str,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+    details: dict | None = None,
+) -> SchoolAuditLog:
+    """Append one sensitive-operation record. Caller owns the commit.
+
+    ``details`` must never carry credentials, passwords, or notification
+    message bodies; callers pass field names, transitions, and identifiers.
+    """
+    entry = SchoolAuditLog(
+        school_id=school_id,
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        action=action,
+        details=details or {},
+    )
+    db.add(entry)
+    db.flush()
+    return entry
+
+
+def list_audit(db: Session, school_id: int, limit: int = 100, offset: int = 0) -> list[dict]:
+    """Newest-first audit rows for one school, with the actor's username."""
+    rows = (
+        db.query(SchoolAuditLog, User.username)
+        .outerjoin(User, User.user_id == SchoolAuditLog.actor_user_id)
+        .filter(SchoolAuditLog.school_id == school_id)
+        .order_by(SchoolAuditLog.created_at.desc(), SchoolAuditLog.audit_id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "audit_id": entry.audit_id,
+            "action": entry.action,
+            "actor_username": username,
+            "actor_role": entry.actor_role,
+            "details": entry.details,
+            "created_at": entry.created_at,
+        }
+        for entry, username in rows
+    ]
+
+
+def create_school(
+    db: Session,
+    data: dict,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+) -> School:
+    data = _clean_school_data(dict(data))
+    if actor_user_id is not None:
+        data["created_by_user_id"] = actor_user_id
     school = School(**data)
     db.add(school)
     db.commit()
@@ -103,10 +185,20 @@ def create_school(db: Session, data: dict) -> School:
         username=getattr(school, "admin_username", None),
         password=getattr(school, "admin_password", None),
     )
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.created",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"name": school.name, "code": school.code},
+    )
+    db.commit()
     return school
 
 
 def update_school(db: Session, school: School, data: dict) -> School:
+    data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
     old_primary = school.primary_email
@@ -145,7 +237,12 @@ def update_school(db: Session, school: School, data: dict) -> School:
     return school
 
 
-def delete_school(db: Session, school: School) -> None:
+def delete_school(
+    db: Session,
+    school: School,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+) -> None:
     # Removing a school must take its whole people tree offline: staff (and the
     # teacher/pilot/login records synced from them), students, teachers and
     # parents, plus every login account that belongs to the school (admin,
@@ -157,6 +254,14 @@ def delete_school(db: Session, school: School) -> None:
     people_repo.deactivate_school_teachers(db, school.school_id)
     people_repo.deactivate_school_parents(db, school.school_id)
     people_repo.deactivate_school_users(db, school.school_id)
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.deleted",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"name": school.name},
+    )
     db.commit()
     send_school_removed_email(school.name, school_recipients(school), db=db)
 
