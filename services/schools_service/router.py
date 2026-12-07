@@ -327,7 +327,7 @@ def update_status(
     if current_user.role == SUBMASTER_ROLE and school.created_by_user_id != current_user.user_id:
         raise NotFoundError(f"School {school_id} not found")
     updated = repo.update_school_status(
-        school, payload.status,
+        db, school, payload.status,
         actor_user_id=current_user.user_id,
         actor_role=current_user.role,
     )

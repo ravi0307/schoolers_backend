@@ -25,7 +25,7 @@ from common.database import Base, get_db
 from common.dependencies import CurrentUser, get_current_user
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import ForbiddenError
-from common.models import School, SchoolClass, Subject
+from common.models import School, SchoolAuditLog, SchoolClass, Subject, User
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -137,6 +137,24 @@ class FeatureAccessTests(unittest.TestCase):
         off = client.patch("/schools/1/features", json={"examinations_enabled": False})
         self.assertFalse(off.json()["examinations_enabled"])
         self.assertFalse(client.get("/schools/1/features").json()["examinations_enabled"])
+
+    def test_master_can_update_school_status_and_audit_it(self):
+        self.db.add(User(
+            user_id=self.master.user_id,
+            role="master",
+            username="master",
+            password_hash="x",
+        ))
+        self.db.commit()
+
+        resp = self._as(self.master).patch("/schools/1/status", json={"status": "Inactive"})
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["status"], "Inactive")
+        audit = self.db.query(SchoolAuditLog).filter_by(
+            school_id=1, action="school.status_changed"
+        ).one()
+        self.assertEqual(audit.details, {"from": "Active", "to": "Inactive"})
 
     def test_unsupported_feature_key_is_rejected(self):
         resp = self._as(self.master).patch(
