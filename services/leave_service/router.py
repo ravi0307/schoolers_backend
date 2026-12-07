@@ -157,7 +157,15 @@ def list_my_leave_requests(
         # Use the stable staff_id instead of the editable name.
         # Legacy rows without staff_id are NOT accessible — they require
         # verified ownership evidence (backfilled) before reconciliation.
-        staff_id = current_user.linked_person_id
+        # A removed pilot keeps a valid token until it expires, so only an
+        # active staff row in this school may read history. staff_name()
+        # enforces both; when it returns None we pass no staff_id and the
+        # repository returns no rows.
+        staff_id = (
+            current_user.linked_person_id
+            if repo.staff_name(db, school_id, current_user.linked_person_id)
+            else None
+        )
         names = []
         student_ids = None
         requester_types = [current_user.role.capitalize()]

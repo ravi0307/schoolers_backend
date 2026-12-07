@@ -543,6 +543,41 @@ class LeaveMineTests(unittest.TestCase):
         teacher_ids = {row.leave_id for row in self._mine("teacher", 26)}
         self.assertEqual(teacher_ids, {21}, "teacher must not see pilot's leave")
 
+    def test_same_type_namesakes_are_separated_by_staff_id(self):
+        """Two pilots with the same name: staff_id, not the type, isolates them.
+
+        Both rows share requester_type "Pilot" and requester_name, so a filter
+        that checked only the type (or merely that staff_id is present) would
+        leak one pilot's leave to the other. Each pilot must see only their own.
+        """
+        self.session.add(Staff(
+            staff_id=29, school_id=1, name="Rohan Kulkarni", role="Pilot", person_type="pilot",
+        ))
+        self.session.add(LeaveRequest(
+            leave_id=31, school_id=1, requester_type="Pilot",
+            requester_name="Rohan Kulkarni", staff_id=29,
+            from_date=date(2026, 12, 1), to_date=date(2026, 12, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        first_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        second_ids = {row.leave_id for row in self._mine("pilot", 29)}
+        self.assertEqual(first_ids, {6}, "pilot 25 must see only their own pilot leave")
+        self.assertEqual(second_ids, {31}, "pilot 29 must see only their own pilot leave")
+
+    def test_inactive_staff_do_not_see_history(self):
+        """A removed pilot cannot read history while an old token is still valid."""
+        self.session.query(Staff).filter(Staff.staff_id == 25).update(
+            {"is_active": False}
+        )
+        self.session.commit()
+
+        self.assertEqual(
+            self._mine("pilot", 25),
+            [],
+            "an inactive staff row must not expose leave history",
+        )
+
     def test_same_role_namesakes_do_not_see_unlinked_legacy_rows(self):
         """Same-role namesakes with a NULL-staff_id row: neither sees it.
 

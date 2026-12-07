@@ -399,8 +399,13 @@ ALTER TABLE IF EXISTS schoolers.leave_requests
 DO $$
 BEGIN
     IF NOT EXISTS (
-        SELECT 1 FROM pg_constraint
-        WHERE conname = 'leave_requests_staff_id_fkey'
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE c.conname = 'leave_requests_staff_id_fkey'
+          AND n.nspname = 'schoolers'
+          AND t.relname = 'leave_requests'
     ) THEN
         ALTER TABLE IF EXISTS schoolers.leave_requests
             ADD CONSTRAINT leave_requests_staff_id_fkey

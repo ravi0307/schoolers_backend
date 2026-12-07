@@ -228,30 +228,28 @@ def editable_profile_fields(db: Session | None, role: str, linked_person_id: int
     another household's future enrolment onto their account. Contact-phone
     changes stay with the school.
 
-    For pilot/teacher/staff roles: if the linked staff record is a Sub-Admin
-    (``person_type == "admin"`` or has an active ``subadmin`` login), no fields
-    are editable — the Sub-Admin guard must not be bypassed through a lingering
-    pilot login. Ordinary pilot profiles remain editable.
+    For pilot/teacher/staff roles: a linked ``subadmin`` login marks the staff
+    record as privileged, so no fields are editable. Checking the login (not
+    ``person_type``) keeps an ordinary "Admin Assistant" — inferred as
+    ``person_type == "admin"`` but provisioned an ordinary staff login — fully
+    self-editable, while still stopping a lingering pilot login from bypassing
+    the Sub-Admin guard. Any linked subadmin login counts, including an
+    inactive one, because deactivation must not unlock the record. Ordinary
+    pilot/teacher/staff profiles remain editable.
     """
     if role in ("teacher", "staff", "pilot"):
         if db is not None and linked_person_id is not None:
-            staff = db.query(Staff).filter(Staff.staff_id == linked_person_id).first()
-            if staff is not None:
-                # Sub-Admin staff records have person_type == "admin" (set when
-                # the role label is "Sub-Admin") or a linked subadmin login.
-                if staff.person_type == "admin":
-                    return ()
-                # Also check for any subadmin login linked to this staff record
-                subadmin_login = (
-                    db.query(User)
-                    .filter(
-                        User.linked_person_id == linked_person_id,
-                        User.role == "subadmin",
-                    )
-                    .first()
+            # The persisted login role is the reliable privilege signal.
+            subadmin_login = (
+                db.query(User)
+                .filter(
+                    User.linked_person_id == linked_person_id,
+                    User.role == "subadmin",
                 )
-                if subadmin_login is not None:
-                    return ()
+                .first()
+            )
+            if subadmin_login is not None:
+                return ()
         return _STAFF_PROFILE_FIELDS
     if role == "parent":
         return _PARENT_PROFILE_FIELDS

@@ -301,6 +301,28 @@ class MyProfileTests(unittest.TestCase):
         self.assertEqual(out["designation"], "Transport Sub-Admin")
         self.assertEqual(out["editable_fields"], [])
 
+    def test_admin_person_type_without_subadmin_login_stays_editable(self):
+        """An "Admin Assistant" is administrative staff, not a Sub-Admin.
+
+        ``infer_person_type`` maps any "Admin..." label to ``person_type ==
+        "admin"``, but only the Sub-Admin label provisions a privileged
+        ``subadmin`` login. Keying self-service on ``person_type`` made these
+        ordinary accounts read-only.
+        """
+        self.db.add(Staff(
+            staff_id=9, school_id=SCHOOL_A, name="Nisha Verma",
+            role="Admin Assistant", person_type="admin", phone="9000000009",
+        ))
+        self.db.add(User(
+            user_id=9, role="staff", school_id=SCHOOL_A, linked_person_id=9,
+            username="staff9", email="staff9@accounts.test", password_hash="x",
+        ))
+        self.db.commit()
+
+        out = self._get(9, "staff")
+        self.assertEqual(out["display_name"], "Nisha Verma")
+        self.assertEqual(tuple(out["editable_fields"]), TEACHER_FIELDS)
+
     def test_account_email_wins_and_admin_falls_back_to_the_school(self):
         self.db.query(User).filter(User.user_id == 3).update({"email": None})
         self.db.query(User).filter(User.user_id == 5).update({"email": None})
