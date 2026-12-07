@@ -4,8 +4,11 @@ Runs against in-memory SQLite following the leave-review test convention.
 """
 import ast
 import importlib
+import os
+import re
 import sys
 import unittest
+import uuid
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -140,6 +143,7 @@ def seed(db):
                 school_id=1,
                 requester_type="Pilot",
                 requester_name="Rohan Kulkarni",
+                staff_id=25,
                 from_date=date(2026, 6, 1),
                 to_date=date(2026, 6, 2),
                 reason="Family",
@@ -488,6 +492,164 @@ class LeaveMineTests(unittest.TestCase):
         self.assertEqual(tasks.tasks, [])
         notify.assert_not_called()
 
+    # --- Legacy / backfill / rename tests (CodeRabbit follow-up) -----------------
+
+    def test_legacy_staff_leave_without_staff_id_is_inaccessible_via_mine(self):
+        """Legacy rows without verified staff_id are NOT accessible via /mine.
+
+        The name-based fallback was removed for security: a teacher could
+        rename to another teacher's name and steal their unlinked history.
+        Legacy rows stay invisible until reconciled with verified ownership
+        evidence (the backfill migration).
+        """
+        # Seed a legacy teacher leave with staff_id=NULL whose name matches
+        # the pilot's name exactly.
+        self.session.add(LeaveRequest(
+            leave_id=20, school_id=1, requester_type="Teacher",
+            requester_name="Rohan Kulkarni",  # same as pilot staff_id=25
+            from_date=date(2026, 8, 1), to_date=date(2026, 8, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        # The staff member with that exact name must NOT see the legacy row.
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertNotIn(20, pilot_ids, "unlinked legacy row must not be name-matched")
+
+        # Nor may any other role variant of the same staff id.
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 25)}
+        self.assertNotIn(20, teacher_ids)
+
+    def test_namesake_staff_do_not_see_each_others_leaves(self):
+        """Two staff with same name in same school - each sees only their own leaves."""
+        # Add a second teacher with the same name "Rohan Kulkarni"
+        self.session.add(Staff(
+            staff_id=26, school_id=1, name="Rohan Kulkarni", role="Teacher", person_type="teacher",
+        ))
+        self.session.commit()
+
+        # Create leave for staff_id=26 (new teacher)
+        self.session.add(LeaveRequest(
+            leave_id=21, school_id=1, requester_type="Teacher",
+            requester_name="Rohan Kulkarni", staff_id=26,
+            from_date=date(2026, 9, 1), to_date=date(2026, 9, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        # Pilot (staff_id=25) sees only their own leave (leave_id=6)
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6}, "pilot must not see namesake teacher's leave")
+
+        # Teacher (staff_id=26) sees only their own leave (leave_id=21)
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 26)}
+        self.assertEqual(teacher_ids, {21}, "teacher must not see pilot's leave")
+
+    def test_same_type_namesakes_are_separated_by_staff_id(self):
+        """Two pilots with the same name: staff_id, not the type, isolates them.
+
+        Both rows share requester_type "Pilot" and requester_name, so a filter
+        that checked only the type (or merely that staff_id is present) would
+        leak one pilot's leave to the other. Each pilot must see only their own.
+        """
+        self.session.add(Staff(
+            staff_id=29, school_id=1, name="Rohan Kulkarni", role="Pilot", person_type="pilot",
+        ))
+        self.session.add(LeaveRequest(
+            leave_id=31, school_id=1, requester_type="Pilot",
+            requester_name="Rohan Kulkarni", staff_id=29,
+            from_date=date(2026, 12, 1), to_date=date(2026, 12, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        first_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        second_ids = {row.leave_id for row in self._mine("pilot", 29)}
+        self.assertEqual(first_ids, {6}, "pilot 25 must see only their own pilot leave")
+        self.assertEqual(second_ids, {31}, "pilot 29 must see only their own pilot leave")
+
+    def test_inactive_staff_do_not_see_history(self):
+        """A removed pilot cannot read history while an old token is still valid."""
+        self.session.query(Staff).filter(Staff.staff_id == 25).update(
+            {"is_active": False}
+        )
+        self.session.commit()
+
+        self.assertEqual(
+            self._mine("pilot", 25),
+            [],
+            "an inactive staff row must not expose leave history",
+        )
+
+    def test_same_role_namesakes_do_not_see_unlinked_legacy_rows(self):
+        """Same-role namesakes with a NULL-staff_id row: neither sees it.
+
+        SECURITY: The backfill migration is now READ-ONLY and does not auto-assign staff_id.
+        Legacy rows without verified ownership evidence remain NULL. The /mine endpoint
+        filters by staff_id only, so unlinked rows are inaccessible to everyone.
+        """
+        # Second teacher named "Rohan Kulkarni" (same role as the pilot's
+        # teacher counterpart) plus a legacy unlinked Teacher leave.
+        self.session.add(Staff(
+            staff_id=27, school_id=1, name="Priya Sharma", role="Teacher", person_type="teacher",
+        ))
+        self.session.add(LeaveRequest(
+            leave_id=22, school_id=1, requester_type="Teacher",
+            requester_name="Priya Sharma", staff_id=None,
+            from_date=date(2026, 10, 1), to_date=date(2026, 10, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 27)}
+        self.assertEqual(
+            teacher_ids,
+            set(),
+            "name-holder must not inherit an unlinked legacy row, even with a unique name match",
+        )
+
+    def test_staff_who_renamed_after_leave_filed_does_not_get_exposed(self):
+        """If staff rename after leave filed, the new name-holder must NOT see the legacy row.
+
+        SECURITY: The backfill migration is READ-ONLY and logs matches for manual
+        reconciliation only. Legacy rows with staff_id=NULL are inaccessible via /mine.
+        This test verifies that a staff member who exists (even with a matching name)
+        cannot see an unlinked legacy row through the /mine endpoint.
+        """
+        # Create a new teacher who will "become" the namesake AFTER the leave exists.
+        # Staff created after the pilot's leave (leave_id=6 created at pilot's join).
+        self.session.add(Staff(
+            staff_id=28, school_id=1, name="Rohan Kulkarni", role="Teacher", person_type="teacher",
+        ))
+        # A legacy unlinked leave for "Rohan Kulkarni" (could belong to pilot who left)
+        self.session.add(LeaveRequest(
+            leave_id=23, school_id=1, requester_type="Teacher",
+            requester_name="Rohan Kulkarni", staff_id=None,
+            from_date=date(2026, 8, 15), to_date=date(2026, 8, 16), status="Pending",
+        ))
+        self.session.commit()
+
+        # The new teacher (staff_id=28) must NOT see the unlinked legacy row
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 28)}
+        self.assertEqual(teacher_ids, set(), "name-changed staff must not see unlinked legacy leaves")
+
+        # The pilot (staff_id=25) still sees only their own linked leave
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6}, "pilot sees only their linked leave")
+
+    def test_rename_does_not_break_leave_ownership(self):
+        """Changing staff.name does not affect /mine - ownership bound to staff_id."""
+        # Rename the pilot from "Rohan Kulkarni" to "Rohan Kulkarni-Updated"
+        pilot = self.session.get(Staff, 25)
+        self.assertEqual(pilot.name, "Rohan Kulkarni")
+        pilot.name = "Rohan Kulkarni-Updated"
+        self.session.commit()
+
+        # /mine for the pilot still returns their leave (leave_id=6)
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6}, "rename must not hide own leave history")
+
+        # The leave row still has the old requester_name, but staff_id still matches
+        leave = self.session.get(LeaveRequest, 6)
+        self.assertEqual(leave.requester_name, "Rohan Kulkarni", "requester_name unchanged")
+        self.assertEqual(leave.staff_id, 25, "staff_id unchanged")
+
     def _payload(self, **overrides):
         data = {
             "requester_type": "Pilot",
@@ -501,6 +663,124 @@ class LeaveMineTests(unittest.TestCase):
 
         return LeaveRequestCreate(**data)
 
+
+class LeaveStaffOwnershipMigrationTests(unittest.TestCase):
+    """PostgreSQL audit check for legacy leave-request ownership.
+
+    The audit is intentionally read-only. This test recreates the risky
+    scenario in an isolated schema: a staff member who existed before the leave
+    is filed later adopts the original owner's name, becoming the only active
+    match. A name-based backfill would assign the leave to them; the audit must
+    leave ``staff_id`` NULL for manual reconciliation.
+
+    Set ``TEST_POSTGRES_DSN`` to an isolated PostgreSQL database to run it.
+    """
+
+    @unittest.skipUnless(
+        os.environ.get("TEST_POSTGRES_DSN"),
+        "set TEST_POSTGRES_DSN to an isolated PostgreSQL database",
+    )
+    def test_backfill_audit_never_assigns_staff_id_after_a_rename(self):
+        import psycopg2
+
+        dsn = os.environ["TEST_POSTGRES_DSN"]
+        # A throwaway schema keeps the audit away from the real schoolers data
+        # and makes the test safe to run against a shared database.
+        schema = f"leave_audit_test_{uuid.uuid4().hex[:12]}"
+
+        backfill_sql = (ROOT / "db-migration-leave-staff-backfill.sql").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"DO\s*\$\$.*?END\s*\$\$\s*;",
+            backfill_sql,
+            re.DOTALL | re.IGNORECASE,
+        )
+        self.assertIsNotNone(match, "could not find the audit DO block")
+        audit_sql = match.group(0).replace("schoolers.", f'"{schema}".')
+
+        conn = psycopg2.connect(dsn)
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'CREATE SCHEMA "{schema}"')
+                    cur.execute(
+                        f'''
+                        CREATE TABLE "{schema}".staff (
+                            staff_id INTEGER PRIMARY KEY,
+                            school_id INTEGER,
+                            name TEXT,
+                            role TEXT,
+                            person_type TEXT,
+                            is_active BOOLEAN DEFAULT TRUE,
+                            created_at TIMESTAMP DEFAULT NOW()
+                        )
+                        '''
+                    )
+                    cur.execute(
+                        f'''
+                        CREATE TABLE "{schema}".leave_requests (
+                            leave_id INTEGER PRIMARY KEY,
+                            school_id INTEGER,
+                            requester_type TEXT,
+                            requester_name TEXT,
+                            from_date DATE,
+                            to_date DATE,
+                            status TEXT,
+                            is_active BOOLEAN DEFAULT TRUE,
+                            staff_id INTEGER REFERENCES "{schema}".staff(staff_id)
+                                ON DELETE SET NULL,
+                            created_at TIMESTAMP DEFAULT NOW()
+                        )
+                        '''
+                    )
+                    # Staff 300 owned the name when the leave was filed, then
+                    # renamed away afterwards.
+                    cur.execute(
+                        f'''
+                        INSERT INTO "{schema}".staff
+                            (staff_id, school_id, name, role, person_type, is_active, created_at)
+                        VALUES
+                            (300, 1, 'Original Owner', 'Teacher', 'teacher', TRUE, '2026-01-01'),
+                            (301, 1, 'Another Person', 'Teacher', 'teacher', TRUE, '2026-01-02')
+                        '''
+                    )
+                    cur.execute(
+                        f'''
+                        INSERT INTO "{schema}".leave_requests
+                            (leave_id, school_id, requester_type, requester_name,
+                             from_date, to_date, status, is_active, staff_id, created_at)
+                        VALUES
+                            (999, 1, 'Teacher', 'Original Owner',
+                             '2026-03-01', '2026-03-05', 'Pending', TRUE, NULL, '2026-03-01')
+                        '''
+                    )
+                    # Staff 301 existed before the leave but adopts the owner's
+                    # name only afterwards, so a name match alone cannot prove
+                    # ownership.
+                    cur.execute(
+                        f"""UPDATE "{schema}".staff SET name = 'Renamed Owner' WHERE staff_id = 300"""
+                    )
+                    cur.execute(
+                        f"""UPDATE "{schema}".staff SET name = 'Original Owner' WHERE staff_id = 301"""
+                    )
+                    cur.execute(audit_sql)
+                    cur.execute(
+                        f'''SELECT staff_id FROM "{schema}".leave_requests WHERE leave_id = 999'''
+                    )
+                    staff_id_after_audit = cur.fetchone()[0]
+
+            self.assertEqual(conn.status, psycopg2.extensions.STATUS_READY)
+            self.assertIsNone(
+                staff_id_after_audit,
+                "audit SQL must not assign staff_id from a name match, "
+                "even when that match is unique",
+            )
+        finally:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            conn.close()
 
 class LeaveMineGuardTests(unittest.TestCase):
     def _route(self):

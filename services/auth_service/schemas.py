@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import date, datetime
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from common.security import validate_password_byte_length
 
@@ -55,6 +55,71 @@ class ChangePasswordRequest(BaseModel):
 
 class ChangePasswordResponse(BaseModel):
     message: str
+
+
+# ---- My Profile: the caller's own record, read and selectively editable ----
+#
+# Identity always comes from the access token, never from the payload or the
+# path. The response carries only fields the backing records actually store;
+# fields the mockups show but no table owns (department, qualifications,
+# blood group, guardian names, ...) are deliberately absent instead of being
+# fabricated. `editable_fields` is authored server-side so the form and the
+# write whitelist cannot drift apart.
+
+
+class MyProfileRead(BaseModel):
+    user_id: int
+    username: str
+    role: str
+    school_id: int | None = None
+    school_name: str | None = None
+    school_logo_url: str | None = None
+    email: str | None = None
+    display_name: str
+    avatar_url: str | None = None
+    is_active: bool
+    account_status: str
+    account_created_at: datetime | None = None
+    joined_on: datetime | None = None
+    phone: str | None = None
+    date_of_birth: date | None = None
+    gender: str | None = None
+    marital_status: str | None = None
+    present_address: str | None = None
+    permanent_address: str | None = None
+    address: str | None = None
+    emergency_number: str | None = None
+    designation: str | None = None
+    person_type: str | None = None
+    editable_fields: list[str] = Field(default_factory=list)
+
+
+class MyProfileUpdate(BaseModel):
+    """A self-service profile edit.
+
+    Every key here is opt-in: `exclude_unset` in the service decides what the
+    caller actually asked to change, so omitting a field leaves it untouched
+    while sending `null` clears an optional one. `extra="forbid"` turns any
+    attempt to smuggle `role`, `school_id`, `user_id`, `email`, `username`,
+    `is_active` or an employment field into a validation error before the
+    request reaches the service layer.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    full_name: str | None = Field(default=None, max_length=100)
+    phone: str | None = Field(default=None, max_length=30)
+    date_of_birth: date | None = None
+    gender: str | None = Field(default=None, max_length=20)
+    marital_status: str | None = Field(default=None, max_length=20)
+    present_address: str | None = Field(default=None, max_length=255)
+    permanent_address: str | None = Field(default=None, max_length=255)
+    address: str | None = Field(default=None, max_length=255)
+    emergency_number: str | None = Field(default=None, max_length=30)
+
+
+class MyProfileAvatarRead(BaseModel):
+    avatar_url: str | None = None
 
 
 class ForgotPasswordIdentifierRequest(BaseModel):

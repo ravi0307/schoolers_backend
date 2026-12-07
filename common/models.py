@@ -1362,6 +1362,10 @@ class LeaveRequest(AuditColumnsMixin, Base):
     # Verified child identity for Student requests. Name matching alone is not
     # an identity and must never decide which family receives a notification.
     student_id = Column(Integer, ForeignKey("students.student_id", ondelete="SET NULL"))
+    # Verified staff identity for Teacher/Staff/Pilot requests. Binds leave to
+    # a stable staff_id so renaming the staff member does not break ownership
+    # or allow history to be redirected to another person with the same name.
+    staff_id = Column(Integer, ForeignKey("staff.staff_id", ondelete="SET NULL"))
     from_date = Column(Date, nullable=False)
     to_date = Column(Date, nullable=False)
     reason = Column(String(255))
@@ -2204,6 +2208,11 @@ class User(AuditColumnsMixin, Base):
     role = Column(String(10), nullable=False)
     username = Column(String(100), unique=True, nullable=False)
     email = Column(String(255))
+    # Profile photo URL for the account itself. Person-specific photos do not
+    # exist on staff/parents, and master/submaster have no person row at all,
+    # so the avatar belongs to the login row. NULL means "no photo": the UI
+    # falls back to the account's initials.
+    avatar_url = Column(String(255))
     password_hash = Column(String(255), nullable=False)
     linked_person_id = Column(Integer)
     password_reset_token = Column(String(255))

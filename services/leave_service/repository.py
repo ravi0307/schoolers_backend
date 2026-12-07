@@ -96,6 +96,7 @@ def list_for_requester_names(
     names: list[str],
     requester_types: list[str] | None = None,
     student_ids: list[int] | None = None,
+    staff_id: int | None = None,
 ) -> list[LeaveRequest]:
     """Active requests in this school filed under any of *names*.
 
@@ -106,22 +107,45 @@ def list_for_requester_names(
     New student leaves carry a verified ``student_id``, so those rows are
     selected by identity. Legacy name-only rows remain visible as a fallback
     until they are retired; they must not shadow identity-based rows.
+
+    Staff leaves (teacher/staff/pilot) are bound to a stable ``staff_id`` at
+    creation time. When ``staff_id`` is provided, it takes precedence over
+    name matching so renaming the staff member does not break ownership.
     """
-    if not names and not student_ids:
+    if not names and not student_ids and staff_id is None:
         return []
-    name_match = LeaveRequest.requester_name.in_(names or [])
-    identity_match = LeaveRequest.student_id.in_(student_ids or [])
-    name_only_legacy = and_(
-        LeaveRequest.student_id.is_(None),
-        name_match,
-    )
-    q = db.query(LeaveRequest).filter(
+    
+    # Build the filter conditions
+    conditions = [
         LeaveRequest.school_id == school_id,
         LeaveRequest.is_active.is_(True),
-        or_(identity_match, name_only_legacy) if student_ids is not None else name_match,
-    )
+    ]
+    
     if requester_types:
-        q = q.filter(LeaveRequest.requester_type.in_(requester_types))
+        conditions.append(LeaveRequest.requester_type.in_(requester_types))
+    
+    # Student leaves: filter by verified student_id (new) or name-only legacy
+    if student_ids is not None:
+        identity_match = LeaveRequest.student_id.in_(student_ids or [])
+        name_match = LeaveRequest.requester_name.in_(names or [])
+        name_only_legacy = and_(
+            LeaveRequest.student_id.is_(None),
+            name_match,
+        )
+        conditions.append(or_(identity_match, name_only_legacy))
+    # Staff leaves: filter ONLY by stable staff_id when provided.
+    # Legacy rows without staff_id are NOT accessible via /mine — they
+    # require verified ownership evidence (populated by backfill) before
+    # they can be reconciled. Name-based fallback is intentionally removed
+    # because an attacker could rename to another staff member's name and
+    # steal their unlinked leave history.
+    elif staff_id is not None:
+        conditions.append(LeaveRequest.staff_id == staff_id)
+    # Legacy name-only filter (for parents or old data)
+    elif names:
+        conditions.append(LeaveRequest.requester_name.in_(names))
+    
+    q = db.query(LeaveRequest).filter(*conditions)
     rows = q.order_by(LeaveRequest.created_at.desc()).all()
     # The requester's own history shows approval details too, so resolve the
     # reviewer from the audit columns exactly like the admin view does.

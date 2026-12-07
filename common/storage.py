@@ -17,6 +17,7 @@ import os
 import re
 import tempfile
 import time
+import uuid
 import warnings
 from datetime import datetime, timezone
 from io import BytesIO
@@ -57,9 +58,26 @@ CATEGORY_IMAGES = "images"
 CATEGORY_DOCUMENTS = "documents"
 CATEGORY_VIDEOS = "videos"
 
+# Account avatars are not school-owned assets: a Master or Sub-Master has no
+# school at all, and a single account keeps its photo if it moves between
+# portals. They live in one flat directory under the media root, named by an
+# unguessable UUID so a public URL cannot be enumerated.
+CATEGORY_AVATARS = "avatars"
+AVATAR_MAX_BYTES = 2 * 1024 * 1024
+ALLOWED_AVATAR_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+}
+_AVATAR_FILENAME = re.compile(r"^[0-9a-f]{32}\.(?:jpg|png|webp)$")
+
 # A compressed image can be small on disk and huge after decoding. Keep the
 # same budget for thumbnail generation and upload validation.
 MAX_IMAGE_PIXELS = 40_000_000
+
+
+class _PixelBudgetExceeded(Exception):
+    """Internal: an opened raster exceeds :data:`MAX_IMAGE_PIXELS`."""
 
 
 def _slugify(name: str) -> str:
@@ -200,6 +218,63 @@ def save_media(
     path = get_category_dir(school_id, school_name, CATEGORY_IMAGES if kind == "image" else CATEGORY_VIDEOS) / filename
     _write_atomically(path, file_bytes)
     return filename
+
+
+def get_avatar_dir() -> Path:
+    """Return the account-avatar directory: <root>/avatars/."""
+    directory = get_upload_dir() / CATEGORY_AVATARS
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def save_avatar(file_bytes: bytes, content_type: str) -> str:
+    """Save an account avatar and return its generated filename.
+
+    Only raster photos are accepted (JPEG/PNG/WebP): SVG is excluded because
+    an avatar is served inline from the API origin, and an SVG can carry
+    script. The bytes are re-checked against the declared type so a renamed
+    HTML/PDF/text file cannot masquerade as a photo. The caller stores the
+    returned filename behind a URL prefix; the on-disk path is never exposed.
+    """
+    if content_type not in ALLOWED_AVATAR_TYPES:
+        raise ValueError("Profile photo must be a JPEG, PNG, or WebP image")
+    if not file_bytes:
+        raise ValueError("The selected image is empty")
+    if len(file_bytes) > AVATAR_MAX_BYTES:
+        raise ValueError("Profile photo must be 2 MB or smaller")
+    # Raises ValueError when the declared type contradicts the bytes. Pillow is
+    # required in the auth image; if it is missing the raster check fails closed
+    # instead of publishing unverified bytes.
+    validate_media_content(file_bytes, content_type)
+
+    filename = f"{uuid.uuid4().hex}{ALLOWED_AVATAR_TYPES[content_type]}"
+    _write_atomically(get_avatar_dir() / filename, file_bytes)
+    return filename
+
+
+def resolve_avatar_path(filename: str) -> Path:
+    """Resolve an avatar filename to its path, rejecting anything not minted here."""
+    if not _AVATAR_FILENAME.fullmatch(filename or ""):
+        raise FileNotFoundError(filename)
+    path = get_avatar_dir() / filename
+    if not path.is_file():
+        raise FileNotFoundError(filename)
+    return path
+
+
+def delete_avatar_file(filename: str | None) -> bool:
+    """Best-effort delete of a replaced/removed avatar. Never raises."""
+    if not filename:
+        return False
+    try:
+        path = resolve_avatar_path(filename)
+    except FileNotFoundError:
+        return False
+    try:
+        path.unlink()
+    except OSError:
+        return False
+    return True
 
 
 def resolve_upload_path(
@@ -368,11 +443,21 @@ def verify_media_signature(token: str, expires: str, media_id: int, school_id: i
 
 
 def _validate_raster(data: bytes, content_type: str) -> None:
-    """Decode the bytes with Pillow and require the declared raster format."""
+    """Decode the bytes with Pillow and require the declared raster format.
+
+    The pixel budget is enforced from this module's own constant by checking
+    ``width * height`` after opening, rather than by mutating Pillow's shared
+    ``Image.MAX_IMAGE_PIXELS`` global. The global is not thread-safe: FastAPI
+    runs the avatar route on its threadpool, and concurrent uploads can race to
+    restore the global to Pillow's default while another upload is still inside
+    ``Image.open``, letting an oversized compressed raster decode.
+    """
     try:
         from PIL import Image, UnidentifiedImageError
-    except ImportError:  # pragma: no cover - Pillow is a service dependency
-        return
+    except ImportError:  # pragma: no cover - declared in the service requirements
+        # Fail closed: without the decoder a non-image payload that shares the
+        # declared type's magic bytes would be published unverified.
+        raise ValueError("Server cannot verify image content") from None
 
     expected_format = {
         "image/jpeg": "JPEG",
@@ -380,8 +465,6 @@ def _validate_raster(data: bytes, content_type: str) -> None:
         "image/gif": "GIF",
         "image/webp": "WEBP",
     }[content_type]
-    previous_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -390,15 +473,17 @@ def _validate_raster(data: bytes, content_type: str) -> None:
                     raise ValueError("File content does not match its media type")
                 if image.width <= 0 or image.height <= 0:
                     raise ValueError("File content does not match its media type")
+                # Enforce the pixel budget explicitly instead of relying on the
+                # shared Pillow global, which concurrent uploads can corrupt.
+                if image.width * image.height > MAX_IMAGE_PIXELS:
+                    raise _PixelBudgetExceeded()
                 image.verify()
             with Image.open(BytesIO(data)) as image:
                 image.load()
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning, _PixelBudgetExceeded):
         raise ValueError(f"Image exceeds the {MAX_IMAGE_PIXELS:,}-pixel limit") from None
     except (UnidentifiedImageError, OSError, ValueError, SyntaxError):
         raise ValueError("File content does not match its media type") from None
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
 
 
 def validate_media_content(data: bytes, content_type: str) -> None:

@@ -8,15 +8,18 @@ from sqlalchemy.orm import Session
 from sqlalchemy import exists, func, or_
 
 import common.email
-from common.authz import PRIVILEGED_ROLES, SUBMASTER_ROLE, assert_can_manage_privileged
+from common.authz import (
+    ADMIN_ROLE, PRIVILEGED_ROLES, SUBMASTER_ROLE, assert_can_manage_privileged,
+)
 from common.config import settings
 from common.email_templates import platform_signature, platform_subject, render_email
-from common.exceptions import ConflictError, NotFoundError, UnauthorizedError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError
 from common.security import (
     verify_password, create_access_token, create_refresh_token, decode_token,
     generate_temp_password, hash_password,
 )
 from common.models import User, Staff, Parent, School
+from common.storage import delete_avatar_file, save_avatar
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +186,315 @@ def change_password(db: Session, user: User, current_password: str, new_password
     user.password_reset_token_expires_at = None
     db.add(user)
     db.commit()
+
+
+# ---- My Profile: identity from the session, fields from the owning record ----
+#
+# Name resolution is role-driven: a teacher/pilot/subadmin/staff name lives on
+# the staff row, a parent name on the parents row, and an admin name on the
+# school row (admins are provisioned without a staff record). Masters and
+# Sub-Masters have no person row at all, so their username is their name.
+#
+# The editable set is a server-side allowlist. The same tuple feeds the read
+# (`editable_fields`) and the write guard, so the form can never offer a field
+# the API would reject, and no payload can reach a field it omits.
+
+_STAFF_PROFILE_FIELDS = (
+    "full_name",
+    "phone",
+    "date_of_birth",
+    "gender",
+    "marital_status",
+    "present_address",
+    "permanent_address",
+    "emergency_number",
+)
+_PARENT_PROFILE_FIELDS = ("full_name", "address", "emergency_number")
+_AVATAR_URL_PREFIX = "/api/v1/auth/avatars/"
+
+
+def editable_profile_fields(db: Session | None, role: str, linked_person_id: int | None) -> tuple[str, ...]:
+    """The profile fields a role may change on its own record.
+
+    Admins, Sub-Admins, Masters and Sub-Masters own no self-editable personal
+    row. An admin's name/phone belong to the school record; a Sub-Admin's staff
+    row is a privileged account that ``assert_can_manage_school_account`` keeps
+    even a Sub-Admin from editing, so self-service must not bypass that guard;
+    and the platform accounts have no person row in wave 1. Returning an empty
+    tuple is what makes every field on those profiles read-only.
+
+    Parents may not edit ``phone``: it is the enrolment matching key
+    (``match_parent_by_phone``), so letting a caller rewrite it could redirect
+    another household's future enrolment onto their account. Contact-phone
+    changes stay with the school.
+
+    For pilot/teacher/staff roles: a linked ``subadmin`` login marks the staff
+    record as privileged, so no fields are editable. Checking the login (not
+    ``person_type``) keeps an ordinary "Admin Assistant" — inferred as
+    ``person_type == "admin"`` but provisioned an ordinary staff login — fully
+    self-editable, while still stopping a lingering pilot login from bypassing
+    the Sub-Admin guard. Any linked subadmin login counts, including an
+    inactive one, because deactivation must not unlock the record. Ordinary
+    pilot/teacher/staff profiles remain editable.
+    """
+    if role in ("teacher", "staff", "pilot"):
+        if db is not None and linked_person_id is not None:
+            # The persisted login role is the reliable privilege signal.
+            subadmin_login = (
+                db.query(User)
+                .filter(
+                    User.linked_person_id == linked_person_id,
+                    User.role == "subadmin",
+                )
+                .first()
+            )
+            if subadmin_login is not None:
+                return ()
+        return _STAFF_PROFILE_FIELDS
+    if role == "parent":
+        return _PARENT_PROFILE_FIELDS
+    return ()
+
+
+def _text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    return value or None
+
+
+def _profile_person(db: Session, user: User):
+    """The staff or parent row behind an account, or None when there is none."""
+    if user.role in ("teacher", "staff", "subadmin", "pilot"):
+        if user.linked_person_id is None:
+            return None
+        return db.query(Staff).filter(Staff.staff_id == user.linked_person_id).first()
+    if user.role == "parent":
+        if user.linked_person_id is None:
+            return None
+        return db.query(Parent).filter(Parent.parent_id == user.linked_person_id).first()
+    return None
+
+
+def _avatar_filename(avatar_url: str | None) -> str | None:
+    """Extract the minted filename from a stored avatar URL, or None."""
+    if not avatar_url or not avatar_url.startswith(_AVATAR_URL_PREFIX):
+        return None
+    return avatar_url[len(_AVATAR_URL_PREFIX):]
+
+
+def _locked_user(db: Session, current_user) -> User:
+    """Load the caller's row under a row lock for a read-modify-write.
+
+    The auth dependency has already loaded this user into the session, so
+    ``populate_existing`` is required: without it SQLAlchemy would return the
+    cached instance and we would read a stale ``avatar_url`` instead of the
+    committed value the lock protects. SQLite (used by the tests) ignores
+    ``FOR UPDATE``; its writes are already serialized.
+    """
+    user = (
+        db.query(User)
+        .filter(User.user_id == current_user.user_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if user is None:
+        raise UnauthorizedError("User no longer exists")
+    return user
+
+
+def _build_my_profile(db: Session, user: User) -> dict:
+    school = None
+    if user.school_id is not None:
+        school = db.query(School).filter(School.school_id == user.school_id).first()
+
+    profile = {
+        "user_id": user.user_id,
+        "username": user.username,
+        "role": user.role,
+        "school_id": user.school_id,
+        "school_name": school.name if school else None,
+        "school_logo_url": school.logo_url if school else None,
+        "email": account_email_address(db, user),
+        "display_name": user.username,
+        "avatar_url": user.avatar_url,
+        "is_active": bool(user.is_active),
+        "account_status": "Active" if user.is_active else "Inactive",
+        "account_created_at": user.created_at,
+        "joined_on": None,
+        "phone": None,
+        "date_of_birth": None,
+        "gender": None,
+        "marital_status": None,
+        "present_address": None,
+        "permanent_address": None,
+        "address": None,
+        "emergency_number": None,
+        "designation": None,
+        "person_type": None,
+        "editable_fields": list(editable_profile_fields(db, user.role, user.linked_person_id)),
+    }
+
+    if user.role == ADMIN_ROLE:
+        # Admins are provisioned from the school's first/last name and have no
+        # staff row. Their phone and address are the school's contact details,
+        # shown read-only; nothing here is self-editable.
+        if school is not None:
+            full_name = " ".join(
+                part for part in (school.first_name, school.last_name) if part
+            ).strip()
+            if full_name:
+                profile["display_name"] = full_name
+            profile["phone"] = school.primary_contact
+            profile["address"] = school.address
+        return profile
+
+    if user.role in PRIVILEGED_ROLES:
+        # Master/Sub-Master accounts carry only the login row: username, email,
+        # status and creation date. No person fields are invented.
+        return profile
+
+    person = _profile_person(db, user)
+    if person is None:
+        return profile
+
+    profile["display_name"] = person.name or user.username
+    profile["joined_on"] = person.created_at
+    profile["phone"] = person.phone
+    profile["emergency_number"] = person.emergency_number
+    if user.role == "parent":
+        profile["address"] = person.address
+    else:
+        profile["date_of_birth"] = person.date_of_birth
+        profile["gender"] = person.gender
+        profile["marital_status"] = person.marital_status
+        profile["present_address"] = person.present_address
+        profile["permanent_address"] = person.permanent_address
+        profile["designation"] = person.role_title or person.role
+        profile["person_type"] = person.person_type
+    return profile
+
+
+def get_my_profile(db: Session, current_user) -> dict:
+    """The signed-in user's own profile. Identity comes from the session only."""
+    user = db.query(User).filter(User.user_id == current_user.user_id).first()
+    if user is None:
+        raise UnauthorizedError("User no longer exists")
+    return _build_my_profile(db, user)
+
+
+def update_my_profile(db: Session, current_user, payload) -> dict:
+    """Apply a field-whitelisted self-service edit and return the new profile.
+
+    The caller's role is read from the database row, not from the access-token
+    claim: the token is an 8-hour snapshot, and a role change must take effect
+    immediately for writes. Any field outside the role's allowlist is refused
+    with 403 rather than silently ignored, so a client can never believe a
+    restricted edit succeeded.
+    """
+    user = db.query(User).filter(User.user_id == current_user.user_id).first()
+    if user is None:
+        raise UnauthorizedError("User no longer exists")
+
+    supplied = payload.model_dump(exclude_unset=True)
+    if not supplied:
+        raise AppError("No profile changes were submitted.", 400)
+
+    editable = editable_profile_fields(db, user.role, user.linked_person_id)
+    denied = sorted(set(supplied) - set(editable))
+    if denied:
+        raise ForbiddenError(
+            "This profile cannot change: " + ", ".join(denied)
+        )
+
+    person = _profile_person(db, user)
+    if person is None:
+        raise NotFoundError("Your profile record could not be found")
+
+    if "full_name" in supplied and not _text(supplied["full_name"]):
+        raise AppError("Full name cannot be empty.", 400)
+
+    if "full_name" in supplied:
+        person.name = _text(supplied["full_name"])
+    if "phone" in supplied:
+        person.phone = _text(supplied["phone"])
+    if "date_of_birth" in supplied:
+        person.date_of_birth = supplied["date_of_birth"]
+    if "gender" in supplied:
+        person.gender = _text(supplied["gender"])
+    if "marital_status" in supplied:
+        person.marital_status = _text(supplied["marital_status"])
+    if "present_address" in supplied:
+        person.present_address = _text(supplied["present_address"])
+    if "permanent_address" in supplied:
+        person.permanent_address = _text(supplied["permanent_address"])
+    if "address" in supplied:
+        person.address = _text(supplied["address"])
+    if "emergency_number" in supplied:
+        person.emergency_number = _text(supplied["emergency_number"])
+
+    db.add(person)
+    db.commit()
+    db.refresh(user)
+    return _build_my_profile(db, user)
+
+
+def set_my_avatar(db: Session, current_user, file_bytes: bytes, content_type: str) -> dict:
+    """Replace the caller's avatar and return the new public URL.
+
+    The file is written first, then the account row is locked for the
+    read-replace-commit so two concurrent uploads cannot both delete the same
+    previous file and orphan one another's writes. The old file is removed only
+    after the new URL commits; if the commit definitely fails, the new file is
+    deleted and the previous photo stays intact.
+    """
+    filename = save_avatar(file_bytes, content_type)
+    new_url = f"{_AVATAR_URL_PREFIX}{filename}"
+    try:
+        user = _locked_user(db, current_user)
+        previous = _avatar_filename(user.avatar_url)
+        user.avatar_url = new_url
+        db.add(user)
+        db.commit()
+    except Exception:
+        db.rollback()
+        # A failed commit normally means the URL never landed, but a transport
+        # error can leave the result ambiguous. Only delete the file when the
+        # database definitely does not reference it.
+        stored = None
+        try:
+            stored = (
+                db.query(User.avatar_url)
+                .filter(User.user_id == current_user.user_id)
+                .scalar()
+            )
+        except Exception:
+            # Query failed (e.g., transport error). Commit may have succeeded.
+            # Retain the new file; a future reconciliation can clean up if needed.
+            stored = new_url
+        if stored != new_url:
+            delete_avatar_file(filename)
+        raise
+    if previous and previous != filename:
+        delete_avatar_file(previous)
+    return {"avatar_url": new_url}
+
+
+def remove_my_avatar(db: Session, current_user) -> None:
+    """Clear the caller's avatar; the UI falls back to their initials.
+
+    The row is locked before reading the stored URL so an overlapping upload
+    cannot be cleared by a stale read. The file is removed only after the NULL
+    commits.
+    """
+    user = _locked_user(db, current_user)
+    previous = _avatar_filename(user.avatar_url)
+    user.avatar_url = None
+    db.add(user)
+    db.commit()
+    if previous:
+        delete_avatar_file(previous)
 
 
 def user_email_address(db: Session, user: User) -> str | None:

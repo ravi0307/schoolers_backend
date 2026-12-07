@@ -1,19 +1,26 @@
 from collections import defaultdict
 import time
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, File, Response, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import get_current_user, require_master_only, CurrentUser
 from common.models import School, User
-from common.exceptions import AppError, UnauthorizedError
+from common.exceptions import AppError, NotFoundError, UnauthorizedError
+from common.storage import (
+    AVATAR_MAX_BYTES,
+    media_type_for_filename,
+    resolve_avatar_path,
+)
 import service
 from schemas import (
     LoginRequest, TokenResponse, RefreshRequest, RefreshResponse,
     ForgotPasswordRequest, ForgotPasswordVerifyRequest,
     ForgotPasswordResetRequest, ForgotPasswordResponse,
     ChangePasswordRequest, ChangePasswordResponse,
+    MyProfileRead, MyProfileUpdate, MyProfileAvatarRead,
     PrivilegedAccountCreate, PrivilegedAccountCreateResponse,
     PrivilegedAccountRead, PrivilegedAccountUpdate,
 )
@@ -211,6 +218,88 @@ def change_password(
         raise UnauthorizedError("User no longer exists")
     service.change_password(db, user, payload.current_password, payload.new_password)
     return {"message": "Your password has been changed."}
+
+
+@router.get("/me/profile", response_model=MyProfileRead)
+def my_profile(
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """The caller's own profile, assembled from the records each role owns.
+
+    There is no user-id path or query parameter: the account is resolved from
+    the access token, so this endpoint can never be pointed at someone else.
+    Fields no table backs are omitted rather than invented.
+    """
+    return service.get_my_profile(db, current_user)
+
+
+@router.patch("/me/profile", response_model=MyProfileRead)
+def update_my_profile(
+    payload: MyProfileUpdate,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Edit the caller's own profile within the role's field allowlist.
+
+    Unknown keys are rejected by the schema; known keys outside the role's
+    allowlist are rejected by the service with 403. Role, school, username,
+    email and activation state are not part of the payload at all.
+    """
+    return service.update_my_profile(db, current_user, payload)
+
+
+@router.post("/me/avatar", response_model=MyProfileAvatarRead, status_code=201)
+def upload_my_avatar(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Upload or replace the caller's profile photo (JPEG/PNG/WebP, <= 2 MB).
+
+    Synchronous on purpose: validation, hashing, the file write and the database
+    commit all block. A ``def`` handler runs on FastAPI's threadpool, so one
+    upload cannot stall the single-worker auth event loop. The bytes are
+    validated against the declared type server-side, stored under a UUID
+    filename, and served from an unguessable URL. The old file is only removed
+    after the new reference is saved.
+    """
+    data = file.file.read(AVATAR_MAX_BYTES + 1)
+    try:
+        return service.set_my_avatar(
+            db, current_user, data, file.content_type or ""
+        )
+    except ValueError as exc:
+        raise AppError(str(exc)) from None
+
+
+@router.delete("/me/avatar", status_code=204)
+def delete_my_avatar(
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Remove the caller's profile photo; the UI falls back to their initials."""
+    service.remove_my_avatar(db, current_user)
+    return Response(status_code=204)
+
+
+@router.get("/avatars/{filename}")
+def serve_avatar(filename: str):
+    """Serve an avatar by its minted UUID filename.
+
+    The filename is validated against the exact pattern the upload path mints,
+    which rejects traversal and guesses before touching the filesystem. The
+    URL is unguessable and the bytes immutable, so it is cheap to cache.
+    """
+    try:
+        path = resolve_avatar_path(filename)
+    except FileNotFoundError:
+        raise NotFoundError("Profile photo not found") from None
+    return FileResponse(
+        path,
+        media_type=media_type_for_filename(filename),
+        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+    )
 
 
 # ---- Sub-Master accounts: Master-only lifecycle ----

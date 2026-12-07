@@ -389,6 +389,36 @@ ALTER TABLE IF EXISTS schoolers.leave_requests
 ALTER TABLE IF EXISTS schoolers.leave_requests
     ADD COLUMN IF NOT EXISTS attachment_url VARCHAR(500);
 
+-- Leave ownership: bind Teacher/Staff/Pilot requests to the stable staff row so
+-- a self-service name change cannot redirect /leave/mine history. Mirrors
+-- db-migration-leave-staff-ownership.sql; legacy rows stay NULL until an admin
+-- reconciles them with verified employment evidence (see the audit script).
+ALTER TABLE IF EXISTS schoolers.leave_requests
+    ADD COLUMN IF NOT EXISTS staff_id INTEGER;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE c.conname = 'leave_requests_staff_id_fkey'
+          AND n.nspname = 'schoolers'
+          AND t.relname = 'leave_requests'
+    ) THEN
+        ALTER TABLE IF EXISTS schoolers.leave_requests
+            ADD CONSTRAINT leave_requests_staff_id_fkey
+            FOREIGN KEY (staff_id)
+            REFERENCES schoolers.staff (staff_id)
+            ON DELETE SET NULL;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS leave_requests_staff_id_idx
+    ON schoolers.leave_requests (staff_id)
+    WHERE staff_id IS NOT NULL;
+
 ALTER TABLE IF EXISTS schoolers.broadcasts
     ADD COLUMN IF NOT EXISTS modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     ADD COLUMN IF NOT EXISTS modified_at TIMESTAMP DEFAULT now();
@@ -2046,3 +2076,9 @@ CREATE INDEX IF NOT EXISTS idx_learning_resources_school_created
     ON schoolers.learning_resources (school_id, is_active, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_learning_resources_class
     ON schoolers.learning_resources (school_id, class_id, is_active);
+
+-- Unified My Profile (wave 1): the account's own profile photo. Stored as the
+-- public API URL (/api/v1/auth/avatars/<uuid>.<ext>), never a filesystem path.
+-- Mirrors db-migration-my-profile.sql.
+ALTER TABLE IF EXISTS schoolers.users
+    ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(255);
