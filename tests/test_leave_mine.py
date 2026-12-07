@@ -568,6 +568,35 @@ class LeaveMineTests(unittest.TestCase):
             "name-holder must not inherit an unlinked legacy row, even with a unique name match",
         )
 
+    def test_staff_who_renamed_after_leave_filed_does_not_get_exposed(self):
+        """If staff rename after leave filed, the new name-holder must NOT see the legacy row.
+
+        SECURITY: The backfill migration uses created_at to prevent matching staff who
+        started after the leave. But a staff member who existed at leave time could
+        rename TO the original owner's name. This test verifies /mine remains secure
+        even if such a row existed.
+        """
+        # Create a new teacher who will "become" the namesake AFTER the leave exists.
+        # Staff created after the pilot's leave (leave_id=6 created at pilot's join).
+        self.session.add(Staff(
+            staff_id=28, school_id=1, name="Rohan Kulkarni", role="Teacher", person_type="teacher",
+        ))
+        # A legacy unlinked leave for "Rohan Kulkarni" (could belong to pilot who left)
+        self.session.add(LeaveRequest(
+            leave_id=23, school_id=1, requester_type="Teacher",
+            requester_name="Rohan Kulkarni", staff_id=None,
+            from_date=date(2026, 8, 15), to_date=date(2026, 8, 16), status="Pending",
+        ))
+        self.session.commit()
+
+        # The new teacher (staff_id=28) must NOT see the unlinked legacy row
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 28)}
+        self.assertEqual(teacher_ids, set(), "name-changed staff must not see unlinked legacy leaves")
+
+        # The pilot (staff_id=25) still sees only their own linked leave
+        pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
+        self.assertEqual(pilot_ids, {6}, "pilot sees only their linked leave")
+
     def test_rename_does_not_break_leave_ownership(self):
         """Changing staff.name does not affect /mine - ownership bound to staff_id."""
         # Rename the pilot from "Rohan Kulkarni" to "Rohan Kulkarni-Updated"
