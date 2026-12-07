@@ -1,9 +1,14 @@
 -- Backfill leave_requests.staff_id for existing staff leave requests
 --
 -- Matches legacy rows (staff_id IS NULL, requester_type IN ('Teacher','Staff','Pilot'))
--- to a unique active staff member by (school_id, name, person_type).
--- Only updates when exactly one candidate exists; ambiguous rows remain NULL
--- and are logged for manual reconciliation.
+-- to a unique active staff member by (school_id, name, person_type) where the
+-- staff record was created on or before the leave request. Only updates when
+-- exactly one candidate exists; ambiguous rows remain NULL and are logged for
+-- manual reconciliation.
+--
+-- The created_at guard prevents a staff member who renamed TO another person's
+-- name AFTER a leave was filed from being matched as the owner. If the original
+-- owner left/renamed, the row stays NULL and requires manual reconciliation.
 --
 -- Run AFTER db-migration-leave-staff-ownership.sql
 -- Idempotent: re-running only processes still-NULL rows.
@@ -17,7 +22,7 @@ DECLARE
     skipped_count INTEGER := 0;
 BEGIN
     FOR rec IN
-        SELECT lr.leave_id, lr.school_id, lr.requester_name, lr.requester_type
+        SELECT lr.leave_id, lr.school_id, lr.requester_name, lr.requester_type, lr.created_at
         FROM schoolers.leave_requests lr
         WHERE lr.staff_id IS NULL
           AND lr.requester_type IN ('Teacher', 'Staff', 'Pilot')
@@ -32,6 +37,7 @@ BEGIN
         WHERE s.school_id = rec.school_id
           AND s.is_active
           AND s.name = rec.requester_name
+          AND s.created_at <= rec.created_at  -- staff must have existed when leave was filed
           AND (
               (rec.requester_type = 'Teacher' AND s.person_type IN ('teacher', 'admin'))
            OR (rec.requester_type = 'Staff' AND s.person_type IN ('staff', 'admin'))

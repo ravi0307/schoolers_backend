@@ -133,12 +133,14 @@ def list_for_requester_names(
             name_match,
         )
         conditions.append(or_(identity_match, name_only_legacy))
-    # Staff leaves: filter by stable staff_id when provided, with legacy
-    # fallback to name matching for rows where staff_id is still NULL.
+    # Staff leaves: filter ONLY by stable staff_id when provided.
+    # Legacy rows without staff_id are NOT accessible via /mine — they
+    # require verified ownership evidence (populated by backfill) before
+    # they can be reconciled. Name-based fallback is intentionally removed
+    # because an attacker could rename to another staff member's name and
+    # steal their unlinked leave history.
     elif staff_id is not None:
-        name_match = LeaveRequest.requester_name.in_(names or [])
-        legacy_name_match = and_(LeaveRequest.staff_id.is_(None), name_match)
-        conditions.append(or_(LeaveRequest.staff_id == staff_id, legacy_name_match))
+        conditions.append(LeaveRequest.staff_id == staff_id)
     # Legacy name-only filter (for parents or old data)
     elif names:
         conditions.append(LeaveRequest.requester_name.in_(names))

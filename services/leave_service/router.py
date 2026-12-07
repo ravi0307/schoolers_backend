@@ -155,10 +155,10 @@ def list_my_leave_requests(
         staff_id = None
     else:
         # Use the stable staff_id instead of the editable name.
-        # Also include current name for legacy rows where staff_id is NULL.
+        # Legacy rows without staff_id are NOT accessible — they require
+        # verified ownership evidence (backfilled) before reconciliation.
         staff_id = current_user.linked_person_id
-        current_name = repo.staff_name(db, school_id, current_user.linked_person_id)
-        names = [current_name] if current_name else []
+        names = []
         student_ids = None
         requester_types = [current_user.role.capitalize()]
     return repo.list_for_requester_names(

@@ -491,9 +491,16 @@ class LeaveMineTests(unittest.TestCase):
 
     # --- Legacy / backfill / rename tests (CodeRabbit follow-up) -----------------
 
-    def test_legacy_staff_leave_without_staff_id_falls_back_to_name(self):
-        """Legacy staff leave rows (staff_id=NULL) still visible via name match."""
-        # Seed a legacy teacher leave with staff_id=NULL
+    def test_legacy_staff_leave_without_staff_id_is_inaccessible_via_mine(self):
+        """Legacy rows without verified staff_id are NOT accessible via /mine.
+
+        The name-based fallback was removed for security: a teacher could
+        rename to another teacher's name and steal their unlinked history.
+        Legacy rows stay invisible until reconciled with verified ownership
+        evidence (the backfill migration).
+        """
+        # Seed a legacy teacher leave with staff_id=NULL whose name matches
+        # the pilot's name exactly.
         self.session.add(LeaveRequest(
             leave_id=20, school_id=1, requester_type="Teacher",
             requester_name="Rohan Kulkarni",  # same as pilot staff_id=25
@@ -501,19 +508,13 @@ class LeaveMineTests(unittest.TestCase):
         ))
         self.session.commit()
 
-        # Pilot (staff_id=25) should NOT see the legacy teacher leave
+        # The staff member with that exact name must NOT see the legacy row.
         pilot_ids = {row.leave_id for row in self._mine("pilot", 25)}
-        self.assertNotIn(20, pilot_ids)
+        self.assertNotIn(20, pilot_ids, "unlinked legacy row must not be name-matched")
 
-        # Teacher with linked_person_id=2 (if one existed with that name) would see it
-        # via name fallback. Since we don't have a teacher named Rohan, test the fallback
-        # by creating a teacher with that name and linked_person_id.
-        self.session.add(Staff(
-            staff_id=2, school_id=1, name="Rohan Kulkarni", role="Teacher", person_type="teacher",
-        ))
-        self.session.commit()
-        teacher_ids = {row.leave_id for row in self._mine("teacher", 2)}
-        self.assertIn(20, teacher_ids, "legacy row matched by name when staff_id is NULL")
+        # Nor may any other role variant of the same staff id.
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 25)}
+        self.assertNotIn(20, teacher_ids)
 
     def test_namesake_staff_do_not_see_each_others_leaves(self):
         """Two staff with same name in same school - each sees only their own leaves."""
@@ -538,6 +539,34 @@ class LeaveMineTests(unittest.TestCase):
         # Teacher (staff_id=26) sees only their own leave (leave_id=21)
         teacher_ids = {row.leave_id for row in self._mine("teacher", 26)}
         self.assertEqual(teacher_ids, {21}, "teacher must not see pilot's leave")
+
+    def test_same_role_namesakes_do_not_see_unlinked_legacy_rows(self):
+        """Same-role namesakes with a NULL-staff_id row: neither sees it.
+
+        Mirrors the backfill's worst case: a unique active name match whose
+        original owner has renamed (so the name now belongs to someone else).
+        The backfill guards against this with ``s.created_at <= lr.created_at``;
+        even if such a row slipped through, /mine must not expose it to the
+        name-holder.
+        """
+        # Second teacher named "Rohan Kulkarni" (same role as the pilot's
+        # teacher counterpart) plus a legacy unlinked Teacher leave.
+        self.session.add(Staff(
+            staff_id=27, school_id=1, name="Priya Sharma", role="Teacher", person_type="teacher",
+        ))
+        self.session.add(LeaveRequest(
+            leave_id=22, school_id=1, requester_type="Teacher",
+            requester_name="Priya Sharma", staff_id=None,
+            from_date=date(2026, 10, 1), to_date=date(2026, 10, 2), status="Pending",
+        ))
+        self.session.commit()
+
+        teacher_ids = {row.leave_id for row in self._mine("teacher", 27)}
+        self.assertEqual(
+            teacher_ids,
+            set(),
+            "name-holder must not inherit an unlinked legacy row, even with a unique name match",
+        )
 
     def test_rename_does_not_break_leave_ownership(self):
         """Changing staff.name does not affect /mine - ownership bound to staff_id."""
