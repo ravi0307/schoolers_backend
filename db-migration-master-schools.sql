@@ -38,6 +38,12 @@ BEGIN
     END IF;
 END $$;
 
+-- Initialize features_configured for existing rows (NULL means never configured)
+-- This must run after ALTER TABLE to ensure the column exists with its default.
+UPDATE schoolers.schools
+SET features_configured = COALESCE(features_configured, false)
+WHERE features_configured IS NULL;
+
 CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
     ON schoolers.schools (created_by_user_id);
 
@@ -74,7 +80,7 @@ BEGIN
         -- Feature backfill: existing schools get features enabled (preserve pre-existing
         -- access). The `features_configured` flag tracks whether a Master has ever
         -- explicitly modified any feature. We only backfill schools that have
-        -- never had their features configured (features_configured = false).
+        -- never had their features configured (features_configured = false or NULL).
         -- This preserves explicit Master disables (which set features_configured = true).
         UPDATE schoolers.schools
         SET website_enabled = true,
@@ -82,7 +88,7 @@ BEGIN
             fees_enabled = true,
             salary_enabled = true,
             features_configured = true
-        WHERE features_configured = false;
+        WHERE COALESCE(features_configured, false) = false;
 
         INSERT INTO schoolers.data_backfills (name)
         VALUES ('master-schools-feature-flags');
