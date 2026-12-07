@@ -13,7 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from common.exceptions import AppError
-from common.models import Base, User
+from common.models import Base, School, User
 from common.security import verify_password
 import services.schools_service.repository as repo
 
@@ -97,7 +97,8 @@ class MasterProvisioningTests(unittest.TestCase):
             repo.create_school(session, school_data("Sunrise Public School"))
 
         self.assertEqual(error.exception.status_code, 503)
-        self.assertIsNotNone(self._admin_user(1))
+        school = session.query(School).one()
+        self.assertIsNone(self._admin_user(school.school_id))
 
     def test_create_school_without_names_emails_without_credentials(self, _mail):
         session = self.Session()
@@ -182,7 +183,22 @@ class MasterProvisioningTests(unittest.TestCase):
             )
 
         self.assertEqual(error.exception.status_code, 503)
-        self.assertIsNotNone(self._admin_user(school.school_id))
+        self.assertIsNone(self._admin_user(school.school_id))
+
+        _mail.reset_mock()
+        _mail.return_value = True
+        retried = repo.update_school(
+            session, school, {"first_name": "Meera", "last_name": "Nair"}
+        )
+        admin = self._admin_user(school.school_id)
+        self.assertIsNotNone(admin)
+        self.assertEqual(admin.username, "meera.nair")
+        _mail.assert_called_once_with(
+            "Heritage High",
+            ["heritagehigh@school.example"],
+            username="meera.nair",
+            password=retried.admin_password,
+        )
 
     def test_update_school_syncs_admin_email_when_primary_changes(self, _mail):
         session = self.Session()

@@ -44,6 +44,12 @@ class SeedSchoolAdminBootstrapTests(unittest.TestCase):
         self.assertEqual(school.admin_username, "blue.horizon")
         self.assertEqual(school._admin_pw, ADMIN_PW)
         set_password.assert_called_once_with(connection, "blue.horizon", ADMIN_PW)
+        payload = api.post.call_args.kwargs["json"]
+        self.assertTrue(payload["route_enabled"])
+        self.assertTrue(payload["fees_enabled"])
+        self.assertTrue(payload["salary_enabled"])
+        self.assertTrue(payload["website_enabled"])
+        self.assertFalse(payload["examinations_enabled"])
 
 
 if __name__ == "__main__":

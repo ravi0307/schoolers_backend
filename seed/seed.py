@@ -95,6 +95,11 @@ class SchoolSeed:
             "alternative_contact": cfg.primary_contact,
             "alternative_email": cfg.primary_email,
             "first_name": cfg.first_name, "last_name": cfg.last_name,
+            "route_enabled": True,
+            "fees_enabled": True,
+            "salary_enabled": True,
+            "website_enabled": True,
+            "examinations_enabled": False,
         })
         self.school_id = school["school_id"]
         with self.engine.begin() as conn:

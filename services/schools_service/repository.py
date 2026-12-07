@@ -34,8 +34,10 @@ def _unique_username(db: Session, first_name: str, last_name: str, exclude_user_
     return candidate
 
 
-def _provision_admin_user(db: Session, school: School, first_name: str, last_name: str) -> tuple[str, str]:
-    """Create the school's admin login; returns (username, temp_password)."""
+def _provision_admin_user(
+    db: Session, school: School, first_name: str, last_name: str
+) -> tuple[int, str, str]:
+    """Create the school's admin login; returns its id and temporary credentials."""
     username = _unique_username(db, first_name, last_name)
     password = generate_temp_password()
     user = User(
@@ -47,7 +49,7 @@ def _provision_admin_user(db: Session, school: School, first_name: str, last_nam
     )
     db.add(user)
     db.flush()
-    return username, password
+    return user.user_id, username, password
 
 
 def _sync_admin_user(db: Session, school: School, first_name: str, last_name: str) -> dict | None:
@@ -62,8 +64,14 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
         .first()
     )
     if user is None:
-        username, password = _provision_admin_user(db, school, first_name, last_name)
-        return {"admin_username": username, "admin_password": password}
+        user_id, username, password = _provision_admin_user(
+            db, school, first_name, last_name
+        )
+        return {
+            "admin_user_id": user_id,
+            "admin_username": username,
+            "admin_password": password,
+        }
     email = school.primary_email or school.alternative_email
     if first_name and last_name:
         username = _unique_username(db, first_name, last_name, exclude_user_id=user.user_id)
@@ -74,6 +82,36 @@ def _sync_admin_user(db: Session, school: School, first_name: str, last_name: st
         user.email = email
         db.flush()
     return None
+
+
+def _discard_admin_after_delivery_failure(
+    db: Session,
+    school: School,
+    credentials: dict,
+    actor_user_id: int | None,
+    actor_role: str | None,
+) -> None:
+    """Remove a just-provisioned login so a later update can retry delivery."""
+    admin = (
+        db.query(User)
+        .filter(
+            User.user_id == credentials["admin_user_id"],
+            User.school_id == school.school_id,
+            User.role == "admin",
+        )
+        .one_or_none()
+    )
+    if admin is not None:
+        db.delete(admin)
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.admin_credentials_delivery_failed",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"admin_username": credentials["admin_username"]},
+    )
+    db.commit()
 
 
 def list_schools(db: Session, created_by_user_id: int | None = None) -> list[School]:
@@ -209,11 +247,14 @@ def create_school(
         password=getattr(school, "admin_password", None),
     )
     if school.first_name and school.last_name and not credentials_delivered:
+        _discard_admin_after_delivery_failure(
+            db, school, credentials, actor_user_id, actor_role
+        )
         raise AppError(
-            f"School {school.school_id} and its administrator account were created, "
-            "but the credentials "
-            "email could not be delivered. Do not retry school creation; contact "
-            "support to reset the administrator account.",
+            f"School {school.school_id} was created, but its administrator "
+            "credentials could not be delivered and the login was removed. Do not "
+            "retry school creation. Retry PATCH /schools/"
+            f"{school.school_id} after resolving email delivery.",
             status_code=503,
         )
     return school
@@ -268,11 +309,13 @@ def update_school(
             password=credentials["admin_password"],
         )
         if not credentials_delivered:
+            _discard_admin_after_delivery_failure(
+                db, school, credentials, actor_user_id, actor_role
+            )
             raise AppError(
-                f"School {school.school_id} was updated and its administrator account "
-                "was saved, but the "
-                "credentials email could not be delivered. Contact support to reset "
-                "the administrator account.",
+                f"School {school.school_id} was updated, but credentials could not "
+                "be delivered and the new admin login was removed. Retry PATCH "
+                f"/schools/{school.school_id} after resolving email delivery.",
                 status_code=503,
             )
     if changes:
