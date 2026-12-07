@@ -8,12 +8,11 @@ import os
 import re
 import sys
 import unittest
+import uuid
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-import psycopg2
-import pytest
 from fastapi import BackgroundTasks
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -630,146 +629,123 @@ class LeaveMineTests(unittest.TestCase):
         return LeaveRequestCreate(**data)
 
 
-@pytest.mark.skip(reason="PostgreSQL test: requires TEST_POSTGRES_DSN env var")
-def test_migration_backfill_is_read_only_audit():
-    """PostgreSQL migration audit: verify backfill does NOT auto-assign ownership.
+class LeaveStaffOwnershipMigrationTests(unittest.TestCase):
+    """PostgreSQL audit check for legacy leave-request ownership.
 
-    This test runs the actual migration SQL and verifies that:
-    1. Legacy rows with staff_id=NULL receive NO auto-assignment
-    2. A staff member who renamed after a leave filed cannot have their leave auto-assigned
+    The audit is intentionally read-only. This test recreates the risky
+    scenario in an isolated schema: a staff member who existed before the leave
+    is filed later adopts the original owner's name, becoming the only active
+    match. A name-based backfill would assign the leave to them; the audit must
+    leave ``staff_id`` NULL for manual reconciliation.
 
-    Setup (run in PostgreSQL after applying migrations):
-
-    ```sql
-    -- Create a staff member who existed before the leave
-    INSERT INTO schoolers.staff (staff_id, school_id, name, role, person_type, is_active, created_at)
-    VALUES (300, 1, 'Original Owner', 'Teacher', 'teacher', true, '2026-01-01');
-
-    -- Create a legacy leave for this person (staff_id NULL)
-    INSERT INTO schoolers.leave_requests (leave_id, school_id, requester_type, requester_name, from_date, to_date, status, is_active)
-    VALUES (999, 1, 'Teacher', 'Original Owner', '2026-03-01', '2026-03-05', 'Pending', true);
-
-    -- NOW rename the staff member to trigger the rename-after-leave scenario
-    UPDATE schoolers.staff SET name = 'New Person' WHERE staff_id = 300;
-
-    -- Run the backfill audit
-    psql -f db-migration-leave-staff-backfill.sql
-
-    -- Verify staff_id is STILL NULL (the audit is read-only)
-    SELECT leave_id, staff_id FROM schoolers.leave_requests WHERE leave_id = 999;
-    -- Expected: staff_id IS NULL (manual reconciliation required)
-    ```
-
-    BACKFILL SECURITY GUARANTEE:
-    - The backfill is READ-ONLY and logs matches for manual reconciliation
-    - Legacy rows with staff_id=NULL are NOT auto-assigned based on name alone
-    - This prevents a staff member who renamed from inheriting another's leave
+    Set ``TEST_POSTGRES_DSN`` to an isolated PostgreSQL database to run it.
     """
-    import os
-    import re
 
-    import psycopg2
-    from pytest import skip
-
-    dsn = os.environ.get("TEST_POSTGRES_DSN", "dbname=schoolersdb")
-    try:
-        conn = psycopg2.connect(dsn)
-    except psycopg2.OperationalError:
-        skip("PostgreSQL not available for migration test")
-
-    with conn:
-        with conn.cursor() as cur:
-            cur.execute("CREATE SCHEMA IF NOT EXISTS schoolers")
-            # Minimal tables for testing
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schoolers.staff (
-                    staff_id INTEGER PRIMARY KEY,
-                    school_id INTEGER,
-                    name TEXT,
-                    role TEXT,
-                    person_type TEXT,
-                    is_active BOOLEAN DEFAULT true,
-                    created_at TIMESTAMP DEFAULT NOW()
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schoolers.leave_requests (
-                    leave_id INTEGER PRIMARY KEY,
-                    school_id INTEGER,
-                    requester_type TEXT,
-                    requester_name TEXT,
-                    from_date DATE,
-                    to_date DATE,
-                    status TEXT,
-                    is_active BOOLEAN DEFAULT true,
-                    staff_id INTEGER,
-                    FOREIGN KEY (staff_id) REFERENCES schoolers.staff(staff_id) ON DELETE SET NULL
-                )
-                """
-            )
-            # Clean up test data
-            cur.execute("DELETE FROM schoolers.leave_requests WHERE leave_id = 999")
-            cur.execute("DELETE FROM schoolers.staff WHERE staff_id = 300")
-
-            # 1. Create staff member
-            cur.execute(
-                "INSERT INTO schoolers.staff (staff_id, school_id, name, role, person_type, is_active, created_at) "
-                "VALUES (300, 1, %s, 'Teacher', 'teacher', true, '2026-01-01 00:00:00')",
-                ("Original Owner",),
-            )
-
-            # 2. Create legacy leave (staff_id NULL)
-            cur.execute(
-                "INSERT INTO schoolers.leave_requests (leave_id, school_id, requester_type, requester_name, from_date, to_date, status, is_active, staff_id) "
-                "VALUES (999, 1, 'Teacher', %s, '2026-03-01', '2026-03-05', 'Pending', true, NULL)",
-                ("Original Owner",),
-            )
-
-            # 3. Rename staff member (triggers the rename-after-leave scenario)
-            cur.execute("UPDATE schoolers.staff SET name = %s WHERE staff_id = 300", ("New Person",))
-
-    # 4. Read and execute the backfill SQL
-    backfill_sql = (ROOT / "db-migration-leave-staff-backfill.sql").read_text()
-    # Extract the DO block
-    match = re.search(r'DO \$\$\\s*(DECLARE.*?END \\$\\$', re.DOTALL | re.IGNORECASE, backfill_sql)
-    if match:
-        audit_sql = match.group(0)
-    else:
-        skip("Could not parse backfill SQL DO block")
-
-    with psycopg2.connect(dsn) as conn:
-        with conn.cursor() as cur:
-            # Capture RAISE NOTICE output
-            with open("/tmp/backfill_audit.log", "w") as log_file:
-                cur.execute(f"SET client_min_messages TO notice;")
-                cur.execute(audit_sql)
-                # Check notices (they go to client messages)
-                notices = cur.connection.notices
-                # The audit should have run without error
-                assert cur.status == "Ready", "Audit should complete successfully"
-
-    # 5. Verify staff_id is STILL NULL (audit is read-only)
-    with psycopg2.connect(dsn) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT staff_id FROM schoolers.leave_requests WHERE leave_id = 999")
-            result = cur.fetchone()
-            staff_id_after_audit = result[0] if result else None
-
-    # Clean up
-    with psycopg2.connect(dsn) as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM schoolers.leave_requests WHERE leave_id = 999")
-            cur.execute("DELETE FROM schoolers.staff WHERE staff_id = 300")
-
-    # SECURITY ASSERTION: staff_id must remain NULL
-    assert staff_id_after_audit is None, (
-        "CRITICAL: Backfill audit incorrectly auto-assigned staff_id! "
-        "Legacy rows must remain NULL for manual reconciliation."
+    @unittest.skipUnless(
+        os.environ.get("TEST_POSTGRES_DSN"),
+        "set TEST_POSTGRES_DSN to an isolated PostgreSQL database",
     )
+    def test_backfill_audit_never_assigns_staff_id_after_a_rename(self):
+        import psycopg2
 
+        dsn = os.environ["TEST_POSTGRES_DSN"]
+        # A throwaway schema keeps the audit away from the real schoolers data
+        # and makes the test safe to run against a shared database.
+        schema = f"leave_audit_test_{uuid.uuid4().hex[:12]}"
+
+        backfill_sql = (ROOT / "db-migration-leave-staff-backfill.sql").read_text(
+            encoding="utf-8"
+        )
+        match = re.search(
+            r"DO\s*\$\$.*?END\s*\$\$\s*;",
+            backfill_sql,
+            re.DOTALL | re.IGNORECASE,
+        )
+        self.assertIsNotNone(match, "could not find the audit DO block")
+        audit_sql = match.group(0).replace("schoolers.", f'"{schema}".')
+
+        conn = psycopg2.connect(dsn)
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'CREATE SCHEMA "{schema}"')
+                    cur.execute(
+                        f'''
+                        CREATE TABLE "{schema}".staff (
+                            staff_id INTEGER PRIMARY KEY,
+                            school_id INTEGER,
+                            name TEXT,
+                            role TEXT,
+                            person_type TEXT,
+                            is_active BOOLEAN DEFAULT TRUE,
+                            created_at TIMESTAMP DEFAULT NOW()
+                        )
+                        '''
+                    )
+                    cur.execute(
+                        f'''
+                        CREATE TABLE "{schema}".leave_requests (
+                            leave_id INTEGER PRIMARY KEY,
+                            school_id INTEGER,
+                            requester_type TEXT,
+                            requester_name TEXT,
+                            from_date DATE,
+                            to_date DATE,
+                            status TEXT,
+                            is_active BOOLEAN DEFAULT TRUE,
+                            staff_id INTEGER REFERENCES "{schema}".staff(staff_id)
+                                ON DELETE SET NULL,
+                            created_at TIMESTAMP DEFAULT NOW()
+                        )
+                        '''
+                    )
+                    # Staff 300 owned the name when the leave was filed, then
+                    # renamed away afterwards.
+                    cur.execute(
+                        f'''
+                        INSERT INTO "{schema}".staff
+                            (staff_id, school_id, name, role, person_type, is_active, created_at)
+                        VALUES
+                            (300, 1, 'Original Owner', 'Teacher', 'teacher', TRUE, '2026-01-01'),
+                            (301, 1, 'Another Person', 'Teacher', 'teacher', TRUE, '2026-01-02')
+                        '''
+                    )
+                    cur.execute(
+                        f'''
+                        INSERT INTO "{schema}".leave_requests
+                            (leave_id, school_id, requester_type, requester_name,
+                             from_date, to_date, status, is_active, staff_id, created_at)
+                        VALUES
+                            (999, 1, 'Teacher', 'Original Owner',
+                             '2026-03-01', '2026-03-05', 'Pending', TRUE, NULL, '2026-03-01')
+                        '''
+                    )
+                    # Staff 301 existed before the leave but adopts the owner's
+                    # name only afterwards, so a name match alone cannot prove
+                    # ownership.
+                    cur.execute(
+                        f"""UPDATE "{schema}".staff SET name = 'Renamed Owner' WHERE staff_id = 300"""
+                    )
+                    cur.execute(
+                        f"""UPDATE "{schema}".staff SET name = 'Original Owner' WHERE staff_id = 301"""
+                    )
+                    cur.execute(audit_sql)
+                    cur.execute(
+                        f'''SELECT staff_id FROM "{schema}".leave_requests WHERE leave_id = 999'''
+                    )
+                    staff_id_after_audit = cur.fetchone()[0]
+
+            self.assertEqual(conn.status, psycopg2.extensions.STATUS_READY)
+            self.assertIsNone(
+                staff_id_after_audit,
+                "audit SQL must not assign staff_id from a name match, "
+                "even when that match is unique",
+            )
+        finally:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            conn.close()
 
 class LeaveMineGuardTests(unittest.TestCase):
     def _route(self):
