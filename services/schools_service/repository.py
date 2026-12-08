@@ -400,6 +400,25 @@ def update_school(
     )
     db.commit()
     db.refresh(school)
+    # Contact change notification must fire before credential delivery,
+    # because delivery failure (422-427) would skip this notification.
+    if changes:
+        labeled = [
+            (FIELD_LABELS.get(k, k.replace("_", " ").title()), str(old) if old else "(not set)", str(new))
+            for k, old, new in changes
+        ]
+        recipients = list(dict.fromkeys(addr.strip() for addr in (old_primary, school.primary_email) if addr and addr.strip()))
+        if recipients:
+            send_record_updated_email(
+                "School administrator contact",
+                school.name,
+                school.name,
+                labeled,
+                recipients,
+                db=db,
+                school_email=school.primary_email,
+                school_phone=school.primary_contact,
+            )
     if credentials:
         school.admin_username = credentials["admin_username"]
         school.admin_password = credentials["admin_password"]
@@ -431,23 +450,6 @@ def update_school(
                 "credentials could not be finalized. Retry PATCH "
                 f"/schools/{school.school_id}.",
                 status_code=503,
-            )
-    if changes:
-        labeled = [
-            (FIELD_LABELS.get(k, k.replace("_", " ").title()), str(old) if old else "(not set)", str(new))
-            for k, old, new in changes
-        ]
-        recipients = list(dict.fromkeys(addr.strip() for addr in (old_primary, school.primary_email) if addr and addr.strip()))
-        if recipients:
-            send_record_updated_email(
-                "School administrator contact",
-                school.name,
-                school.name,
-                labeled,
-                recipients,
-                db=db,
-                school_email=school.primary_email,
-                school_phone=school.primary_contact,
             )
     return school
 
