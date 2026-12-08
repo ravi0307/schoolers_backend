@@ -8,9 +8,10 @@ from common.email import (
     send_school_removed_email,
     send_school_registered_email,
 )
-from common.models import School, Staff, Student, Parent, User, Mark
-from common.exceptions import ConflictError
-from common.security import generate_temp_password, hash_password
+from common.models import School, Staff, Student, Parent, User, Mark, SchoolAuditLog
+from common.exceptions import AppError, ConflictError
+from common.security import generate_temp_password, hash_password, verify_password
+from common.authz import ADMIN_ROLE
 from services.people_service import repository as people_repo
 
 
@@ -34,79 +35,342 @@ def _unique_username(db: Session, first_name: str, last_name: str, exclude_user_
     return candidate
 
 
-def _provision_admin_user(db: Session, school: School, first_name: str, last_name: str) -> tuple[str, str]:
-    """Create the school's admin login; returns (username, temp_password)."""
+def _provision_admin_user(
+    db: Session, school: School, first_name: str, last_name: str
+) -> tuple[int, str, str]:
+    """Create the school's admin login; returns its id and temporary credentials."""
     username = _unique_username(db, first_name, last_name)
     password = generate_temp_password()
     user = User(
         school_id=school.school_id,
-        role="admin",
+        role=ADMIN_ROLE,
         username=username,
         email=school.primary_email or school.alternative_email,
         password_hash=hash_password(password),
+        is_active=False,
+        admin_credentials_pending=True,
     )
     db.add(user)
-    db.commit()
-    db.refresh(user)
-    return username, password
+    db.flush()
+    return user.user_id, username, password
 
 
 def _sync_admin_user(db: Session, school: School, first_name: str, last_name: str) -> dict | None:
     """Provision or rename the school's admin login from first/last name.
 
-    Returns fresh credentials only when a new account is created (an existing
-    school that predates the feature gets one on its next edit).
+    Returns fresh credentials when a login is created or an interrupted
+    credential-delivery attempt is retried.
     """
+    pending_user = (
+        db.query(User)
+        .filter(
+            User.school_id == school.school_id,
+            User.role == ADMIN_ROLE,
+            User.admin_credentials_pending.is_(True),
+        )
+        .with_for_update()
+        .first()
+    )
+    if pending_user is not None:
+        username = _unique_username(
+            db, first_name, last_name, exclude_user_id=pending_user.user_id
+        )
+        password = generate_temp_password()
+        pending_user.username = username
+        pending_user.email = school.primary_email or school.alternative_email
+        pending_user.password_hash = hash_password(password)
+        pending_user.is_active = False
+        db.flush()
+        return {
+            "school_id": school.school_id,
+            "admin_user_id": pending_user.user_id,
+            "admin_username": username,
+            "admin_password": password,
+        }
+
     user = (
         db.query(User)
-        .filter(User.school_id == school.school_id, User.role == "admin", User.is_active.is_(True))
+        .filter(
+            User.school_id == school.school_id,
+            User.role == "admin",
+            User.is_active.is_(True),
+        )
         .first()
     )
     if user is None:
-        username, password = _provision_admin_user(db, school, first_name, last_name)
-        return {"admin_username": username, "admin_password": password}
+        user_id, username, password = _provision_admin_user(
+            db, school, first_name, last_name
+        )
+        return {
+            "school_id": school.school_id,
+            "admin_user_id": user_id,
+            "admin_username": username,
+            "admin_password": password,
+        }
     email = school.primary_email or school.alternative_email
     if first_name and last_name:
         username = _unique_username(db, first_name, last_name, exclude_user_id=user.user_id)
         if username != user.username:
             user.username = username
-            db.commit()
+            db.flush()
     if email and user.email != email:
         user.email = email
-        db.commit()
+        db.flush()
     return None
 
 
-def list_schools(db: Session) -> list[School]:
-    return db.query(School).filter(School.is_active.is_(True)).order_by(School.school_id).all()
+def _mark_admin_credentials_delivered(db: Session, credentials: dict) -> bool:
+    """Activate the provisioned login only if its emailed password is current."""
+    school = (
+        db.query(School)
+        .filter(School.school_id == credentials["school_id"])
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if school is None or not school.is_active:
+        db.rollback()
+        return False
+
+    admin = (
+        db.query(User)
+        .filter(User.user_id == credentials["admin_user_id"])
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    if (
+        admin is None
+        or not admin.admin_credentials_pending
+        or not verify_password(credentials["admin_password"], admin.password_hash)
+    ):
+        db.rollback()
+        return False
+    admin.admin_credentials_pending = False
+    admin.is_active = True
+    db.commit()
+    return True
+
+
+def _discard_admin_after_delivery_failure(
+    db: Session,
+    school: School,
+    credentials: dict,
+    actor_user_id: int | None,
+    actor_role: str | None,
+) -> bool:
+    """Remove an undelivered login only if this attempt is still current."""
+    db.query(School).filter(School.school_id == school.school_id).with_for_update().one()
+    admin = (
+        db.query(User)
+        .filter(
+            User.user_id == credentials["admin_user_id"],
+            User.school_id == school.school_id,
+            User.role == ADMIN_ROLE,
+        )
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+    removed = False
+    if (
+        admin is not None
+        and admin.admin_credentials_pending
+        and verify_password(credentials["admin_password"], admin.password_hash)
+    ):
+        db.delete(admin)
+        removed = True
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.admin_credentials_delivery_failed",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"admin_username": credentials["admin_username"]},
+    )
+    db.commit()
+    return removed
+
+
+def list_schools(db: Session, created_by_user_id: int | None = None) -> list[School]:
+    """Active schools, optionally narrowed to one Sub-Master's own creations.
+
+    ``created_by_user_id`` is only passed for a Sub-Master; Master and school
+    admins keep their existing visibility. NULL ownership rows (pre-existing
+    and Master-created schools) never match a Sub-Master filter.
+    """
+    query = db.query(School).filter(School.is_active.is_(True))
+    if created_by_user_id is not None:
+        query = query.filter(School.created_by_user_id == created_by_user_id)
+    return query.order_by(School.school_id).all()
 
 
 def get_school(db: Session, school_id: int) -> School | None:
     return db.query(School).filter(School.school_id == school_id, School.is_active.is_(True)).first()
 
 
-def create_school(db: Session, data: dict) -> School:
+def get_school_for_audit(db: Session, school_id: int) -> School | None:
+    """Lookup school for audit read operations, including soft-deleted schools.
+    
+    Keeps active/inactive schools blocked on operational routes; audit history
+    remains accessible for Master and Sub-Master ownership verification.
+    Sub-Master ownership is verified in the router.
+    """
+    return db.query(School).filter(School.school_id == school_id).first()
+
+
+def _clean_school_data(data: dict) -> dict:
+    """Normalise the optional onboarding descriptors before persisting.
+
+    An all-blank code becomes NULL (so the unique index allows many unset
+    schools) and codes are stored upper-case. Explicitly passed null values
+    are preserved to allow clearing fields (except for required fields).
+    """
+    if "code" in data:
+        code = (data.get("code") or "").strip()
+        data["code"] = code.upper() or None
+    for key in ("school_type", "category"):
+        if key in data:
+            if data[key] is not None:
+                value = data[key].strip()
+                data[key] = value or None
+    # Allow explicit null for established_year (optional field)
+    if "established_year" in data and data["established_year"] is None:
+        pass  # Keep the explicit None to allow clearing
+    return data
+
+
+def record_audit(
+    db: Session,
+    *,
+    school_id: int,
+    action: str,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+    details: dict | None = None,
+) -> SchoolAuditLog:
+    """Append one sensitive-operation record. Caller owns the commit.
+
+    ``details`` must never carry credentials, passwords, or notification
+    message bodies; callers pass field names, transitions, and identifiers.
+    """
+    entry = SchoolAuditLog(
+        school_id=school_id,
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        action=action,
+        details=details or {},
+    )
+    db.add(entry)
+    db.flush()
+    return entry
+
+
+def list_audit(db: Session, school_id: int, limit: int = 100, offset: int = 0) -> list[dict]:
+    """Newest-first audit rows for one school, with the actor's username."""
+    rows = (
+        db.query(SchoolAuditLog, User.username)
+        .outerjoin(User, User.user_id == SchoolAuditLog.actor_user_id)
+        .filter(SchoolAuditLog.school_id == school_id)
+        .order_by(SchoolAuditLog.created_at.desc(), SchoolAuditLog.audit_id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    return [
+        {
+            "audit_id": entry.audit_id,
+            "action": entry.action,
+            "actor_username": username,
+            "actor_role": entry.actor_role,
+            "details": entry.details,
+            "created_at": entry.created_at,
+        }
+        for entry, username in rows
+    ]
+
+
+def create_school(
+    db: Session,
+    data: dict,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+) -> School:
+    data = _clean_school_data(dict(data))
+    if actor_user_id is not None:
+        data["created_by_user_id"] = actor_user_id
     school = School(**data)
     db.add(school)
-    db.commit()
-    db.refresh(school)
+    db.flush()  # Generate school_id without committing
+    credentials = None
     if school.first_name and school.last_name:
         credentials = _sync_admin_user(db, school, school.first_name, school.last_name)
         if credentials:
             school.admin_username = credentials["admin_username"]
             school.admin_password = credentials["admin_password"]
-    # No holiday seeding: holidays are named, dated rows the admin adds, so a
-    # new school correctly starts with none.
-    send_school_registered_email(
+    # Audit write in same transaction as school creation
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.created",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"name": school.name, "code": school.code},
+    )
+    db.commit()  # Single atomic commit for school + audit
+    # Send email after commit succeeds
+    credentials_delivered = send_school_registered_email(
         school.name,
         school_recipients(school),
         username=getattr(school, "admin_username", None),
         password=getattr(school, "admin_password", None),
     )
+    if school.first_name and school.last_name and not credentials_delivered:
+        removed = _discard_admin_after_delivery_failure(
+            db, school, credentials, actor_user_id, actor_role
+        )
+        cleanup_result = (
+            "The administrator login was removed."
+            if removed
+            else "Cleanup did not remove the administrator login because its state "
+            "no longer matched this delivery attempt."
+        )
+        raise AppError(
+            f"School {school.school_id} was created, but its administrator "
+            "credentials could not be delivered. "
+            f"{cleanup_result} Do not retry school creation. Retry PATCH /schools/"
+            f"{school.school_id} after resolving email delivery.",
+            status_code=503,
+        )
+    if credentials and credentials_delivered and not _mark_admin_credentials_delivered(
+        db, credentials
+    ):
+        raise AppError(
+            f"School {school.school_id} was created, but administrator credentials "
+            "could not be finalized. Retry PATCH "
+            f"/schools/{school.school_id}.",
+            status_code=503,
+        )
     return school
 
 
-def update_school(db: Session, school: School, data: dict) -> School:
+def update_school(
+    db: Session,
+    school: School,
+    data: dict,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+    audit_action: str = "school.updated",
+    audit_details: dict | None = None,
+) -> School:
+    school = (
+        db.query(School)
+        .filter(School.school_id == school.school_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
     old_primary = school.primary_email
@@ -114,17 +378,30 @@ def update_school(db: Session, school: School, data: dict) -> School:
     for k in ("primary_email", "alternative_email"):
         if k in data and data[k] is not None and str(getattr(school, k)) != str(data[k]):
             changes.append((k, getattr(school, k), data[k]))
+    # Nullable descriptor fields that can be explicitly set to null
+    nullable_descriptors = {"code", "school_type", "category", "established_year"}
     for k, v in data.items():
         if v is not None:
             setattr(school, k, v)
+        elif k in nullable_descriptors:
+            # Allow explicit null for these fields to clear them
+            setattr(school, k, None)
     credentials = None
     if school.first_name and school.last_name:
         credentials = _sync_admin_user(db, school, school.first_name, school.last_name)
+    # Audit write in same transaction as school update
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action=audit_action,
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details=audit_details if audit_details is not None else {"fields": sorted(data.keys())},
+    )
     db.commit()
     db.refresh(school)
-    if credentials:
-        school.admin_username = credentials["admin_username"]
-        school.admin_password = credentials["admin_password"]
+    # Contact change notification must fire before credential delivery,
+    # because delivery failure (422-427) would skip this notification.
     if changes:
         labeled = [
             (FIELD_LABELS.get(k, k.replace("_", " ").title()), str(old) if old else "(not set)", str(new))
@@ -142,10 +419,70 @@ def update_school(db: Session, school: School, data: dict) -> School:
                 school_email=school.primary_email,
                 school_phone=school.primary_contact,
             )
+    if credentials:
+        school.admin_username = credentials["admin_username"]
+        school.admin_password = credentials["admin_password"]
+        credentials_delivered = send_school_registered_email(
+            school.name,
+            school_recipients(school),
+            username=credentials["admin_username"],
+            password=credentials["admin_password"],
+        )
+        if not credentials_delivered:
+            removed = _discard_admin_after_delivery_failure(
+                db, school, credentials, actor_user_id, actor_role
+            )
+            cleanup_result = (
+                "The new admin login was removed."
+                if removed
+                else "Cleanup did not remove the admin login because its state "
+                "no longer matched this delivery attempt."
+            )
+            raise AppError(
+                f"School {school.school_id} was updated, but credentials could not "
+                f"be delivered. {cleanup_result} Retry PATCH "
+                f"/schools/{school.school_id} after resolving email delivery.",
+                status_code=503,
+            )
+        if not _mark_admin_credentials_delivered(db, credentials):
+            raise AppError(
+                f"School {school.school_id} was updated, but administrator "
+                "credentials could not be finalized. Retry PATCH "
+                f"/schools/{school.school_id}.",
+                status_code=503,
+            )
     return school
 
 
-def delete_school(db: Session, school: School) -> None:
+def update_school_status(
+    db: Session,
+    school: School,
+    status: str,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+) -> School:
+    """Update school status and record the transition in audit log."""
+    previous = school.status
+    school.status = status
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.status_changed",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"from": previous, "to": status},
+    )
+    db.commit()
+    db.refresh(school)
+    return school
+
+
+def delete_school(
+    db: Session,
+    school: School,
+    actor_user_id: int | None = None,
+    actor_role: str | None = None,
+) -> None:
     # Removing a school must take its whole people tree offline: staff (and the
     # teacher/pilot/login records synced from them), students, teachers and
     # parents, plus every login account that belongs to the school (admin,
@@ -157,6 +494,14 @@ def delete_school(db: Session, school: School) -> None:
     people_repo.deactivate_school_teachers(db, school.school_id)
     people_repo.deactivate_school_parents(db, school.school_id)
     people_repo.deactivate_school_users(db, school.school_id)
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.deleted",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={"name": school.name},
+    )
     db.commit()
     send_school_removed_email(school.name, school_recipients(school), db=db)
 

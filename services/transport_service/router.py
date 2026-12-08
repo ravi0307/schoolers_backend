@@ -4,7 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.dependencies import require_role, require_school_scope, CurrentUser
+from common.dependencies import require_feature, require_role, require_school_scope, CurrentUser
 from common.enums import TripDirection, TripStatus
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import RouteStop, Student, Trip, TripStudent
@@ -41,7 +41,7 @@ def list_vehicles(
 def create_vehicle(
     payload: VehicleCreate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.create_vehicle(db, school_id, payload.model_dump())
@@ -53,7 +53,7 @@ def update_vehicle(
     vehicle_id: int,
     payload: VehicleUpdate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     vehicle = repo.get_vehicle(db, school_id, vehicle_id)
@@ -88,7 +88,7 @@ def list_pilots(
 def create_pilot(
     payload: PilotCreate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.create_pilot(school_id=school_id, db=db, data=payload.model_dump())
@@ -100,7 +100,7 @@ def update_pilot(
     pilot_id: int,
     payload: PilotUpdate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     pilot = repo.get_pilot(db, school_id, pilot_id)
@@ -142,7 +142,7 @@ def list_routes(
 def create_route(
     payload: RouteCreate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.create_route(db, school_id, payload.model_dump())
@@ -153,7 +153,7 @@ def update_route(
     route_id: int,
     payload: RouteUpdate,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     route = repo.get_route(db, school_id, route_id)
@@ -166,7 +166,7 @@ def update_route(
 def delete_route(
     route_id: int,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("route_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     route = repo.get_route(db, school_id, route_id)

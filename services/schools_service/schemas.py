@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -5,6 +6,10 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 class SchoolBase(BaseModel):
     name: str
+    code: str | None = Field(default=None, max_length=20, pattern=r"^[A-Za-z0-9_-]{2,20}$")
+    school_type: str | None = Field(default=None, max_length=40)
+    category: str | None = Field(default=None, max_length=40)
+    established_year: int | None = Field(default=None, ge=1800, le=2100)
     address: str
     pincode: str
     city: str
@@ -26,11 +31,28 @@ class SchoolBase(BaseModel):
 
 
 class SchoolCreate(SchoolBase):
-    pass
+    """Onboarding payload.
+
+    Feature flags are accepted here so a school can be created and configured
+    in one request; they are ordinary columns on ``schools`` and default off.
+    The logo is applied after creation (its upload endpoint needs a school id).
+    """
+
+    route_enabled: bool = False
+    website_enabled: bool = False
+    library_enabled: bool = False
+    fees_enabled: bool = False
+    salary_enabled: bool = False
+    examinations_enabled: bool = False
+    status: Literal["Active", "Inactive"] = "Active"
 
 
 class SchoolUpdate(BaseModel):
     name: str | None = None
+    code: str | None = Field(default=None, max_length=20, pattern=r"^[A-Za-z0-9_-]{2,20}$")
+    school_type: str | None = Field(default=None, max_length=40)
+    category: str | None = Field(default=None, max_length=40)
+    established_year: int | None = Field(default=None, ge=1800, le=2100)
     address: str | None = None
     pincode: str | None = None
     city: str | None = None
@@ -86,12 +108,15 @@ class SchoolFeatures(BaseModel):
 
 
 class SchoolStatusUpdate(BaseModel):
-    status: str  # 'Active' | 'Inactive'
+    # Validated: the column is varchar(10) and only these two labels have
+    # meaning. Arbitrary strings used to reach the database and could 500.
+    status: Literal["Active", "Inactive"]
 
 
 class SchoolRead(SchoolBase):
     school_id: int
     status: str
+    created_at: datetime | None = None
     marking_system: str = "marks"
     examinations_enabled: bool = False
     route_enabled: bool
@@ -102,17 +127,6 @@ class SchoolRead(SchoolBase):
 
     class Config:
         from_attributes = True
-
-
-class SchoolWithCredentials(SchoolRead):
-    """SchoolRead plus the freshly-issued admin login credentials.
-
-    Returned only when a school admin account is provisioned/rotated by the
-    create/update endpoints; every other school endpoint stays on SchoolRead.
-    """
-
-    admin_username: str | None = None
-    admin_password: str | None = None
 
 
 class SchoolStats(BaseModel):
@@ -132,3 +146,14 @@ class MarkingSystemUpdate(BaseModel):
 
     marking_system: Literal["marks", "grades"]
     confirm: bool = False
+
+
+class SchoolAuditRead(BaseModel):
+    """One recorded school-management operation, for the Activity drawer."""
+
+    audit_id: int
+    action: str
+    actor_username: str | None = None
+    actor_role: str | None = None
+    details: dict | None = None
+    created_at: datetime | None = None

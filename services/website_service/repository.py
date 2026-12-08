@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from common.models import WebsiteBuilderSite, WebsiteQuery
+from common.models import WebsiteBuilderSite, WebsiteQuery, School
 from common.models import WebsiteVersion
 
 
@@ -41,6 +41,12 @@ def publish_site(db: Session, school_id: int) -> WebsiteBuilderSite | None:
 def get_published_site(db: Session, school_id: int) -> WebsiteBuilderSite | None:
     site = get_site(db, school_id)
     return site if site and site.published is not None else None
+
+
+def is_website_enabled(db: Session, school_id: int) -> bool | None:
+    """Return the feature state, or None when the school does not exist."""
+    school = db.query(School).filter(School.school_id == school_id).first()
+    return school.website_enabled if school else None
 
 
 def record_version(db: Session, school_id: int, content: dict) -> WebsiteVersion:

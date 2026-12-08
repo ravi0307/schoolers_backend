@@ -222,7 +222,7 @@ class BackendContractTests(unittest.TestCase):
         self.assertIn('@router.put("/builder/draft", response_model=WebsiteBuilderState)', router)
         self.assertIn('@router.post("/builder/publish", response_model=PublishedWebsite)', router)
         self.assertIn('@router.get("/{school_id}"', router)
-        self.assertIn("scoped_school_id: int = Depends(require_school_scope)", router)
+        self.assertIn('scoped_school_id: int = Depends(require_feature("website_enabled"))', router)
         self.assertIn("published: dict[str, Any] | None = None", schema)
         self.assertIn('@router.get("/queries", response_model=list[WebsiteQueryRead])', router)
         self.assertIn('@public_router.post("/{school_id}/queries"', router)
