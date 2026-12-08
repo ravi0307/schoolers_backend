@@ -1,19 +1,41 @@
+from pathlib import Path
+
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from common.authz import is_master_like
+from common.authz import SUBMASTER_ROLE, is_master_like
+from common.exceptions import AppError
 from common.models import (
     Parent,
     School,
     Staff,
     SupportTicket,
+    SupportTicketEvent,
     SupportTicketMessage,
     User,
 )
+from common.storage import resolve_document_path
 
-# Statuses the master admin may set. "Open" is the state a ticket is born in,
-# so it is listed here only to reject a no-op PATCH that tries to reopen.
+# Statuses a master-like account may set. "Open" is the state a ticket is born
+# in, so it is listed here only to reject a no-op PATCH that tries to reopen.
 STATUSES = ("Open", "In progress", "Assigned", "Completed", "Cancelled")
+
+# Allowed status moves. A reply never changes status; a status change is a
+# deliberate transition. Completed/Cancelled may be reopened, but they do not
+# move straight between each other — that would hide the reopen step from the
+# activity trail.
+ALLOWED_TRANSITIONS = {
+    "Open": {"In progress", "Assigned", "Completed", "Cancelled"},
+    "In progress": {"Open", "Assigned", "Completed", "Cancelled"},
+    "Assigned": {"Open", "In progress", "Completed", "Cancelled"},
+    "Completed": {"Open", "In progress"},
+    "Cancelled": {"Open", "In progress"},
+}
+
+# Stored attachment URLs point at the shared school-document store, which is
+# readable by URL. Support re-points them at its own authenticated route so a
+# ticket's files are only reachable by someone who can see the ticket.
+_UPLOAD_MARKER = "/uploads/"
 
 
 def author_name(db: Session, user) -> str:
@@ -36,9 +58,43 @@ def author_name(db: Session, user) -> str:
     return row.username
 
 
-def can_view(current_user, ticket: SupportTicket) -> bool:
-    """Master and Sub-Master see every ticket; an admin only their school's."""
-    return is_master_like(current_user.role) or ticket.school_id == current_user.school_id
+def can_view(current_user, ticket: SupportTicket, db: Session | None = None) -> bool:
+    """Who may read one ticket.
+
+    A Master sees every ticket. A Sub-Master only sees tickets for schools they
+    created (matching the schools and notifications services), so a guessed id
+    cannot cross their scope. A school admin only sees their own school.
+    """
+    if current_user.role == SUBMASTER_ROLE:
+        if db is None:
+            return False
+        return (
+            db.query(School.school_id)
+            .filter(
+                School.school_id == ticket.school_id,
+                School.created_by_user_id == current_user.user_id,
+            )
+            .first()
+            is not None
+        )
+    if is_master_like(current_user.role):
+        return True
+    return ticket.school_id == current_user.school_id
+
+
+def attachment_url(ticket_id: int, url: str) -> str:
+    """Re-point a stored school-upload URL at the ticket's authenticated route.
+
+    Stored attachments are ``/api/v1/schools/<id>/uploads/<filename>``; that
+    route is readable by anyone holding the URL. The support API instead hands
+    out ``/api/v1/support/tickets/<ticket>/attachments/<filename>``, which
+    checks the caller can see the ticket and that the file is actually on it.
+    Non-upload URLs are left untouched.
+    """
+    if not url or _UPLOAD_MARKER not in url:
+        return url
+    filename = url.rsplit("/", 1)[-1]
+    return f"/api/v1/support/tickets/{ticket_id}/attachments/{filename}"
 
 
 def _message_dict(message: SupportTicketMessage) -> dict:
@@ -48,9 +104,30 @@ def _message_dict(message: SupportTicketMessage) -> dict:
         "author_role": message.author_role,
         "author_name": message.author_name,
         "body": message.body,
-        "attachments": list(message.attachments or []),
+        "attachments": [attachment_url(message.ticket_id, url) for url in (message.attachments or [])],
         "created_at": message.created_at,
     }
+
+
+def _record_event(
+    db: Session,
+    ticket: SupportTicket,
+    current_user,
+    action: str,
+    details: dict | None = None,
+) -> SupportTicketEvent:
+    """Append one activity row. Caller owns the commit."""
+    event = SupportTicketEvent(
+        ticket_id=ticket.ticket_id,
+        actor_user_id=getattr(current_user, "user_id", None),
+        actor_role=getattr(current_user, "role", None),
+        actor_name=author_name(db, current_user) if current_user is not None else None,
+        action=action,
+        details=details or {},
+    )
+    db.add(event)
+    db.flush()
+    return event
 
 
 def _summary_dict(ticket: SupportTicket, school_name: str | None, message_count: int) -> dict:
@@ -93,6 +170,14 @@ def create_ticket(db: Session, current_user, data: dict) -> SupportTicket:
             attachments=list(data.get("attachments") or []),
         )
     )
+    db.flush()
+    _record_event(
+        db,
+        ticket,
+        current_user,
+        "ticket.created",
+        {"subject": ticket.subject},
+    )
     db.commit()
     db.refresh(ticket)
     return ticket
@@ -103,8 +188,13 @@ def list_tickets(
     status: str | None = None,
     school_id: int | None = None,
     category: str | None = None,
+    owner_user_id: int | None = None,
 ) -> list[dict]:
-    """Newest-first tickets, optionally narrowed by status, school, or category."""
+    """Newest-first tickets, optionally narrowed by status, school, or category.
+
+    ``owner_user_id`` scopes the queue to schools one Sub-Master created; it is
+    never derived from a request field, only from the authenticated session.
+    """
     count_sq = (
         db.query(func.count(SupportTicketMessage.message_id))
         .filter(SupportTicketMessage.ticket_id == SupportTicket.ticket_id)
@@ -121,6 +211,8 @@ def list_tickets(
         q = q.filter(SupportTicket.school_id == school_id)
     if category:
         q = q.filter(SupportTicket.category == category)
+    if owner_user_id is not None:
+        q = q.filter(School.created_by_user_id == owner_user_id)
     rows = q.order_by(SupportTicket.created_at.desc(), SupportTicket.ticket_id.desc()).all()
     return [_summary_dict(ticket, name, count) for ticket, name, count in rows]
 
@@ -154,24 +246,118 @@ def ticket_detail(db: Session, ticket: SupportTicket) -> dict:
 
 
 def add_message(db: Session, ticket: SupportTicket, current_user, data: dict) -> dict:
+    attachments = list(data.get("attachments") or [])
     message = SupportTicketMessage(
         ticket_id=ticket.ticket_id,
         author_user_id=current_user.user_id,
         author_role=current_user.role,
         author_name=author_name(db, current_user),
         body=data["body"],
-        attachments=list(data.get("attachments") or []),
+        attachments=attachments,
     )
     db.add(message)
     # A reply is conversation only: the status is moved deliberately by the
     # master via PATCH, so replying never silently changes the ticket's state.
+    db.flush()
+    _record_event(
+        db,
+        ticket,
+        current_user,
+        "message.added",
+        {"message_id": message.message_id},
+    )
+    if attachments:
+        _record_event(
+            db,
+            ticket,
+            current_user,
+            "attachment.added",
+            {"files": [url.rsplit("/", 1)[-1] for url in attachments]},
+        )
     db.commit()
     db.refresh(message)
     return _message_dict(message)
 
 
-def set_status(db: Session, ticket: SupportTicket, status: str) -> SupportTicket:
+def set_status(
+    db: Session,
+    ticket: SupportTicket,
+    status: str,
+    current_user=None,
+    note: str | None = None,
+) -> SupportTicket:
+    """Move a ticket through an allowed transition and record the activity."""
+    if status not in STATUSES:
+        raise ValueError(f"Unknown ticket status: {status}")
+    previous = ticket.status
+    if status == previous:
+        # A no-op is idempotent: return the ticket unchanged, no event.
+        return ticket
+    if status not in ALLOWED_TRANSITIONS.get(previous, set()):
+        raise AppError(
+            f"Cannot move a ticket from {previous} to {status}",
+            status_code=400,
+        )
     ticket.status = status
+    details = {"from": previous, "to": status}
+    if note:
+        details["note"] = note
+    _record_event(db, ticket, current_user, "status.changed", details)
     db.commit()
     db.refresh(ticket)
     return ticket
+
+
+def list_events(db: Session, ticket_id: int) -> list[dict]:
+    """Oldest-first activity trail for one ticket."""
+    rows = (
+        db.query(SupportTicketEvent)
+        .filter(SupportTicketEvent.ticket_id == ticket_id)
+        .order_by(SupportTicketEvent.created_at, SupportTicketEvent.event_id)
+        .all()
+    )
+    return [
+        {
+            "event_id": event.event_id,
+            "actor_user_id": event.actor_user_id,
+            "actor_role": event.actor_role,
+            "actor_name": event.actor_name,
+            "action": event.action,
+            "details": event.details or {},
+            "created_at": event.created_at,
+        }
+        for event in rows
+    ]
+
+
+def attachment_path(
+    db: Session, ticket: SupportTicket, filename: str
+) -> Path | None:
+    """Resolve an attachment only if it is actually referenced by this ticket.
+
+    The filename is checked against every message on the ticket, so a caller
+    cannot reuse the endpoint to read an arbitrary file from the same school.
+    """
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        return None
+    referenced = False
+    for message in db.query(SupportTicketMessage).filter(
+        SupportTicketMessage.ticket_id == ticket.ticket_id
+    ):
+        for url in message.attachments or []:
+            if isinstance(url, str) and url.rsplit("/", 1)[-1] == filename:
+                referenced = True
+                break
+        if referenced:
+            break
+    if not referenced:
+        return None
+    school = db.query(School).filter(School.school_id == ticket.school_id).first()
+    try:
+        return resolve_document_path(
+            filename,
+            ticket.school_id,
+            school.name if school else None,
+        )
+    except FileNotFoundError:
+        return None

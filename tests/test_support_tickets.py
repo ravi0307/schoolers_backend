@@ -12,21 +12,25 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from common.dependencies import CurrentUser
+from common.exceptions import AppError
 from common.models import Base, School, Staff, SupportTicket, SupportTicketMessage, User
 import services.support_service.repository as repo
 
 TABLES = [
     "schools", "users", "staff", "support_tickets", "support_ticket_messages",
+    "support_ticket_events",
 ]
 
 
 def seed(db: Session):
     db.add_all(
         [
+            # School 1 is owned by the Sub-Master (user 201); school 2 is
+            # platform-owned, so a Sub-Master must not see it.
             School(
                 school_id=1, name="Green Valley", address="1 Road", pincode="560001",
                 city="Bengaluru", state="KA", primary_contact="9000000001",
-                primary_email="gv@example.com",
+                primary_email="gv@example.com", created_by_user_id=201,
             ),
             School(
                 school_id=2, name="Blue Ridge", address="2 Road", pincode="560002",
@@ -40,6 +44,10 @@ def seed(db: Session):
             User(user_id=102, school_id=2, role="admin", username="admin2",
                  password_hash="x", linked_person_id=12),
             User(user_id=1, school_id=None, role="master", username="master",
+                 password_hash="x"),
+            User(user_id=201, school_id=None, role="submaster", username="sub1",
+                 password_hash="x"),
+            User(user_id=202, school_id=None, role="submaster", username="sub2",
                  password_hash="x"),
         ]
     )
@@ -65,16 +73,30 @@ class SupportTicketTests(unittest.TestCase):
         self.admin1 = CurrentUser(user_id=101, role="admin", school_id=1, linked_person_id=11)
         self.admin2 = CurrentUser(user_id=102, role="admin", school_id=2, linked_person_id=12)
         self.master = CurrentUser(user_id=1, role="master", school_id=None)
+        self.submaster = CurrentUser(user_id=201, role="submaster", school_id=None)
+        self.other_submaster = CurrentUser(user_id=202, role="submaster", school_id=None)
 
     def tearDown(self):
         self.db.rollback()
         self.db.close()
 
-    def open_ticket(self, user=None, subject="Portal is slow", body="It hangs on login."):
+    def open_ticket(
+        self,
+        user=None,
+        subject="Portal is slow",
+        body="It hangs on login.",
+        attachments=None,
+    ):
         return repo.create_ticket(
             self.db,
             user or self.admin1,
-            {"subject": subject, "body": body, "attachments": ["/api/v1/schools/uploads/a.pdf"]},
+            {
+                "subject": subject,
+                "body": body,
+                "attachments": attachments
+                if attachments is not None
+                else ["/api/v1/schools/uploads/a.pdf"],
+            },
         )
 
     def test_opening_a_ticket_records_the_first_message(self):
@@ -144,6 +166,91 @@ class SupportTicketTests(unittest.TestCase):
 
     def test_a_missing_ticket_is_none(self):
         self.assertIsNone(repo.get_ticket(self.db, 4242))
+
+    # ---- Sub-Master scoping -------------------------------------------------
+
+    def test_submaster_lists_only_schools_they_created(self):
+        self.open_ticket(self.admin1, subject="Mine")
+        self.open_ticket(self.admin2, subject="Theirs")
+
+        scoped = repo.list_tickets(self.db, owner_user_id=self.submaster.user_id)
+        self.assertEqual([t["subject"] for t in scoped], ["Mine"])
+
+        # A different Sub-Master owns nothing here.
+        other = repo.list_tickets(self.db, owner_user_id=self.other_submaster.user_id)
+        self.assertEqual(other, [])
+
+    def test_submaster_can_only_view_tickets_in_owned_schools(self):
+        mine = self.open_ticket(self.admin1)
+        theirs = self.open_ticket(self.admin2)
+
+        self.assertTrue(repo.can_view(self.submaster, mine, self.db))
+        self.assertFalse(repo.can_view(self.submaster, theirs, self.db))
+        # Without a session, a Sub-Master is denied rather than over-exposed.
+        self.assertFalse(repo.can_view(self.submaster, mine))
+
+    # ---- Status transitions -------------------------------------------------
+
+    def test_status_transitions_are_validated(self):
+        ticket = self.open_ticket()
+        repo.set_status(self.db, ticket, "Completed", current_user=self.master)
+        self.assertEqual(repo.get_ticket(self.db, ticket.ticket_id).status, "Completed")
+
+        # Completed cannot jump straight to Cancelled; it must reopen first.
+        with self.assertRaises(AppError):
+            repo.set_status(self.db, ticket, "Cancelled", current_user=self.master)
+
+    def test_same_status_is_an_idempotent_no_op(self):
+        ticket = self.open_ticket()
+        before = len(repo.list_events(self.db, ticket.ticket_id))
+        repo.set_status(self.db, ticket, "Open", current_user=self.master)
+        self.assertEqual(len(repo.list_events(self.db, ticket.ticket_id)), before)
+
+    # ---- Activity trail -----------------------------------------------------
+
+    def test_activity_trail_records_created_reply_and_status(self):
+        ticket = self.open_ticket()
+        repo.add_message(
+            self.db,
+            ticket,
+            self.master,
+            {"body": "Looking into it", "attachments": ["/api/v1/schools/1/uploads/doc_1.pdf"]},
+        )
+        repo.set_status(
+            self.db, ticket, "In progress", current_user=self.master, note="Triage"
+        )
+
+        events = repo.list_events(self.db, ticket.ticket_id)
+        self.assertEqual(
+            [e["action"] for e in events],
+            ["ticket.created", "message.added", "attachment.added", "status.changed"],
+        )
+        status_event = events[-1]
+        self.assertEqual(status_event["details"]["from"], "Open")
+        self.assertEqual(status_event["details"]["to"], "In progress")
+        self.assertEqual(status_event["details"]["note"], "Triage")
+        self.assertEqual(status_event["actor_role"], "master")
+
+    def test_attachment_url_is_repointed_at_the_authenticated_route(self):
+        ticket = self.open_ticket(
+            attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
+        )
+        detail = repo.ticket_detail(self.db, ticket)
+        self.assertEqual(
+            detail["messages"][0]["attachments"],
+            [f"/api/v1/support/tickets/{ticket.ticket_id}/attachments/doc_1.pdf"],
+        )
+
+    def test_attachment_path_requires_a_referenced_file(self):
+        ticket = self.open_ticket(
+            attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
+        )
+        # A file that no message references is refused before touching disk.
+        self.assertIsNone(repo.attachment_path(self.db, ticket, "other.pdf"))
+        # A referenced file that is missing on disk is also not served.
+        self.assertIsNone(repo.attachment_path(self.db, ticket, "doc_1.pdf"))
+        # Path traversal is refused.
+        self.assertIsNone(repo.attachment_path(self.db, ticket, "../doc_1.pdf"))
 
 
 if __name__ == "__main__":

@@ -56,9 +56,18 @@ class SupportMessageCreate(BaseModel):
 
 
 class SupportStatusUpdate(BaseModel):
-    """The only field the master admin changes on a ticket."""
+    """A deliberate status move, with an optional note for the activity trail."""
 
     status: TicketStatus
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
 
 
 class SupportMessageRead(BaseModel):
@@ -93,3 +102,18 @@ class SupportTicketRead(BaseModel):
 
 class SupportTicketDetail(SupportTicketRead):
     messages: list[SupportMessageRead]
+
+
+class SupportTicketEventRead(BaseModel):
+    """One activity row: what happened, who did it, and when."""
+
+    event_id: int
+    actor_user_id: int | None
+    actor_role: str | None
+    actor_name: str | None
+    action: str
+    details: dict
+    created_at: datetime | None
+
+    class Config:
+        from_attributes = True

@@ -423,7 +423,7 @@ class SubMasterAuthorizationTests(unittest.TestCase):
 
     # -- 4. operational parity --------------------------------------------
 
-    def test_support_inbox_is_scoped_like_master(self):
+    def test_support_inbox_is_scoped_to_schools_the_submaster_created(self):
         import services.support_service.repository as support_repo
         support_repo.create_ticket(
             self.db, CurrentUser(user_id=101, role="admin", school_id=1,
@@ -433,23 +433,31 @@ class SubMasterAuthorizationTests(unittest.TestCase):
             self.db, CurrentUser(user_id=102, role="admin", school_id=2,
                                  linked_person_id=12),
             {"subject": "Fee error", "body": "Wrong total.", "attachments": []})
+        # School 3 is the one this Sub-Master created (user_id=2).
+        support_repo.create_ticket(
+            self.db, CurrentUser(user_id=103, role="admin", school_id=3,
+                                 linked_person_id=13),
+            {"subject": "Timetable clash", "body": "Two classes overlap.",
+             "attachments": []})
 
         sub = self.client.get("/support/tickets", headers=self.sub_headers)
         self.assertEqual(sub.status_code, 200)
-        self.assertEqual(len(sub.json()), 2)  # every school, like master
+        self.assertEqual(len(sub.json()), 1)  # only the school they created
+        self.assertEqual(sub.json()[0]["school_id"], 3)
 
         admin = self.client.get("/support/tickets", headers=self.admin1_headers)
         self.assertEqual(admin.status_code, 200)
         self.assertEqual(len(admin.json()), 1)  # own school only, unchanged
 
         master = self.client.get("/support/tickets", headers=self.master_headers)
-        self.assertEqual(len(master.json()), 2)
+        self.assertEqual(len(master.json()), 3)
 
     def test_support_reply_records_submaster_author_and_passes_the_check(self):
         import services.support_service.repository as support_repo
+        # A ticket in the school this Sub-Master created — in scope for them.
         ticket = support_repo.create_ticket(
-            self.db, CurrentUser(user_id=101, role="admin", school_id=1,
-                                 linked_person_id=11),
+            self.db, CurrentUser(user_id=103, role="admin", school_id=3,
+                                 linked_person_id=13),
             {"subject": "Printer offline", "body": "Queue stuck.", "attachments": []})
 
         response = self.client.post(
@@ -468,9 +476,20 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         self.assertEqual(status.status_code, 200)
         self.assertEqual(status.json()["status"], "In progress")
 
-        # An admin still cannot set status (unchanged).
+        # A ticket outside the schools they created is invisible, not editable.
+        other = support_repo.create_ticket(
+            self.db, CurrentUser(user_id=101, role="admin", school_id=1,
+                                 linked_person_id=11),
+            {"subject": "Other school", "body": "Out of scope.", "attachments": []})
+        hidden = self.client.post(
+            f"/support/tickets/{other.ticket_id}/messages",
+            headers=self.sub_headers,
+            json={"body": "Should not land.", "attachments": []})
+        self.assertEqual(hidden.status_code, 404)
+
+        # An admin can see their own school's ticket but still cannot set status.
         admin_status = self.client.patch(
-            f"/support/tickets/{ticket.ticket_id}/status",
+            f"/support/tickets/{other.ticket_id}/status",
             headers=self.admin1_headers, json={"status": "Completed"})
         self.assertEqual(admin_status.status_code, 403)
 
