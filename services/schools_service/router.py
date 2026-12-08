@@ -5,8 +5,14 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.authz import SUBMASTER_ROLE
 from common.authz import is_school_admin
-from common.dependencies import require_role, require_examinations_enabled, CurrentUser
+from common.dependencies import (
+    require_role,
+    require_examinations_enabled,
+    get_optional_current_user,
+    CurrentUser,
+)
 from common.exceptions import NotFoundError, ForbiddenError, AppError
+from common.support_access import can_view_support_ticket
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
     CATEGORY_DOCUMENTS,
@@ -136,14 +142,26 @@ async def upload_student_document(
 
 
 @router.get("/{school_id}/uploads/{filename}")
-def serve_school_upload(school_id: int, filename: str, db: Session = Depends(get_db)):
+def serve_school_upload(
+    school_id: int,
+    filename: str,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser | None = Depends(get_optional_current_user),
+):
     """Serve any file uploaded for one school.
 
     The legacy /uploads/{filename} route resolves the school from the logo_url
     column, which only works for logos. Documents are not referenced there,
     so their URLs carry the school id and are resolved directly.
+
+    The route stays public for ordinary school files (logos must render in
+    <img> tags without a token). But when a support ticket references the
+    file, it is served only to callers who could read that ticket — the same
+    scope rule the support API applies, enforced here too so a shared URL
+    cannot leak a ticket's attachment to whoever guesses it.
     """
     school = _get_or_404(db, school_id)
+    _guard_support_referenced_file(db, current_user, filename, school.school_id)
     for category in (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS):
         try:
             path = resolve_upload_path(
@@ -156,6 +174,44 @@ def serve_school_upload(school_id: int, filename: str, db: Session = Depends(get
             continue
         return FileResponse(path, media_type=media_type_for_filename(filename))
     raise NotFoundError("File not found")
+
+
+def _guard_support_referenced_file(
+    db: Session,
+    current_user: CurrentUser | None,
+    filename: str,
+    school_id: int,
+) -> None:
+    """Require ticket-level access when a support ticket references a file.
+
+    Looks for ticket messages whose attachments contain this filename. If any
+    exist and the caller cannot see at least one of those tickets, the file is
+    not served: anonymous callers get a 401, out-of-scope callers a 404 (same
+    shape the support API uses to avoid confirming a file's existence).
+    """
+    from common.models import SupportTicket, SupportTicketMessage
+
+    messages = (
+        db.query(SupportTicketMessage, SupportTicket)
+        .join(SupportTicket, SupportTicket.ticket_id == SupportTicketMessage.ticket_id)
+        .filter(SupportTicketMessage.attachments.isnot(None))
+        .filter(SupportTicket.school_id == school_id)
+        .all()
+    )
+    referencing = [
+        ticket
+        for message, ticket in messages
+        if any(
+            isinstance(url, str) and url.rsplit("/", 1)[-1] == filename
+            for url in message.attachments
+        )
+    ]
+    if not referencing:
+        return
+    if current_user is None:
+        raise ForbiddenError("Authentication required to read this attachment")
+    if not any(can_view_support_ticket(current_user, t, db) for t in referencing):
+        raise NotFoundError("File not found")
 
 
 @router.get("/uploads/{filename}")

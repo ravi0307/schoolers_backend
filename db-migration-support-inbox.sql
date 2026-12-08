@@ -36,19 +36,33 @@ CREATE INDEX IF NOT EXISTS idx_support_ticket_events_ticket_created
     ON schoolers.support_ticket_events (ticket_id, created_at);
 
 -- ---- Backfill: ticket.created ---------------------------------------------
+--
+-- The actor's role is snapshotted from the ticket's opening message rather
+-- than the user's CURRENT role: a school-admin account promoted to Sub-Master
+-- (or deactivated) after opening a ticket must still appear as the role they
+-- had when they wrote it. The opening message is the only historical record
+-- of that. Falls back to the user's current role only if a ticket somehow has
+-- no messages.
 
 INSERT INTO schoolers.support_ticket_events
     (ticket_id, actor_user_id, actor_role, actor_name, action, details, created_at)
 SELECT
     t.ticket_id,
     t.created_by,
-    u.role,
+    COALESCE(opening.author_role, u.role),
     t.created_by_name,
     'ticket.created',
     json_build_object('subject', t.subject),
     t.created_at
 FROM schoolers.support_tickets t
 LEFT JOIN schoolers.users u ON u.user_id = t.created_by
+LEFT JOIN LATERAL (
+    SELECT m.author_role
+    FROM schoolers.support_ticket_messages m
+    WHERE m.ticket_id = t.ticket_id
+    ORDER BY m.created_at, m.message_id
+    LIMIT 1
+) opening ON TRUE
 WHERE NOT EXISTS (
     SELECT 1
     FROM schoolers.support_ticket_events e
@@ -57,6 +71,12 @@ WHERE NOT EXISTS (
 );
 
 -- ---- Backfill: message.added ----------------------------------------------
+--
+-- Each ticket's FIRST message is its description, recorded at creation time —
+-- live ticket creation never emits message.added for it (only ticket.created,
+-- and attachment.added when files came along). The backfill mirrors that: it
+-- replays replies only, so a fresh ticket does not end up with both a
+-- "created" and a "replied" entry describing the same text.
 
 INSERT INTO schoolers.support_ticket_events
     (ticket_id, actor_user_id, actor_role, actor_name, action, details, created_at)
@@ -69,7 +89,13 @@ SELECT
     json_build_object('message_id', m.message_id),
     m.created_at
 FROM schoolers.support_ticket_messages m
-WHERE NOT EXISTS (
+WHERE m.message_id NOT IN (
+    -- The opening (description) message of every ticket, oldest first.
+    SELECT DISTINCT ON (ticket_id) message_id
+    FROM schoolers.support_ticket_messages
+    ORDER BY ticket_id, created_at, message_id
+)
+  AND NOT EXISTS (
     SELECT 1
     FROM schoolers.support_ticket_events e
     WHERE e.ticket_id = m.ticket_id

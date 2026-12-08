@@ -320,8 +320,25 @@ def resolve_upload_path(
 def resolve_document_path(filename: str, school_id: int, school_name: str | None = None) -> Path:
     """Find a school's document across directories left by school renames.
 
-    This read-only lookup is constrained to the school's numeric directory
-    prefix and its ``documents`` category. It intentionally avoids
+    Thin wrapper over :func:`resolve_scoped_upload_path` constrained to the
+    ``documents`` category, kept for the callers that only ever store documents.
+    """
+    return resolve_scoped_upload_path(
+        filename, school_id, school_name, categories=(CATEGORY_DOCUMENTS,)
+    )
+
+
+def resolve_scoped_upload_path(
+    filename: str,
+    school_id: int,
+    school_name: str | None = None,
+    categories: tuple[str, ...] = (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS),
+) -> Path:
+    """Find a school-scoped upload across categories and renamed directories.
+
+    This read-only lookup is constrained to directories whose name starts with
+    the school's numeric id, so a renamed school's files stay reachable without
+    opening another school's storage. It intentionally avoids
     ``get_category_dir`` because that helper creates missing directories.
     """
     if ".." in Path(filename).parts or "/" in filename or "\\" in filename:
@@ -348,15 +365,16 @@ def resolve_document_path(filename: str, school_id: int, school_name: str | None
         and re.fullmatch(r"[0-9]+-[a-z0-9-]+", directory.name)
     )
     for school_dir in dict.fromkeys(candidates):
-        document_dir = school_dir / CATEGORY_DOCUMENTS
-        try:
-            if not document_dir.resolve().is_relative_to(root_resolved):
+        for category in categories:
+            category_dir = school_dir / category
+            try:
+                if not category_dir.resolve().is_relative_to(root_resolved):
+                    continue
+            except OSError:
                 continue
-        except OSError:
-            continue
-        candidate = document_dir / filename
-        if candidate.is_file():
-            return candidate
+            candidate = category_dir / filename
+            if candidate.is_file():
+                return candidate
     raise FileNotFoundError(filename)
 
 

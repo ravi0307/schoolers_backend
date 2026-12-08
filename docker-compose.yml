@@ -53,6 +53,14 @@ services:
   schools_service:
     <<: *service_defaults
     build: { context: ., dockerfile: services/schools_service/Dockerfile }
+    # School uploads live on a named volume (see UPLOAD_LOCAL_PATH default).
+    # The support service mounts the same volume so it can serve a ticket's
+    # attachments without the bytes living only inside the schools container.
+    environment:
+      <<: *default_environment
+      UPLOAD_LOCAL_PATH: /srv/schools-media
+    volumes:
+      - schools_media:/srv/schools-media
 
   academics_service:
     <<: *service_defaults
@@ -124,7 +132,15 @@ services:
   support_service:
     <<: *service_defaults
     build: { context: ., dockerfile: services/support_service/Dockerfile }
+    # Shares the schools upload volume so ticket attachments stored by the
+    # schools service can be resolved and served by the support API.
+    environment:
+      <<: *default_environment
+      UPLOAD_LOCAL_PATH: /srv/schools-media
+    volumes:
+      - schools_media:/srv/schools-media
 
 volumes:
   barter_media:
   auth_media:
+  schools_media:

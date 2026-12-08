@@ -2108,23 +2108,36 @@ CREATE TABLE IF NOT EXISTS schoolers.support_ticket_events (
 CREATE INDEX IF NOT EXISTS idx_support_ticket_events_ticket_created
     ON schoolers.support_ticket_events (ticket_id, created_at);
 
+-- The actor's role is snapshotted from the ticket's opening message, not the
+-- user's current role: an account promoted or deactivated after opening a
+-- ticket must still appear as the role it had when it wrote it. Falls back to
+-- the user's current role only if a ticket has no messages.
 INSERT INTO schoolers.support_ticket_events
     (ticket_id, actor_user_id, actor_role, actor_name, action, details, created_at)
 SELECT
     t.ticket_id,
     t.created_by,
-    u.role,
+    COALESCE(opening.author_role, u.role),
     t.created_by_name,
     'ticket.created',
     json_build_object('subject', t.subject),
     t.created_at
 FROM schoolers.support_tickets t
 LEFT JOIN schoolers.users u ON u.user_id = t.created_by
+LEFT JOIN LATERAL (
+    SELECT m.author_role
+    FROM schoolers.support_ticket_messages m
+    WHERE m.ticket_id = t.ticket_id
+    ORDER BY m.created_at, m.message_id
+    LIMIT 1
+) opening ON TRUE
 WHERE NOT EXISTS (
     SELECT 1 FROM schoolers.support_ticket_events e
     WHERE e.ticket_id = t.ticket_id AND e.action = 'ticket.created'
 );
 
+-- A ticket's first message is its description, recorded live as ticket.created
+-- (never message.added), so the backfill replays replies only.
 INSERT INTO schoolers.support_ticket_events
     (ticket_id, actor_user_id, actor_role, actor_name, action, details, created_at)
 SELECT
@@ -2136,7 +2149,12 @@ SELECT
     json_build_object('message_id', m.message_id),
     m.created_at
 FROM schoolers.support_ticket_messages m
-WHERE NOT EXISTS (
+WHERE m.message_id NOT IN (
+    SELECT DISTINCT ON (ticket_id) message_id
+    FROM schoolers.support_ticket_messages
+    ORDER BY ticket_id, created_at, message_id
+)
+  AND NOT EXISTS (
     SELECT 1 FROM schoolers.support_ticket_events e
     WHERE e.ticket_id = m.ticket_id
       AND e.action = 'message.added'

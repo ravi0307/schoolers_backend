@@ -1,4 +1,6 @@
+import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -14,10 +16,12 @@ from common.models import (
     SupportTicketMessage,
     User,
 )
-from common.storage import resolve_document_path
+from common.storage import resolve_scoped_upload_path
+from common.support_access import can_view_support_ticket
 
-# Statuses a master-like account may set. "Open" is the state a ticket is born
-# in, so it is listed here only to reject a no-op PATCH that tries to reopen.
+# Statuses a master-like account may set. "Open" is included because reopening
+# is a real move: ALLOWED_TRANSITIONS governs it, and a PATCH that sets the
+# status a ticket already has is an idempotent no-op rather than an event.
 STATUSES = ("Open", "In progress", "Assigned", "Completed", "Cancelled")
 
 # Allowed status moves. A reply never changes status; a status change is a
@@ -31,12 +35,6 @@ ALLOWED_TRANSITIONS = {
     "Completed": {"Open", "In progress"},
     "Cancelled": {"Open", "In progress"},
 }
-
-# Stored attachment URLs point at the shared school-document store, which is
-# readable by URL. Support re-points them at its own authenticated route so a
-# ticket's files are only reachable by someone who can see the ticket.
-_UPLOAD_MARKER = "/uploads/"
-
 
 def author_name(db: Session, user) -> str:
     """The writer's display name, resolved from their linked person row.
@@ -61,50 +59,61 @@ def author_name(db: Session, user) -> str:
 def can_view(current_user, ticket: SupportTicket, db: Session | None = None) -> bool:
     """Who may read one ticket.
 
-    A Master sees every ticket. A Sub-Master only sees tickets for schools they
-    created (matching the schools and notifications services), so a guessed id
-    cannot cross their scope. A school admin only sees their own school.
+    Delegates to the shared rule in common.support_access so the schools
+    upload route applies exactly the same scope check when a file turns out
+    to be referenced by a ticket.
     """
-    if current_user.role == SUBMASTER_ROLE:
-        if db is None:
-            return False
-        return (
-            db.query(School.school_id)
-            .filter(
-                School.school_id == ticket.school_id,
-                School.created_by_user_id == current_user.user_id,
-            )
-            .first()
-            is not None
-        )
-    if is_master_like(current_user.role):
-        return True
-    return ticket.school_id == current_user.school_id
+    return can_view_support_ticket(current_user, ticket, db)
 
 
-def attachment_url(ticket_id: int, url: str) -> str:
+# Stored attachment URLs point at the shared school-document store, which is
+# readable by URL. Support re-points them at its own authenticated route so a
+# ticket's files are only reachable by someone who can see the ticket. Only an
+# exact server-minted path for THIS ticket's school is rewritten: external
+# links, other schools' uploads and legacy flat URLs are preserved untouched.
+_SCHOOL_UPLOAD_RE = re.compile(
+    r"^/api/v1/schools/(?P<school_id>\d+)/uploads/(?P<filename>[^/?#]+)$"
+)
+
+
+def attachment_url(ticket_id: int, url: str, school_id: int | None = None) -> str:
     """Re-point a stored school-upload URL at the ticket's authenticated route.
 
-    Stored attachments are ``/api/v1/schools/<id>/uploads/<filename>``; that
-    route is readable by anyone holding the URL. The support API instead hands
-    out ``/api/v1/support/tickets/<ticket>/attachments/<filename>``, which
-    checks the caller can see the ticket and that the file is actually on it.
-    Non-upload URLs are left untouched.
+    A referenced upload is ``/api/v1/schools/<school_id>/uploads/<filename>``;
+    that route is readable by anyone holding the URL. The support API instead
+    hands out ``/api/v1/support/tickets/<ticket>/attachments/<filename>``,
+    which checks the caller can see the ticket and that the file is actually
+    on it. Anything that is not an exact local school-upload path for this
+    ticket's school — an external URL, another school's file, or a legacy
+    flat URL — is left exactly as stored.
     """
-    if not url or _UPLOAD_MARKER not in url:
+    if not url:
         return url
-    filename = url.rsplit("/", 1)[-1]
+    parsed = urlparse(url)
+    if parsed.scheme or parsed.netloc:
+        return url  # external (absolute) URL: never ours to rewrite
+    match = _SCHOOL_UPLOAD_RE.fullmatch(parsed.path)
+    if match is None:
+        return url
+    if school_id is not None and int(match["school_id"]) != int(school_id):
+        return url  # another school's upload
+    filename = match["filename"]
+    if ".." in filename:
+        return url
     return f"/api/v1/support/tickets/{ticket_id}/attachments/{filename}"
 
 
-def _message_dict(message: SupportTicketMessage) -> dict:
+def _message_dict(message: SupportTicketMessage, school_id: int | None = None) -> dict:
     return {
         "message_id": message.message_id,
         "author_user_id": message.author_user_id,
         "author_role": message.author_role,
         "author_name": message.author_name,
         "body": message.body,
-        "attachments": [attachment_url(message.ticket_id, url) for url in (message.attachments or [])],
+        "attachments": [
+            attachment_url(message.ticket_id, url, school_id)
+            for url in (message.attachments or [])
+        ],
         "created_at": message.created_at,
     }
 
@@ -149,6 +158,7 @@ def _summary_dict(ticket: SupportTicket, school_name: str | None, message_count:
 def create_ticket(db: Session, current_user, data: dict) -> SupportTicket:
     """Open a ticket and record its description as the first message."""
     name = author_name(db, current_user)
+    attachments = list(data.get("attachments") or [])
     ticket = SupportTicket(
         school_id=current_user.school_id,
         created_by=current_user.user_id,
@@ -167,7 +177,7 @@ def create_ticket(db: Session, current_user, data: dict) -> SupportTicket:
             author_role=current_user.role,
             author_name=name,
             body=data["body"],
-            attachments=list(data.get("attachments") or []),
+            attachments=attachments,
         )
     )
     db.flush()
@@ -178,6 +188,17 @@ def create_ticket(db: Session, current_user, data: dict) -> SupportTicket:
         "ticket.created",
         {"subject": ticket.subject},
     )
+    if attachments:
+        # Files attached at open time are an activity too, same as on a reply.
+        # The description itself is not a "reply", so no message.added here —
+        # the backfill excludes first messages for the same reason.
+        _record_event(
+            db,
+            ticket,
+            current_user,
+            "attachment.added",
+            {"files": [url.rsplit("/", 1)[-1] for url in attachments]},
+        )
     db.commit()
     db.refresh(ticket)
     return ticket
@@ -212,7 +233,10 @@ def list_tickets(
     if category:
         q = q.filter(SupportTicket.category == category)
     if owner_user_id is not None:
-        q = q.filter(School.created_by_user_id == owner_user_id)
+        q = q.filter(
+            School.created_by_user_id == owner_user_id,
+            School.is_active.is_(True),
+        )
     rows = q.order_by(SupportTicket.created_at.desc(), SupportTicket.ticket_id.desc()).all()
     return [_summary_dict(ticket, name, count) for ticket, name, count in rows]
 
@@ -241,7 +265,7 @@ def ticket_detail(db: Session, ticket: SupportTicket) -> dict:
         .order_by(SupportTicketMessage.created_at, SupportTicketMessage.message_id)
         .all()
     )
-    data["messages"] = [_message_dict(m) for m in messages]
+    data["messages"] = [_message_dict(m, ticket.school_id) for m in messages]
     return data
 
 
@@ -289,9 +313,22 @@ def set_status(
     """Move a ticket through an allowed transition and record the activity."""
     if status not in STATUSES:
         raise ValueError(f"Unknown ticket status: {status}")
+    # Re-read the ticket under a row lock to prevent concurrent patches
+    # from validating against the same stale status value.
+    ticket_id = ticket.ticket_id  # preserve before local reassignment
+    ticket = (
+        db.query(SupportTicket)
+        .filter(SupportTicket.ticket_id == ticket_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if ticket is None:
+        raise NotFoundError(f"Ticket {ticket_id} not found")
     previous = ticket.status
     if status == previous:
         # A no-op is idempotent: return the ticket unchanged, no event.
+        db.refresh(ticket)
         return ticket
     if status not in ALLOWED_TRANSITIONS.get(previous, set()):
         raise AppError(
@@ -337,6 +374,7 @@ def attachment_path(
 
     The filename is checked against every message on the ticket, so a caller
     cannot reuse the endpoint to read an arbitrary file from the same school.
+    Supports all categories (documents, images, videos) and renamed school dirs.
     """
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         return None
@@ -354,7 +392,7 @@ def attachment_path(
         return None
     school = db.query(School).filter(School.school_id == ticket.school_id).first()
     try:
-        return resolve_document_path(
+        return resolve_scoped_upload_path(
             filename,
             ticket.school_id,
             school.name if school else None,

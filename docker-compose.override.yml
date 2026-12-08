@@ -58,3 +58,14 @@ services:
     <<: *host_database
   reports_service:
     <<: *host_database
+  support_service:
+    <<: *host_database
+    # Same uploads directory the schools service binds locally, so ticket
+    # attachments resolve from inside the support container.
+    volumes:
+      - /Users/ravi/Desktop/schoolers/images:/Users/ravi/Desktop/schoolers/images
+    environment:
+      DATABASE_URL: "postgresql://ravi:ravi@host.docker.internal:5432/schoolersdb?options=-csearch_path%3Dschoolers"
+      UPLOAD_LOCAL_PATH: /Users/ravi/Desktop/schoolers/images
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

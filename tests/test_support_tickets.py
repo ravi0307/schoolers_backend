@@ -209,7 +209,7 @@ class SupportTicketTests(unittest.TestCase):
     # ---- Activity trail -----------------------------------------------------
 
     def test_activity_trail_records_created_reply_and_status(self):
-        ticket = self.open_ticket()
+        ticket = self.open_ticket(attachments=[])
         repo.add_message(
             self.db,
             ticket,
