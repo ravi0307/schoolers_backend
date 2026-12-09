@@ -22,6 +22,7 @@ import warnings
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlparse
 
 from common.config import settings
 
@@ -641,3 +642,49 @@ def _validate_webm(data: bytes) -> None:
             return
         pos = payload_end
     raise invalid
+
+
+# URL pattern for local school uploads (exact path match for security).
+# Only rewrites exact server-minted paths: /api/v1/schools/{school_id}/uploads/{filename}
+_SCHOOL_UPLOAD_RE = re.compile(
+    r"^/api/v1/schools/(?P<school_id>\d+)/uploads/(?P<filename>[^/?#]+)$"
+)
+
+
+def is_school_upload_url(url: str) -> tuple[int, str] | None:
+    """Check if a URL is a local school upload path.
+
+    Returns (school_id, filename) if the URL matches the exact pattern
+    ``/api/v1/schools/<school_id>/uploads/<filename>``, otherwise None.
+
+    External URLs, other schools' paths, legacy flat paths, and malformed
+    strings all return None.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme or parsed.netloc:
+        return None  # external (absolute) URL
+    match = _SCHOOL_UPLOAD_RE.fullmatch(parsed.path)
+    if match is None:
+        return None
+    return int(match["school_id"]), match["filename"]
+
+
+def extract_upload_filename(url: str, expected_school_id: int) -> str | None:
+    """Extract filename from a school upload URL if it belongs to the expected school.
+
+    Returns the filename only if ``url`` is a local school-upload path for
+    ``expected_school_id``. Otherwise returns None (external URLs, other schools,
+    or unparseable strings do not match).
+    """
+    parsed = is_school_upload_url(url)
+    if parsed is None:
+        return None
+    school_id, filename = parsed
+    if school_id != expected_school_id:
+        return None
+    return filename

@@ -22,6 +22,7 @@ from common.storage import (
     resolve_upload_path,
     save_document,
     save_image,
+    extract_upload_filename,
 )
 import repository as repo
 from common.models import School
@@ -202,8 +203,8 @@ def _guard_support_referenced_file(
         ticket
         for message, ticket in messages
         if any(
-            isinstance(url, str) and url.rsplit("/", 1)[-1] == filename
-            for url in message.attachments
+            extract_upload_filename(url, school_id) == filename
+            for url in (message.attachments or [])
         )
     ]
     if not referencing:

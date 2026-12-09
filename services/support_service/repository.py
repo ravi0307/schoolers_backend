@@ -1,12 +1,10 @@
-import re
 from pathlib import Path
-from urllib.parse import urlparse
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from common.authz import SUBMASTER_ROLE, is_master_like
-from common.exceptions import AppError
+from common.exceptions import AppError, NotFoundError
 from common.models import (
     Parent,
     School,
@@ -16,7 +14,7 @@ from common.models import (
     SupportTicketMessage,
     User,
 )
-from common.storage import resolve_scoped_upload_path
+from common.storage import is_school_upload_url, resolve_scoped_upload_path
 from common.support_access import can_view_support_ticket
 
 # Statuses a master-like account may set. "Open" is included because reopening
@@ -71,9 +69,6 @@ def can_view(current_user, ticket: SupportTicket, db: Session | None = None) -> 
 # ticket's files are only reachable by someone who can see the ticket. Only an
 # exact server-minted path for THIS ticket's school is rewritten: external
 # links, other schools' uploads and legacy flat URLs are preserved untouched.
-_SCHOOL_UPLOAD_RE = re.compile(
-    r"^/api/v1/schools/(?P<school_id>\d+)/uploads/(?P<filename>[^/?#]+)$"
-)
 
 
 def attachment_url(ticket_id: int, url: str, school_id: int | None = None) -> str:
@@ -89,15 +84,12 @@ def attachment_url(ticket_id: int, url: str, school_id: int | None = None) -> st
     """
     if not url:
         return url
-    parsed = urlparse(url)
-    if parsed.scheme or parsed.netloc:
-        return url  # external (absolute) URL: never ours to rewrite
-    match = _SCHOOL_UPLOAD_RE.fullmatch(parsed.path)
-    if match is None:
-        return url
-    if school_id is not None and int(match["school_id"]) != int(school_id):
+    parsed = is_school_upload_url(url)
+    if parsed is None:
+        return url  # external, other, legacy, or malformed: leave unchanged
+    matched_school_id, filename = parsed
+    if school_id is not None and matched_school_id != int(school_id):
         return url  # another school's upload
-    filename = match["filename"]
     if ".." in filename:
         return url
     return f"/api/v1/support/tickets/{ticket_id}/attachments/{filename}"
@@ -300,7 +292,7 @@ def add_message(db: Session, ticket: SupportTicket, current_user, data: dict) ->
         )
     db.commit()
     db.refresh(message)
-    return _message_dict(message)
+    return _message_dict(message, ticket.school_id)
 
 
 def set_status(

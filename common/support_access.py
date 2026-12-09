@@ -10,7 +10,7 @@ and a school admin only their own school's.
 """
 from sqlalchemy.orm import Session
 
-from common.authz import SUBMASTER_ROLE, is_master_like
+from common.authz import SUBMASTER_ROLE, is_master_like, is_school_admin
 
 
 def can_view_support_ticket(current_user, ticket, db: Session | None = None) -> bool:
@@ -40,4 +40,6 @@ def can_view_support_ticket(current_user, ticket, db: Session | None = None) -> 
         )
     if is_master_like(current_user.role):
         return True
+    if not is_school_admin(current_user.role):
+        return False
     return ticket.school_id == current_user.school_id

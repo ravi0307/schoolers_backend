@@ -241,6 +241,53 @@ class SupportTicketTests(unittest.TestCase):
             [f"/api/v1/support/tickets/{ticket.ticket_id}/attachments/doc_1.pdf"],
         )
 
+    def test_unparseable_attachment_is_preserved(self):
+        # urlparse raises ValueError for "http://["; serialization must not 500.
+        ticket = self.open_ticket(attachments=["http://["])
+        detail = repo.ticket_detail(self.db, ticket)
+        self.assertEqual(detail["messages"][0]["attachments"], ["http://["])
+
+    def test_external_attachment_is_never_rewritten(self):
+        # An external URL whose basename collides with a local file stays as-is.
+        ticket = self.open_ticket(
+            attachments=["https://files.example/doc_1.pdf"]
+        )
+        detail = repo.ticket_detail(self.db, ticket)
+        self.assertEqual(
+            detail["messages"][0]["attachments"], ["https://files.example/doc_1.pdf"]
+        )
+
+    def test_reply_rewrites_only_its_own_school(self):
+        ticket = self.open_ticket(
+            attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
+        )
+        reply = repo.add_message(
+            self.db,
+            ticket,
+            self.admin1,
+            {
+                "body": "See both files.",
+                "attachments": [
+                    "/api/v1/schools/1/uploads/doc_1.pdf",
+                    "/api/v1/schools/2/uploads/doc_2.pdf",
+                ],
+            },
+        )
+        self.assertEqual(
+            reply["attachments"],
+            [
+                f"/api/v1/support/tickets/{ticket.ticket_id}/attachments/doc_1.pdf",
+                "/api/v1/schools/2/uploads/doc_2.pdf",
+            ],
+        )
+
+    def test_non_admin_same_school_cannot_view(self):
+        ticket = self.open_ticket()
+        teacher = CurrentUser(user_id=301, role="teacher", school_id=1, linked_person_id=11)
+        parent = CurrentUser(user_id=302, role="parent", school_id=1, linked_person_id=11)
+        self.assertFalse(repo.can_view(teacher, ticket))
+        self.assertFalse(repo.can_view(parent, ticket))
+
     def test_attachment_path_requires_a_referenced_file(self):
         ticket = self.open_ticket(
             attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
