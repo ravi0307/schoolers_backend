@@ -650,15 +650,61 @@ _SCHOOL_UPLOAD_RE = re.compile(
     r"^/api/v1/schools/(?P<school_id>\d+)/uploads/(?P<filename>[^/?#]+)$"
 )
 
+# School ids are small integers; reject absurdly long digit sequences before
+# int() so a stored reference cannot hit Python's integer-conversion limit.
+_MAX_SCHOOL_ID_DIGITS = 18
 
-def is_school_upload_url(url: str) -> tuple[int, str] | None:
+
+def _normalize_origin(origin: str | None) -> str:
+    """Normalize a scheme://host[:port] origin for comparison, or "" if invalid."""
+    text = str(origin or "").strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return ""
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def trusted_api_origins(request_origin: str | None = None) -> tuple[str, ...]:
+    """Origins treated as this deployment's own API for absolute upload URLs.
+
+    Combines the explicitly configured ``PUBLIC_API_ORIGINS``, the localhost
+    gateway defaults used in development, and the current request origin (the
+    gateway strips Host, so the request origin alone is not enough behind it).
+    """
+    candidates = [
+        *(settings.PUBLIC_API_ORIGINS or []),
+        f"http://localhost:{settings.GATEWAY_PORT}",
+        f"http://127.0.0.1:{settings.GATEWAY_PORT}",
+        request_origin,
+    ]
+    seen = set()
+    origins = []
+    for candidate in candidates:
+        normalized = _normalize_origin(candidate)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            origins.append(normalized)
+    return tuple(origins)
+
+
+def is_school_upload_url(
+    url: str, trusted_origins: tuple[str, ...] = ()
+) -> tuple[int, str] | None:
     """Check if a URL is a local school upload path.
 
     Returns (school_id, filename) if the URL matches the exact pattern
     ``/api/v1/schools/<school_id>/uploads/<filename>``, otherwise None.
 
-    External URLs, other schools' paths, legacy flat paths, and malformed
-    strings all return None.
+    A relative path always matches. An absolute URL matches only when its
+    origin is one of ``trusted_origins`` (the deployment's own API origin), so
+    a same-origin absolute reference is treated exactly like its relative form
+    while unrelated external origins stay unmatched. Malformed strings,
+    legacy flat paths, and out-of-range ids all return None.
     """
     if not isinstance(url, str):
         return None
@@ -667,21 +713,33 @@ def is_school_upload_url(url: str) -> tuple[int, str] | None:
     except ValueError:
         return None
     if parsed.scheme or parsed.netloc:
-        return None  # external (absolute) URL
+        if _normalize_origin(f"{parsed.scheme}://{parsed.netloc}") not in {
+            _normalize_origin(origin) for origin in trusted_origins if origin
+        }:
+            return None  # external (untrusted) URL
     match = _SCHOOL_UPLOAD_RE.fullmatch(parsed.path)
     if match is None:
         return None
-    return int(match["school_id"]), match["filename"]
+    digits = match["school_id"]
+    if len(digits) > _MAX_SCHOOL_ID_DIGITS:
+        return None
+    try:
+        school_id = int(digits)
+    except ValueError:
+        return None
+    return school_id, match["filename"]
 
 
-def extract_upload_filename(url: str, expected_school_id: int) -> str | None:
+def extract_upload_filename(
+    url: str, expected_school_id: int, trusted_origins: tuple[str, ...] = ()
+) -> str | None:
     """Extract filename from a school upload URL if it belongs to the expected school.
 
-    Returns the filename only if ``url`` is a local school-upload path for
-    ``expected_school_id``. Otherwise returns None (external URLs, other schools,
-    or unparseable strings do not match).
+    Returns the filename only if ``url`` is a same-school upload path (relative,
+    or absolute on a trusted origin). Otherwise returns None (external URLs,
+    other schools, unparseable strings, or out-of-range ids do not match).
     """
-    parsed = is_school_upload_url(url)
+    parsed = is_school_upload_url(url, trusted_origins)
     if parsed is None:
         return None
     school_id, filename = parsed

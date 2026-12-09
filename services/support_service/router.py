@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
@@ -6,7 +6,7 @@ from common.authz import SUBMASTER_ROLE, is_master_like
 from common.database import get_db
 from common.dependencies import CurrentUser, require_role
 from common.exceptions import ForbiddenError, NotFoundError
-from common.storage import media_type_for_filename
+from common.storage import media_type_for_filename, trusted_api_origins
 import repository as repo
 from schemas import (
     SupportMessageCreate,
@@ -21,9 +21,15 @@ from schemas import (
 router = APIRouter(prefix="/support", tags=["support"])
 
 
+def _trusted_origins(request: Request) -> tuple[str, ...]:
+    """The public origin(s) this service is reached on, for absolute-URL matching."""
+    return trusted_api_origins(str(request.base_url))
+
+
 @router.post("/tickets", response_model=SupportTicketDetail, status_code=201)
 def create_ticket(
     payload: SupportTicketCreate,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
@@ -37,7 +43,7 @@ def create_ticket(
     if current_user.school_id is None:
         raise ForbiddenError("This account is not linked to a school")
     ticket = repo.create_ticket(db, current_user, payload.model_dump())
-    return repo.ticket_detail(db, ticket)
+    return repo.ticket_detail(db, ticket, _trusted_origins(request))
 
 
 @router.get("/tickets", response_model=list[SupportTicketRead])
@@ -76,6 +82,7 @@ def list_tickets(
 @router.get("/tickets/{ticket_id}", response_model=SupportTicketDetail)
 def get_ticket(
     ticket_id: int,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("admin", "master")),
 ):
@@ -87,7 +94,7 @@ def get_ticket(
     ticket = repo.get_ticket(db, ticket_id)
     if ticket is None or not repo.can_view(current_user, ticket, db):
         raise NotFoundError("Ticket not found")
-    return repo.ticket_detail(db, ticket)
+    return repo.ticket_detail(db, ticket, _trusted_origins(request))
 
 
 @router.get("/tickets/{ticket_id}/events", response_model=list[SupportTicketEventRead])
@@ -107,6 +114,7 @@ def get_ticket_events(
 def download_attachment(
     ticket_id: int,
     filename: str,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("admin", "master")),
 ):
@@ -119,7 +127,9 @@ def download_attachment(
     ticket = repo.get_ticket(db, ticket_id)
     if ticket is None or not repo.can_view(current_user, ticket, db):
         raise NotFoundError("Ticket not found")
-    path = repo.attachment_path(db, ticket, filename)
+    path = repo.attachment_path(
+        db, ticket, filename, _trusted_origins(request)
+    )
     if path is None:
         raise NotFoundError("Attachment not found")
     return FileResponse(path, media_type=media_type_for_filename(filename))
@@ -133,6 +143,7 @@ def download_attachment(
 def add_message(
     ticket_id: int,
     payload: SupportMessageCreate,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("admin", "master")),
 ):
@@ -140,7 +151,9 @@ def add_message(
     ticket = repo.get_ticket(db, ticket_id)
     if ticket is None or not repo.can_view(current_user, ticket, db):
         raise NotFoundError("Ticket not found")
-    return repo.add_message(db, ticket, current_user, payload.model_dump())
+    return repo.add_message(
+        db, ticket, current_user, payload.model_dump(), _trusted_origins(request)
+    )
 
 
 @router.patch("/tickets/{ticket_id}/status", response_model=SupportTicketRead)

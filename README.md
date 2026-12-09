@@ -209,6 +209,32 @@ builds the path from the school ID and school-name slug. Skipping this step
 leaves the migrated `barter_images` rows active but their photo requests return
 `Image not found`.
 
+## School uploads and support attachments
+
+School logos, student documents and ticket attachments are stored under
+`UPLOAD_LOCAL_PATH`. Compose mounts the named `schools_media` volume at
+`/srv/schools-media` for both `schools_service` and `support_service`, so a
+ticket's attachment bytes remain readable by the service that serves them.
+`docker-compose.override.yml` binds the same target to the local host media
+directory for development. A non-Compose deployment must provide equivalent
+persistent storage (or object storage) shared by both services.
+
+When upgrading an existing deployment, copy the previous upload root into the
+`schools_media` volume at the same relative paths **before** replacing the old
+container:
+
+```sh
+docker run --rm \
+  -v schools_media:/srv/schools-media \
+  -v /old/upload/root:/old-uploads:ro \
+  alpine sh -c 'cp -a /old-uploads/. /srv/schools-media/'
+```
+
+Preserve both the scoped layout (`<school-id>-<slug>/documents|images|videos/`)
+and any legacy flat files at the root: stored URLs in the database keep pointing
+at them. Skipping this step leaves logos and ticket attachments returning
+`File not found` after the upgrade.
+
 ## Regenerating a service from the monolith
 
 `generate_services.py` is what produced `services/` from the monolith's

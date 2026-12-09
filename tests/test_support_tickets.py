@@ -13,11 +13,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from common.dependencies import CurrentUser
 from common.exceptions import AppError
-from common.models import Base, School, Staff, SupportTicket, SupportTicketMessage, User
+from common.models import Base, Media, School, Staff, SupportTicket, SupportTicketMessage, User
 import services.support_service.repository as repo
 
 TABLES = [
-    "schools", "users", "staff", "support_tickets", "support_ticket_messages",
+    "schools", "users", "staff", "media", "support_tickets", "support_ticket_messages",
     "support_ticket_events",
 ]
 
@@ -256,6 +256,39 @@ class SupportTicketTests(unittest.TestCase):
         self.assertEqual(
             detail["messages"][0]["attachments"], ["https://files.example/doc_1.pdf"]
         )
+
+    def test_same_origin_absolute_attachment_is_rewritten(self):
+        ticket = self.open_ticket(
+            attachments=["https://portal.example.com/api/v1/schools/1/uploads/doc_1.pdf"]
+        )
+        detail = repo.ticket_detail(
+            self.db, ticket, trusted_origins=("https://portal.example.com",)
+        )
+        self.assertEqual(
+            detail["messages"][0]["attachments"],
+            [f"/api/v1/support/tickets/{ticket.ticket_id}/attachments/doc_1.pdf"],
+        )
+
+    def test_oversized_school_id_is_preserved(self):
+        url = f"/api/v1/schools/{'9' * 5000}/uploads/doc_1.pdf"
+        ticket = self.open_ticket(attachments=[url])
+        detail = repo.ticket_detail(self.db, ticket)
+        self.assertEqual(detail["messages"][0]["attachments"], [url])
+
+    def test_gallery_media_cannot_be_served_through_support(self):
+        # A gallery asset shares the school's directory but is not a support
+        # attachment, even when a ticket names its file.
+        self.db.add(
+            Media(
+                media_id=900, school_id=1, title="Draft", posted_by="Asha",
+                file_url="/api/v1/media/files/doc_1.pdf", media_kind="image",
+            )
+        )
+        self.db.commit()
+        ticket = self.open_ticket(
+            attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
+        )
+        self.assertIsNone(repo.attachment_path(self.db, ticket, "doc_1.pdf"))
 
     def test_reply_rewrites_only_its_own_school(self):
         ticket = self.open_ticket(

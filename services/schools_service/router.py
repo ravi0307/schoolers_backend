@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy import Text, func
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -11,7 +12,12 @@ from common.dependencies import (
     get_optional_current_user,
     CurrentUser,
 )
-from common.exceptions import NotFoundError, ForbiddenError, AppError
+from common.exceptions import (
+    NotFoundError,
+    ForbiddenError,
+    AppError,
+    UnauthorizedError,
+)
 from common.support_access import can_view_support_ticket
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
@@ -23,6 +29,7 @@ from common.storage import (
     save_document,
     save_image,
     extract_upload_filename,
+    trusted_api_origins,
 )
 import repository as repo
 from common.models import School
@@ -146,6 +153,7 @@ async def upload_student_document(
 def serve_school_upload(
     school_id: int,
     filename: str,
+    request: Request,
     db: Session = Depends(get_db),
     current_user: CurrentUser | None = Depends(get_optional_current_user),
 ):
@@ -162,7 +170,14 @@ def serve_school_upload(
     cannot leak a ticket's attachment to whoever guesses it.
     """
     school = _get_or_404(db, school_id)
-    _guard_support_referenced_file(db, current_user, filename, school.school_id)
+    _guard_support_referenced_file(
+        db,
+        current_user,
+        filename,
+        school.school_id,
+        trusted_origins=_request_origins(request),
+        public_logo_url=school.logo_url,
+    )
     for category in (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS):
         try:
             path = resolve_upload_path(
@@ -177,40 +192,62 @@ def serve_school_upload(
     raise NotFoundError("File not found")
 
 
+def _request_origins(request: Request) -> tuple[str, ...]:
+    """The public origin(s) this upload route is reached on."""
+    return trusted_api_origins(str(request.base_url))
+
+
 def _guard_support_referenced_file(
     db: Session,
     current_user: CurrentUser | None,
     filename: str,
     school_id: int,
+    trusted_origins: tuple[str, ...] = (),
+    public_logo_url: str | None = None,
 ) -> None:
     """Require ticket-level access when a support ticket references a file.
 
-    Looks for ticket messages whose attachments contain this filename. If any
-    exist and the caller cannot see at least one of those tickets, the file is
+    Matches only references that name this school's canonical upload path
+    (relative, or absolute on a trusted origin), then confirms in Python so a
+    lookalike string cannot authorize a read. If any ticket references the
+    file and the caller cannot see at least one of those tickets, the file is
     not served: anonymous callers get a 401, out-of-scope callers a 404 (same
     shape the support API uses to avoid confirming a file's existence).
+
+    A school's current logo is public by design, so it skips the lookup.
     """
+    if public_logo_url and public_logo_url.rsplit("/", 1)[-1] == filename:
+        return
+
     from common.models import SupportTicket, SupportTicketMessage
 
-    messages = (
-        db.query(SupportTicketMessage, SupportTicket)
+    # Narrow in SQL (text match on the small attachments column) before the
+    # exact Python check, so an ordinary public file load does not pull every
+    # support message body for the school. Only two columns are selected.
+    candidates = (
+        db.query(SupportTicketMessage.ticket_id, SupportTicketMessage.attachments)
         .join(SupportTicket, SupportTicket.ticket_id == SupportTicketMessage.ticket_id)
-        .filter(SupportTicketMessage.attachments.isnot(None))
         .filter(SupportTicket.school_id == school_id)
+        .filter(func.cast(SupportTicketMessage.attachments, Text).like(f"%{filename}%"))
         .all()
     )
-    referencing = [
-        ticket
-        for message, ticket in messages
+    referencing_ids = {
+        ticket_id
+        for ticket_id, attachments in candidates
         if any(
-            extract_upload_filename(url, school_id) == filename
-            for url in (message.attachments or [])
+            extract_upload_filename(url, school_id, trusted_origins) == filename
+            for url in (attachments or [])
         )
-    ]
-    if not referencing:
+    }
+    if not referencing_ids:
         return
     if current_user is None:
-        raise ForbiddenError("Authentication required to read this attachment")
+        raise UnauthorizedError("Authentication required to read this attachment")
+    referencing = (
+        db.query(SupportTicket)
+        .filter(SupportTicket.ticket_id.in_(referencing_ids))
+        .all()
+    )
     if not any(can_view_support_ticket(current_user, t, db) for t in referencing):
         raise NotFoundError("File not found")
 

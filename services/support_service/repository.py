@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import func
@@ -6,6 +7,7 @@ from sqlalchemy.orm import Session
 from common.authz import SUBMASTER_ROLE, is_master_like
 from common.exceptions import AppError, NotFoundError
 from common.models import (
+    Media,
     Parent,
     School,
     Staff,
@@ -71,7 +73,12 @@ def can_view(current_user, ticket: SupportTicket, db: Session | None = None) -> 
 # links, other schools' uploads and legacy flat URLs are preserved untouched.
 
 
-def attachment_url(ticket_id: int, url: str, school_id: int | None = None) -> str:
+def attachment_url(
+    ticket_id: int,
+    url: str,
+    school_id: int | None = None,
+    trusted_origins: tuple[str, ...] = (),
+) -> str:
     """Re-point a stored school-upload URL at the ticket's authenticated route.
 
     A referenced upload is ``/api/v1/schools/<school_id>/uploads/<filename>``;
@@ -84,7 +91,7 @@ def attachment_url(ticket_id: int, url: str, school_id: int | None = None) -> st
     """
     if not url:
         return url
-    parsed = is_school_upload_url(url)
+    parsed = is_school_upload_url(url, trusted_origins)
     if parsed is None:
         return url  # external, other, legacy, or malformed: leave unchanged
     matched_school_id, filename = parsed
@@ -95,7 +102,11 @@ def attachment_url(ticket_id: int, url: str, school_id: int | None = None) -> st
     return f"/api/v1/support/tickets/{ticket_id}/attachments/{filename}"
 
 
-def _message_dict(message: SupportTicketMessage, school_id: int | None = None) -> dict:
+def _message_dict(
+    message: SupportTicketMessage,
+    school_id: int | None = None,
+    trusted_origins: tuple[str, ...] = (),
+) -> dict:
     return {
         "message_id": message.message_id,
         "author_user_id": message.author_user_id,
@@ -103,7 +114,7 @@ def _message_dict(message: SupportTicketMessage, school_id: int | None = None) -
         "author_name": message.author_name,
         "body": message.body,
         "attachments": [
-            attachment_url(message.ticket_id, url, school_id)
+            attachment_url(message.ticket_id, url, school_id, trusted_origins)
             for url in (message.attachments or [])
         ],
         "created_at": message.created_at,
@@ -116,6 +127,7 @@ def _record_event(
     current_user,
     action: str,
     details: dict | None = None,
+    created_at: datetime | None = None,
 ) -> SupportTicketEvent:
     """Append one activity row. Caller owns the commit."""
     event = SupportTicketEvent(
@@ -126,6 +138,11 @@ def _record_event(
         action=action,
         details=details or {},
     )
+    if created_at is not None:
+        # Explicit wall-clock timestamp: the column's server default is
+        # PostgreSQL now(), which is transaction-start time, so row-locked
+        # transitions could otherwise be ordered before the status they follow.
+        event.created_at = created_at
     db.add(event)
     db.flush()
     return event
@@ -147,7 +164,12 @@ def _summary_dict(ticket: SupportTicket, school_name: str | None, message_count:
     }
 
 
-def create_ticket(db: Session, current_user, data: dict) -> SupportTicket:
+def create_ticket(
+    db: Session,
+    current_user,
+    data: dict,
+    trusted_origins: tuple[str, ...] = (),
+) -> SupportTicket:
     """Open a ticket and record its description as the first message."""
     name = author_name(db, current_user)
     attachments = list(data.get("attachments") or [])
@@ -249,7 +271,11 @@ def ticket_summary(db: Session, ticket: SupportTicket) -> dict:
     return _summary_dict(ticket, name, count or 0)
 
 
-def ticket_detail(db: Session, ticket: SupportTicket) -> dict:
+def ticket_detail(
+    db: Session,
+    ticket: SupportTicket,
+    trusted_origins: tuple[str, ...] = (),
+) -> dict:
     data = ticket_summary(db, ticket)
     messages = (
         db.query(SupportTicketMessage)
@@ -257,11 +283,19 @@ def ticket_detail(db: Session, ticket: SupportTicket) -> dict:
         .order_by(SupportTicketMessage.created_at, SupportTicketMessage.message_id)
         .all()
     )
-    data["messages"] = [_message_dict(m, ticket.school_id) for m in messages]
+    data["messages"] = [
+        _message_dict(m, ticket.school_id, trusted_origins) for m in messages
+    ]
     return data
 
 
-def add_message(db: Session, ticket: SupportTicket, current_user, data: dict) -> dict:
+def add_message(
+    db: Session,
+    ticket: SupportTicket,
+    current_user,
+    data: dict,
+    trusted_origins: tuple[str, ...] = (),
+) -> dict:
     attachments = list(data.get("attachments") or [])
     message = SupportTicketMessage(
         ticket_id=ticket.ticket_id,
@@ -292,7 +326,7 @@ def add_message(db: Session, ticket: SupportTicket, current_user, data: dict) ->
         )
     db.commit()
     db.refresh(message)
-    return _message_dict(message, ticket.school_id)
+    return _message_dict(message, ticket.school_id, trusted_origins)
 
 
 def set_status(
@@ -331,7 +365,14 @@ def set_status(
     details = {"from": previous, "to": status}
     if note:
         details["note"] = note
-    _record_event(db, ticket, current_user, "status.changed", details)
+    _record_event(
+        db,
+        ticket,
+        current_user,
+        "status.changed",
+        details,
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
     db.commit()
     db.refresh(ticket)
     return ticket
@@ -360,27 +401,45 @@ def list_events(db: Session, ticket_id: int) -> list[dict]:
 
 
 def attachment_path(
-    db: Session, ticket: SupportTicket, filename: str
+    db: Session,
+    ticket: SupportTicket,
+    filename: str,
+    trusted_origins: tuple[str, ...] = (),
 ) -> Path | None:
     """Resolve an attachment only if it is actually referenced by this ticket.
 
-    The filename is checked against every message on the ticket, so a caller
-    cannot reuse the endpoint to read an arbitrary file from the same school.
-    Supports all categories (documents, images, videos) and renamed school dirs.
+    A download is authorized only when a message stores the exact school-upload
+    path for *this ticket's school* (relative, or absolute on this deployment's
+    origin). A bare filename, an external URL, or another school's path never
+    authorizes a read, so the endpoint cannot be repurposed to read an arbitrary
+    file from the same school.
+
+    Gallery media is rejected explicitly: those files share the images/videos
+    directories but are served through their own visibility rules, so support
+    must not become a bypass.
     """
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         return None
-    referenced = False
+    referencing_urls = []
     for message in db.query(SupportTicketMessage).filter(
         SupportTicketMessage.ticket_id == ticket.ticket_id
     ):
         for url in message.attachments or []:
-            if isinstance(url, str) and url.rsplit("/", 1)[-1] == filename:
-                referenced = True
-                break
-        if referenced:
-            break
-    if not referenced:
+            parsed = is_school_upload_url(url, trusted_origins)
+            if parsed is None:
+                continue
+            school_id, referenced = parsed
+            if school_id == ticket.school_id and referenced == filename:
+                referencing_urls.append(url)
+    if not referencing_urls:
+        return None
+    # A gallery asset is private even when a ticket happens to name its file.
+    gallery_file = (
+        db.query(Media.media_id)
+        .filter(Media.file_url.like(f"%{filename}"))
+        .first()
+    )
+    if gallery_file is not None:
         return None
     school = db.query(School).filter(School.school_id == ticket.school_id).first()
     try:
