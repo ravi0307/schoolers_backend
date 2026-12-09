@@ -6,14 +6,23 @@ suite), which is where the rules actually live: a ticket belongs to one school,
 an admin only ever reads their own school's, the master reads every school, and
 the conversation and status are two separate concerns.
 """
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from common.config import settings
 from common.dependencies import CurrentUser
 from common.exceptions import AppError
 from common.models import Base, Media, School, Staff, SupportTicket, SupportTicketMessage, User
+from common.storage import (
+    is_school_upload_url,
+    resolve_scoped_upload_path,
+    resolve_upload_path,
+)
 import services.support_service.repository as repo
 
 TABLES = [
@@ -289,6 +298,86 @@ class SupportTicketTests(unittest.TestCase):
             attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
         )
         self.assertIsNone(repo.attachment_path(self.db, ticket, "doc_1.pdf"))
+
+    def test_gallery_thumbnail_cannot_be_served_through_support(self):
+        # The separately stored thumbnail is a real file on disk, so only the
+        # thumbnail ownership check keeps the support route from exposing it.
+        with tempfile.TemporaryDirectory() as root:
+            image_dir = Path(root) / "1-green-valley" / "images"
+            image_dir.mkdir(parents=True)
+            (image_dir / "photo_thumb.jpg").write_bytes(b"thumb")
+            self.db.add(
+                Media(
+                    media_id=901, school_id=1, title="Album", posted_by="Asha",
+                    file_url="/api/v1/media/files/photo.jpg",
+                    thumbnail_url="/api/v1/media/files/photo_thumb.jpg",
+                    media_kind="image",
+                )
+            )
+            self.db.commit()
+            ticket = self.open_ticket(
+                attachments=["/api/v1/schools/1/uploads/photo_thumb.jpg"]
+            )
+            with patch.object(settings, "UPLOAD_LOCAL_PATH", root):
+                self.assertIsNone(
+                    repo.attachment_path(self.db, ticket, "photo_thumb.jpg")
+                )
+
+    def test_default_port_variants_are_the_same_origin(self):
+        self.assertEqual(
+            is_school_upload_url(
+                "https://portal.example.com:443/api/v1/schools/1/uploads/a.pdf",
+                ("https://portal.example.com",),
+            ),
+            (1, "a.pdf"),
+        )
+        self.assertEqual(
+            is_school_upload_url(
+                "https://portal.example.com/api/v1/schools/1/uploads/a.pdf",
+                ("https://portal.example.com:443",),
+            ),
+            (1, "a.pdf"),
+        )
+        # A non-default port is a genuinely different origin.
+        self.assertIsNone(
+            is_school_upload_url(
+                "https://portal.example.com:8443/api/v1/schools/1/uploads/a.pdf",
+                ("https://portal.example.com",),
+            )
+        )
+
+    def test_origin_with_userinfo_is_external(self):
+        self.assertIsNone(
+            is_school_upload_url(
+                "https://user:pass@portal.example.com/api/v1/schools/1/uploads/a.pdf",
+                ("https://portal.example.com",),
+            )
+        )
+
+    def test_legacy_flat_upload_at_the_root_is_resolved(self):
+        # Upgrades keep files stored directly in the upload root reachable.
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "legacy.pdf").write_bytes(b"legacy")
+            with patch.object(settings, "UPLOAD_LOCAL_PATH", root):
+                self.assertEqual(
+                    resolve_scoped_upload_path("legacy.pdf", 1, "Green Valley"),
+                    Path(root) / "legacy.pdf",
+                )
+                self.assertEqual(
+                    resolve_upload_path(
+                        "legacy.pdf", 1, "Green Valley", "documents"
+                    ),
+                    Path(root) / "legacy.pdf",
+                )
+
+    def test_status_event_does_not_predate_the_ticket(self):
+        ticket = self.open_ticket(attachments=[])
+        repo.set_status(
+            self.db, ticket, "In progress", current_user=self.master
+        )
+        events = repo.list_events(self.db, ticket.ticket_id)
+        self.assertEqual(events[-1]["action"], "status.changed")
+        self.assertGreaterEqual(events[-1]["created_at"], events[0]["created_at"])
 
     def test_reply_rewrites_only_its_own_school(self):
         ticket = self.open_ticket(

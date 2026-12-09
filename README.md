@@ -219,20 +219,37 @@ ticket's attachment bytes remain readable by the service that serves them.
 directory for development. A non-Compose deployment must provide equivalent
 persistent storage (or object storage) shared by both services.
 
+Set `PUBLIC_API_ORIGINS` to the public origin(s) the API is reached on (for
+example `PUBLIC_API_ORIGINS=https://portal.example.com`) and use the same value
+for `schools_service` and `support_service`. Without it, an absolute upload link
+on a non-local gateway is treated as external: the original upload route stays
+public and the support route refuses to rewrite it.
+
 When upgrading an existing deployment, copy the previous upload root into the
-`schools_media` volume at the same relative paths **before** replacing the old
-container:
+upgraded volume **before** replacing the old container. Do it through Compose so
+the copy lands in the same project-scoped volume the services mount (Docker
+prefixes a named volume with the Compose project name, so mounting the bare
+`schools_media` name by hand would write to a different, empty volume):
 
 ```sh
-docker run --rm \
-  -v schools_media:/srv/schools-media \
+docker compose run --rm --no-deps \
   -v /old/upload/root:/old-uploads:ro \
-  alpine sh -c 'cp -a /old-uploads/. /srv/schools-media/'
+  --entrypoint sh schools_service \
+  -c 'cp -a /old-uploads/. /srv/schools-media/'
+```
+
+Then confirm the destination is the one the services see before swapping them
+in:
+
+```sh
+docker compose run --rm --no-deps --entrypoint sh schools_service \
+  -c 'ls /srv/schools-media'
 ```
 
 Preserve both the scoped layout (`<school-id>-<slug>/documents|images|videos/`)
-and any legacy flat files at the root: stored URLs in the database keep pointing
-at them. Skipping this step leaves logos and ticket attachments returning
+and any legacy flat files at the root or in a sibling `images/` directory: stored
+URLs in the database keep pointing at them, and the resolver still reads those
+locations. Skipping this step leaves logos and ticket attachments returning
 `File not found` after the upgrade.
 
 ## Regenerating a service from the monolith

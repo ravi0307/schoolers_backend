@@ -1,7 +1,8 @@
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from common.authz import SUBMASTER_ROLE, is_master_like
@@ -121,13 +122,27 @@ def _message_dict(
     }
 
 
+def _activity_timestamp(db: Session) -> Any:
+    """Wall-clock timestamp evaluated when the event row is written.
+
+    PostgreSQL's ``clock_timestamp()`` runs at INSERT time — after the ticket
+    row lock is held — and is cast through the session timezone, exactly like
+    the column's server default used by every other event. That keeps live
+    transitions ordered by commit order even when transactions started earlier.
+    SQLite (tests) has no such function, so fall back to naive UTC there.
+    """
+    if db.get_bind().dialect.name == "postgresql":
+        return func.clock_timestamp()
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _record_event(
     db: Session,
     ticket: SupportTicket,
     current_user,
     action: str,
     details: dict | None = None,
-    created_at: datetime | None = None,
+    created_at: Any = None,
 ) -> SupportTicketEvent:
     """Append one activity row. Caller owns the commit."""
     event = SupportTicketEvent(
@@ -371,7 +386,7 @@ def set_status(
         current_user,
         "status.changed",
         details,
-        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        created_at=_activity_timestamp(db),
     )
     db.commit()
     db.refresh(ticket)
@@ -434,9 +449,21 @@ def attachment_path(
     if not referencing_urls:
         return None
     # A gallery asset is private even when a ticket happens to name its file.
+    # Both the original and its separately stored thumbnail live in the shared
+    # image directories, so either ownership claim blocks the support route.
+    # Escape LIKE metacharacters: the filename is compared literally.
+    escaped = (
+        filename.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    )
+    pattern = f"%{escaped}%"
     gallery_file = (
         db.query(Media.media_id)
-        .filter(Media.file_url.like(f"%{filename}"))
+        .filter(
+            or_(
+                Media.file_url.like(pattern, escape="\\"),
+                Media.thumbnail_url.like(pattern, escape="\\"),
+            )
+        )
         .first()
     )
     if gallery_file is not None:

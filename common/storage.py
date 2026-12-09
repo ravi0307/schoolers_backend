@@ -305,15 +305,15 @@ def resolve_upload_path(
         if path.is_file():
             return path
 
-    # 2. Backward compatibility: flat upload directory used before this
-    #    refactoring.  The old UPLOAD_LOCAL_PATH was
-    #    /Users/ravi/Desktop/schoolers/images, i.e. the parent of the new
-    #    media root with "images" appended.  We derive it from the configured
-    #    media root so the fallback stays correct even if the path is changed.
-    old_flat_dir = get_upload_dir().parent / "images"
-    flat_path = old_flat_dir / filename
-    if flat_path.is_file():
-        return flat_path
+    # 2. Backward compatibility: flat upload directories used before the
+    #    scoped layout existed. Older deployments stored files either directly
+    #    in the upload root or in a sibling "images" directory, so both are
+    #    checked. The README's upgrade steps preserve either location.
+    root = get_upload_dir()
+    for flat_dir in (root, root.parent / "images"):
+        flat_path = flat_dir / filename
+        if flat_path.is_file():
+            return flat_path
 
     raise FileNotFoundError(filename)
 
@@ -376,6 +376,14 @@ def resolve_scoped_upload_path(
             candidate = category_dir / filename
             if candidate.is_file():
                 return candidate
+    # Legacy flat layout: before the per-school directories existed, files were
+    # stored directly in the upload root (or in the sibling "images" directory
+    # the old UPLOAD_LOCAL_PATH pointed at). Keep those URLs working after an
+    # upgrade, as the README's migration steps promise.
+    for flat_dir in (root, root.parent / "images"):
+        candidate = flat_dir / filename
+        if candidate.is_file():
+            return candidate
     raise FileNotFoundError(filename)
 
 
@@ -654,19 +662,46 @@ _SCHOOL_UPLOAD_RE = re.compile(
 # int() so a stored reference cannot hit Python's integer-conversion limit.
 _MAX_SCHOOL_ID_DIGITS = 18
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
 
 def _normalize_origin(origin: str | None) -> str:
-    """Normalize a scheme://host[:port] origin for comparison, or "" if invalid."""
+    """Normalize a scheme://host[:port] origin for comparison, or "" if invalid.
+
+    The effective port is normalised away when it is the scheme's default, so
+    ``https://example.com`` and ``https://example.com:443`` compare equal.
+    Origins carrying userinfo, a non-numeric/out-of-range port, or no host are
+    rejected rather than guessed at.
+    """
     text = str(origin or "").strip().rstrip("/")
     if not text:
         return ""
     try:
         parsed = urlparse(text)
+        port = parsed.port  # raises ValueError for a malformed port
     except ValueError:
         return ""
-    if not parsed.scheme or not parsed.netloc:
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
         return ""
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    if parsed.username or parsed.password:
+        return ""
+    if port is not None and not (0 < port < 65536):
+        return ""
+    effective = port if port is not None else _DEFAULT_PORTS.get(scheme)
+    host_part = f"[{host}]" if ":" in host else host
+    if effective is None or effective == _DEFAULT_PORTS.get(scheme):
+        return f"{scheme}://{host_part}"
+    return f"{scheme}://{host_part}:{effective}"
+
+
+def _public_api_origins() -> list[str]:
+    """The configured public API origins, split from their raw setting."""
+    raw = settings.PUBLIC_API_ORIGINS
+    if isinstance(raw, (list, tuple)):
+        return [str(origin) for origin in raw]
+    return [part.strip() for part in str(raw or "").split(",") if part.strip()]
 
 
 def trusted_api_origins(request_origin: str | None = None) -> tuple[str, ...]:
@@ -677,7 +712,7 @@ def trusted_api_origins(request_origin: str | None = None) -> tuple[str, ...]:
     gateway strips Host, so the request origin alone is not enough behind it).
     """
     candidates = [
-        *(settings.PUBLIC_API_ORIGINS or []),
+        *_public_api_origins(),
         f"http://localhost:{settings.GATEWAY_PORT}",
         f"http://127.0.0.1:{settings.GATEWAY_PORT}",
         request_origin,
@@ -713,9 +748,9 @@ def is_school_upload_url(
     except ValueError:
         return None
     if parsed.scheme or parsed.netloc:
-        if _normalize_origin(f"{parsed.scheme}://{parsed.netloc}") not in {
-            _normalize_origin(origin) for origin in trusted_origins if origin
-        }:
+        normalized = _normalize_origin(url)
+        trusted = {_normalize_origin(origin) for origin in trusted_origins if origin}
+        if not normalized or normalized not in trusted:
             return None  # external (untrusted) URL
     match = _SCHOOL_UPLOAD_RE.fullmatch(parsed.path)
     if match is None:

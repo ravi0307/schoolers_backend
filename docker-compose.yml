@@ -59,6 +59,9 @@ services:
     environment:
       <<: *default_environment
       UPLOAD_LOCAL_PATH: /srv/schools-media
+      # Public origin(s) this API is reached on, so an absolute upload link is
+      # recognized as the same file as its relative form. Comma-separated.
+      PUBLIC_API_ORIGINS: ${PUBLIC_API_ORIGINS:-}
     volumes:
       - schools_media:/srv/schools-media
 
@@ -137,6 +140,9 @@ services:
     environment:
       <<: *default_environment
       UPLOAD_LOCAL_PATH: /srv/schools-media
+      # Must match schools_service so both services agree on what counts as a
+      # same-origin absolute upload reference.
+      PUBLIC_API_ORIGINS: ${PUBLIC_API_ORIGINS:-}
     volumes:
       - schools_media:/srv/schools-media
 
