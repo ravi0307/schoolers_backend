@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS schoolers.support_ticket_events (
     actor_name    VARCHAR(100),
     action        VARCHAR(40) NOT NULL,
     details       JSON NOT NULL DEFAULT '{}',
-    created_at    TIMESTAMP NOT NULL DEFAULT now()
+    -- UTC-normalized: see the same column in db-migrations.sql.
+    created_at    TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')
 );
 
 CREATE INDEX IF NOT EXISTS idx_support_ticket_events_ticket_created

@@ -118,6 +118,23 @@ def get_category_dir(school_id: int, school_name: str, category: str) -> Path:
     return category_dir
 
 
+def is_flat_upload_path(path: Path) -> bool:
+    """Whether a resolved path lives directly in a legacy flat upload directory.
+
+    The resolver's backward-compatibility fallback returns files straight from
+    the upload root or its sibling ``images`` directory — locations shared by
+    every school, where a filename alone identifies nothing about ownership.
+    Callers that serve files publicly must treat such paths as schoolless and
+    apply the broadest ticket-reference check.
+    """
+    root = Path(settings.UPLOAD_LOCAL_PATH)
+    flat_dirs = (root.resolve(), (root.parent / "images").resolve())
+    try:
+        return path.resolve().parent in flat_dirs
+    except OSError:
+        return False
+
+
 def _write_atomically(path: Path, data: bytes) -> None:
     """Write bytes via a temporary file so a partial write leaves no final file."""
     temp_path = None

@@ -61,6 +61,10 @@ services:
       UPLOAD_LOCAL_PATH: /srv/schools-media
       # Public origin(s) this API is reached on, so an absolute upload link is
       # recognized as the same file as its relative form. Comma-separated.
+      # Interpolated from the shell or a Compose --env-file, NOT from
+      # common/.env (an unset entry would reach the container empty and mask
+      # that file's value — see README "School uploads and support
+      # attachments").
       PUBLIC_API_ORIGINS: ${PUBLIC_API_ORIGINS:-}
     volumes:
       - schools_media:/srv/schools-media
@@ -141,7 +145,8 @@ services:
       <<: *default_environment
       UPLOAD_LOCAL_PATH: /srv/schools-media
       # Must match schools_service so both services agree on what counts as a
-      # same-origin absolute upload reference.
+      # same-origin absolute upload reference. Interpolated from the shell or
+      # a Compose --env-file, NOT from common/.env — see schools_service above.
       PUBLIC_API_ORIGINS: ${PUBLIC_API_ORIGINS:-}
     volumes:
       - schools_media:/srv/schools-media

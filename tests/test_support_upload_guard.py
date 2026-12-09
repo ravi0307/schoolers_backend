@@ -6,9 +6,7 @@ the relative form and must be guarded identically: anonymous callers are
 refused, while a caller who can read the ticket is served. A different origin
 is not ours to interpret, so it does not lock the local file.
 """
-import sys
 import unittest
-from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -16,14 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from common.dependencies import CurrentUser
 from common.exceptions import NotFoundError, UnauthorizedError
 from common.models import Base, School, SupportTicket, SupportTicketMessage
-
-ROOT = Path(__file__).resolve().parents[1]
-
-# schools_service/router.py uses bare `import repository` and
-# `from schemas import ...`, so importing it means putting the service directory
-# on sys.path. Pop the bare names first and restore them afterwards, the same
-# way test_school_branding.py does.
-_BARE = ("service", "router", "schemas", "repository")
+from common.support_access import guard_support_referenced_file
 
 TABLES = ("schools", "users", "support_tickets", "support_ticket_messages")
 ORIGIN = "http://localhost:8000"
@@ -32,11 +23,9 @@ ORIGIN = "http://localhost:8000"
 class SupportUploadGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls._saved = {name: sys.modules.pop(name, None) for name in _BARE}
-        sys.path.insert(0, str(ROOT / "services" / "schools_service"))
-        import router as schools_router  # noqa: PLC0415  (deliberately late)
-
-        cls.guard = staticmethod(schools_router._guard_support_referenced_file)
+        # The guard lives in common (shared by the schools and leave upload
+        # routes), so no service package needs importing here.
+        cls.guard = staticmethod(guard_support_referenced_file)
         cls.engine = create_engine("sqlite://")
         Base.metadata.create_all(
             cls.engine,
@@ -47,12 +36,6 @@ class SupportUploadGuardTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.engine.dispose()
-        sys.path.remove(str(ROOT / "services" / "schools_service"))
-        for name in _BARE:
-            sys.modules.pop(name, None)
-        for name, mod in cls._saved.items():
-            if mod is not None:
-                sys.modules[name] = mod
 
     def setUp(self):
         self.db = self.Session()

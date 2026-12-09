@@ -1,18 +1,26 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from common.config import settings
 from common.database import get_db
-from common.dependencies import require_role, require_school_scope, CurrentUser
+from common.dependencies import (
+    require_role,
+    require_school_scope,
+    get_optional_current_user,
+    CurrentUser,
+)
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import School, Student
 from common.parent_notifications import notify_parents_for_student, schedule_deliveries
+from common.support_access import guard_support_referenced_file
 from common.storage import (
     CATEGORY_DOCUMENTS,
+    is_flat_upload_path,
     media_type_for_filename,
     resolve_upload_path,
     save_document,
+    trusted_api_origins,
 )
 import repository as repo
 from schemas import LeaveRequestCreate, LeaveRequestRead, LeaveRequestReview
@@ -206,7 +214,13 @@ async def upload_leave_attachment(
 
 
 @router.get("/attachments/{school_id}/{filename}")
-def serve_leave_attachment(school_id: int, filename: str, db: Session = Depends(get_db)):
+def serve_leave_attachment(
+    school_id: int,
+    filename: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser | None = Depends(get_optional_current_user),
+):
     school = db.query(School).filter(School.school_id == school_id).first()
     try:
         path = resolve_upload_path(
@@ -217,6 +231,19 @@ def serve_leave_attachment(school_id: int, filename: str, db: Session = Depends(
         )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
+    # The route stays public for ordinary leave documents, but it resolves from
+    # the same upload storage the schools service writes to — including the
+    # legacy flat directories shared by every school. A file a support ticket
+    # references therefore needs the ticket-level visibility check before it
+    # may be served here. Scoped files only need their own school's tickets
+    # checked; the flat fallback is schoolless, so the check must span them all.
+    guard_support_referenced_file(
+        db,
+        current_user,
+        filename,
+        None if is_flat_upload_path(path) else school_id,
+        trusted_origins=trusted_api_origins(str(request.base_url)),
+    )
     return FileResponse(path, media_type=media_type_for_filename(filename))
 
 

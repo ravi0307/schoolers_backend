@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from common.authz import SUBMASTER_ROLE, is_master_like
@@ -123,16 +123,18 @@ def _message_dict(
 
 
 def _activity_timestamp(db: Session) -> Any:
-    """Wall-clock timestamp evaluated when the event row is written.
+    """Absolute timestamp evaluated when the event row is written.
 
     PostgreSQL's ``clock_timestamp()`` runs at INSERT time — after the ticket
-    row lock is held — and is cast through the session timezone, exactly like
-    the column's server default used by every other event. That keeps live
-    transitions ordered by commit order even when transactions started earlier.
+    row lock is held — and is normalized to UTC before landing in the (offset
+    free) column: a naive wall-clock value from a daylight-saving session
+    timezone could order two committed transitions backwards across a
+    fall-back hour, while UTC stays strictly increasing. Every event is
+    written through this helper, so the trail is one consistent timeline.
     SQLite (tests) has no such function, so fall back to naive UTC there.
     """
     if db.get_bind().dialect.name == "postgresql":
-        return func.clock_timestamp()
+        return text("clock_timestamp() AT TIME ZONE 'UTC'")
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
@@ -154,10 +156,15 @@ def _record_event(
         details=details or {},
     )
     if created_at is not None:
-        # Explicit wall-clock timestamp: the column's server default is
-        # PostgreSQL now(), which is transaction-start time, so row-locked
-        # transitions could otherwise be ordered before the status they follow.
+        # Explicit timestamp for row-locked transitions: PostgreSQL now() is
+        # transaction-start time, so a locked transition could otherwise be
+        # ordered before the status it follows.
         event.created_at = created_at
+    else:
+        # Every event shares one absolute timeline (UTC, evaluated at INSERT)
+        # rather than the column's session-timezone default, which could order
+        # two committed events backwards across a daylight-saving fall-back.
+        event.created_at = _activity_timestamp(db)
     db.add(event)
     db.flush()
     return event
@@ -451,22 +458,33 @@ def attachment_path(
     # A gallery asset is private even when a ticket happens to name its file.
     # Both the original and its separately stored thumbnail live in the shared
     # image directories, so either ownership claim blocks the support route.
-    # Escape LIKE metacharacters: the filename is compared literally.
+    # Escape LIKE metacharacters: the filename is compared literally. The LIKE
+    # only narrows candidates in SQL — ownership is confirmed in Python with
+    # an exact filename comparison, so a thumbnail whose name merely *contains*
+    # this file's name (e.g. "my-photo.pdf" for an attachment "photo.pdf")
+    # cannot reject an unrelated attachment.
     escaped = (
         filename.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     )
     pattern = f"%{escaped}%"
-    gallery_file = (
-        db.query(Media.media_id)
+    gallery_rows = (
+        db.query(Media.file_url, Media.thumbnail_url)
         .filter(
             or_(
                 Media.file_url.like(pattern, escape="\\"),
                 Media.thumbnail_url.like(pattern, escape="\\"),
             )
         )
-        .first()
+        .all()
     )
-    if gallery_file is not None:
+
+    def _stored_basename(url: str | None) -> str:
+        return url.rsplit("/", 1)[-1] if url else ""
+
+    if any(
+        filename in (_stored_basename(file_url), _stored_basename(thumbnail_url))
+        for file_url, thumbnail_url in gallery_rows
+    ):
         return None
     school = db.query(School).filter(School.school_id == ticket.school_id).first()
     try:

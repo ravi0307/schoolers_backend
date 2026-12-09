@@ -1,6 +1,5 @@
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import Text, func
 from sqlalchemy.orm import Session
 
 from common.database import get_db
@@ -16,19 +15,18 @@ from common.exceptions import (
     NotFoundError,
     ForbiddenError,
     AppError,
-    UnauthorizedError,
 )
-from common.support_access import can_view_support_ticket
+from common.support_access import guard_support_referenced_file
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
     CATEGORY_DOCUMENTS,
     CATEGORY_IMAGES,
     CATEGORY_VIDEOS,
+    is_flat_upload_path,
     media_type_for_filename,
     resolve_upload_path,
     save_document,
     save_image,
-    extract_upload_filename,
     trusted_api_origins,
 )
 import repository as repo
@@ -170,14 +168,7 @@ def serve_school_upload(
     cannot leak a ticket's attachment to whoever guesses it.
     """
     school = _get_or_404(db, school_id)
-    _guard_support_referenced_file(
-        db,
-        current_user,
-        filename,
-        school.school_id,
-        trusted_origins=_request_origins(request),
-        public_logo_url=school.logo_url,
-    )
+    path = None
     for category in (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS):
         try:
             path = resolve_upload_path(
@@ -188,8 +179,22 @@ def serve_school_upload(
             )
         except FileNotFoundError:
             continue
-        return FileResponse(path, media_type=media_type_for_filename(filename))
-    raise NotFoundError("File not found")
+        break
+    if path is None:
+        raise NotFoundError("File not found")
+    # The guard needs the resolved location first: a file inside this school's
+    # own directory is only referenced by this school's tickets, but the legacy
+    # flat fallback is shared by every school, so the check must span them all.
+    guard_school = None if is_flat_upload_path(path) else school.school_id
+    guard_support_referenced_file(
+        db,
+        current_user,
+        filename,
+        guard_school,
+        trusted_origins=_request_origins(request),
+        public_logo_url=school.logo_url,
+    )
+    return FileResponse(path, media_type=media_type_for_filename(filename))
 
 
 def _request_origins(request: Request) -> tuple[str, ...]:
@@ -197,63 +202,13 @@ def _request_origins(request: Request) -> tuple[str, ...]:
     return trusted_api_origins(str(request.base_url))
 
 
-def _guard_support_referenced_file(
-    db: Session,
-    current_user: CurrentUser | None,
-    filename: str,
-    school_id: int,
-    trusted_origins: tuple[str, ...] = (),
-    public_logo_url: str | None = None,
-) -> None:
-    """Require ticket-level access when a support ticket references a file.
-
-    Matches only references that name this school's canonical upload path
-    (relative, or absolute on a trusted origin), then confirms in Python so a
-    lookalike string cannot authorize a read. If any ticket references the
-    file and the caller cannot see at least one of those tickets, the file is
-    not served: anonymous callers get a 401, out-of-scope callers a 404 (same
-    shape the support API uses to avoid confirming a file's existence).
-
-    A school's current logo is public by design, so it skips the lookup.
-    """
-    if public_logo_url and public_logo_url.rsplit("/", 1)[-1] == filename:
-        return
-
-    from common.models import SupportTicket, SupportTicketMessage
-
-    # Narrow in SQL (text match on the small attachments column) before the
-    # exact Python check, so an ordinary public file load does not pull every
-    # support message body for the school. Only two columns are selected.
-    candidates = (
-        db.query(SupportTicketMessage.ticket_id, SupportTicketMessage.attachments)
-        .join(SupportTicket, SupportTicket.ticket_id == SupportTicketMessage.ticket_id)
-        .filter(SupportTicket.school_id == school_id)
-        .filter(func.cast(SupportTicketMessage.attachments, Text).like(f"%{filename}%"))
-        .all()
-    )
-    referencing_ids = {
-        ticket_id
-        for ticket_id, attachments in candidates
-        if any(
-            extract_upload_filename(url, school_id, trusted_origins) == filename
-            for url in (attachments or [])
-        )
-    }
-    if not referencing_ids:
-        return
-    if current_user is None:
-        raise UnauthorizedError("Authentication required to read this attachment")
-    referencing = (
-        db.query(SupportTicket)
-        .filter(SupportTicket.ticket_id.in_(referencing_ids))
-        .all()
-    )
-    if not any(can_view_support_ticket(current_user, t, db) for t in referencing):
-        raise NotFoundError("File not found")
-
-
 @router.get("/uploads/{filename}")
-def serve_upload(filename: str, db: Session = Depends(get_db)):
+def serve_upload(
+    filename: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser | None = Depends(get_optional_current_user),
+):
     # Look up the school that owns this file so we can resolve the
     # school-scoped storage path. Falls back to the legacy flat directory
     # for files uploaded before this refactoring.
@@ -271,6 +226,18 @@ def serve_upload(filename: str, db: Session = Depends(get_db)):
         )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
+    # The legacy route is anonymous for ordinary school files (logos render in
+    # <img> tags without a token), but the resolver's flat fallback is shared
+    # by every school — so a ticket-referenced file must never be served here
+    # without the same visibility check the scoped route applies.
+    guard_support_referenced_file(
+        db,
+        current_user,
+        filename,
+        None,
+        trusted_origins=_request_origins(request),
+        public_logo_url=school.logo_url if school else None,
+    )
     return FileResponse(path, media_type=media_type_for_filename(filename))
 
 

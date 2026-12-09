@@ -225,32 +225,69 @@ for `schools_service` and `support_service`. Without it, an absolute upload link
 on a non-local gateway is treated as external: the original upload route stays
 public and the support route refuses to rewrite it.
 
-When upgrading an existing deployment, copy the previous upload root into the
-upgraded volume **before** replacing the old container. Do it through Compose so
-the copy lands in the same project-scoped volume the services mount (Docker
-prefixes a named volume with the Compose project name, so mounting the bare
-`schools_media` name by hand would write to a different, empty volume):
+Compose interpolates `PUBLIC_API_ORIGINS` from the shell or from a Compose
+`--env-file`, **not** from `common/.env` — an entry left unset there would
+reach the containers as an empty string and mask the value pydantic would
+otherwise load from `common/.env`. If the origin is configured only in
+`common/.env`, pass that file to Compose explicitly:
 
 ```sh
-docker compose run --rm --no-deps \
+docker compose --env-file common/.env -f docker-compose.yml up -d
+# add -f docker-compose.override.yml after --env-file when using the override
+```
+
+or export `PUBLIC_API_ORIGINS` in the shell before `docker compose up`.
+
+When upgrading an existing deployment, stage the previous uploads into the new
+storage **before** replacing the old container, and keep uploads paused (the
+app in maintenance, or the services stopped) from the final copy through the
+container swap — otherwise files written between the copy and the swap are
+lost. Pick the commands for the storage your deployment actually uses:
+
+**Named-volume stack (`docker-compose.yml` only, no override).** Run the copy
+through Compose so it lands in the project-scoped volume the services mount
+(Docker prefixes a named volume with the Compose project name, so mounting the
+bare `schools_media` name by hand writes to a different, empty volume). If the
+old deployment kept uploads inside the container's writable layer rather than a
+bind mount, export them with `docker cp` first:
+
+```sh
+# Only if uploads lived in the container layer, not a bind mount:
+docker cp OLD_CONTAINER:/path/to/upload/root ./exported-uploads
+
+docker compose -f docker-compose.yml run --rm --no-deps \
   -v /old/upload/root:/old-uploads:ro \
+  -v /path/to/exported-uploads:/exported-uploads:ro \
   --entrypoint sh schools_service \
-  -c 'cp -a /old-uploads/. /srv/schools-media/'
+  -c 'cp -a /old-uploads/. /srv/schools-media/ && cp -an /exported-uploads/. /srv/schools-media/'
 ```
 
-Then confirm the destination is the one the services see before swapping them
-in:
+**Host-bind stack (`docker-compose.override.yml` active).** The override
+replaces the named volume with a host directory as `UPLOAD_LOCAL_PATH`, so copy
+into that host directory directly (the effective path is the override's
+`UPLOAD_LOCAL_PATH` value, not `/srv/schools-media`):
 
 ```sh
-docker compose run --rm --no-deps --entrypoint sh schools_service \
-  -c 'ls /srv/schools-media'
+cp -a /old/upload/root/. /host/media/path/
 ```
 
-Preserve both the scoped layout (`<school-id>-<slug>/documents|images|videos/`)
-and any legacy flat files at the root or in a sibling `images/` directory: stored
-URLs in the database keep pointing at them, and the resolver still reads those
-locations. Skipping this step leaves logos and ticket attachments returning
-`File not found` after the upgrade.
+**Legacy flat files.** Preserve both the scoped layout
+(`<school-id>-<slug>/documents|images|videos/`) *and* any legacy flat files:
+old deployments stored some uploads directly in the upload root and others in
+a sibling `images/` directory outside it. Copy the sibling directory's flat
+files into the same destination without overwriting what the root copy brought
+(`cp -an`). Stored URLs in the database keep pointing at both locations, and
+the resolver still reads them; skipping this step leaves logos and ticket
+attachments returning `File not found` after the upgrade.
+
+**Verify by comparing, not by listing the destination.** A destination-only
+`ls` succeeds even when the copy missed a source. Compare inventories and spot
+check a known stored file through its existing URL:
+
+```sh
+diff <(cd /old/upload/root && find . | sort) <(cd /host/media/path && find . | sort)
+# and fetch a known legacy logo's stored logo_url — it must still return 200
+```
 
 ## Regenerating a service from the monolith
 

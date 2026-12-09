@@ -8,6 +8,7 @@ The rule mirrors the schools and notifications services: a Master sees every
 ticket, a Sub-Master only tickets for schools they created and still active,
 and a school admin only their own school's.
 """
+from sqlalchemy import Text, func
 from sqlalchemy.orm import Session
 
 from common.authz import SUBMASTER_ROLE, is_master_like, is_school_admin
@@ -43,3 +44,89 @@ def can_view_support_ticket(current_user, ticket, db: Session | None = None) -> 
     if not is_school_admin(current_user.role):
         return False
     return ticket.school_id == current_user.school_id
+
+
+def guard_support_referenced_file(
+    db: Session,
+    current_user,
+    filename: str,
+    school_id: int | None = None,
+    trusted_origins: tuple[str, ...] = (),
+    public_logo_url: str | None = None,
+) -> None:
+    """Require ticket-level access when a support ticket references a file.
+
+    Shared by every public route that can resolve a school upload file
+    (schools and leave services): when any support ticket's message names the
+    file, it is served only to callers who could read at least one of those
+    tickets — the same scope rule the support API applies.
+
+    ``school_id`` narrows the ticket search to one school's canonical upload
+    paths. Pass ``None`` for files resolved from the legacy flat directories:
+    a flat file carries no school in its URL, so a ticket from *any* school
+    may reference it and every referencing ticket must be checked.
+
+    Matches only references that name a school upload path (relative, or
+    absolute on a trusted origin), then confirms in Python so a lookalike
+    string cannot authorize a read. If any ticket references the file and the
+    caller cannot see one, the file is not served: anonymous callers get a
+    401, out-of-scope callers a 404 (same shape the support API uses to avoid
+    confirming a file's existence). Files no ticket references stay public.
+
+    A school's current logo is public by design, so it skips the lookup.
+    """
+    if public_logo_url and public_logo_url.rsplit("/", 1)[-1] == filename:
+        return
+
+    from common.exceptions import NotFoundError, UnauthorizedError
+    from common.models import SupportTicket, SupportTicketMessage
+
+    query = (
+        db.query(SupportTicketMessage.ticket_id, SupportTicketMessage.attachments)
+        .join(SupportTicket, SupportTicket.ticket_id == SupportTicketMessage.ticket_id)
+    )
+    if school_id is not None:
+        query = query.filter(SupportTicket.school_id == school_id)
+    # Narrow in SQL (text match on the small attachments column) before the
+    # exact Python check, so an ordinary public file load does not pull every
+    # support message body. Only two columns are selected.
+    candidates = (
+        query.filter(func.cast(SupportTicketMessage.attachments, Text).like(f"%{filename}%"))
+        .all()
+    )
+    referencing_ids = {
+        ticket_id
+        for ticket_id, attachments in candidates
+        if any(
+            _referenced_filename(url, school_id, trusted_origins) == filename
+            for url in (attachments or [])
+        )
+    }
+    if not referencing_ids:
+        return
+    if current_user is None:
+        raise UnauthorizedError("Authentication required to read this attachment")
+    referencing = (
+        db.query(SupportTicket)
+        .filter(SupportTicket.ticket_id.in_(referencing_ids))
+        .all()
+    )
+    if not any(can_view_support_ticket(current_user, t, db) for t in referencing):
+        raise NotFoundError("File not found")
+
+
+def _referenced_filename(
+    url: str, school_id: int | None, trusted_origins: tuple[str, ...]
+) -> str | None:
+    """The filename a message's attachment URL references, if it matches the scope.
+
+    With a school id, only that school's upload paths count. With ``None``
+    (legacy flat files, whose URLs name any school), any school's upload path
+    referencing the same filename counts.
+    """
+    from common.storage import extract_upload_filename, is_school_upload_url
+
+    if school_id is None:
+        parsed = is_school_upload_url(url, trusted_origins)
+        return parsed[1] if parsed else None
+    return extract_upload_filename(url, school_id, trusted_origins)

@@ -8,6 +8,7 @@ the conversation and status are two separate concerns.
 """
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from common.dependencies import CurrentUser
 from common.exceptions import AppError
 from common.models import Base, Media, School, Staff, SupportTicket, SupportTicketMessage, User
 from common.storage import (
+    is_flat_upload_path,
     is_school_upload_url,
     resolve_scoped_upload_path,
     resolve_upload_path,
@@ -302,9 +304,11 @@ class SupportTicketTests(unittest.TestCase):
     def test_gallery_thumbnail_cannot_be_served_through_support(self):
         # The separately stored thumbnail is a real file on disk, so only the
         # thumbnail ownership check keeps the support route from exposing it.
+        # The original is created too, the way a real gallery asset stores it.
         with tempfile.TemporaryDirectory() as root:
             image_dir = Path(root) / "1-green-valley" / "images"
             image_dir.mkdir(parents=True)
+            (image_dir / "photo.jpg").write_bytes(b"original")
             (image_dir / "photo_thumb.jpg").write_bytes(b"thumb")
             self.db.add(
                 Media(
@@ -322,6 +326,113 @@ class SupportTicketTests(unittest.TestCase):
                 self.assertIsNone(
                     repo.attachment_path(self.db, ticket, "photo_thumb.jpg")
                 )
+
+    def test_unrelated_thumbnail_with_a_containing_name_does_not_block(self):
+        # Ownership is an exact filename comparison, not a substring match: an
+        # unrelated gallery thumbnail whose name merely *contains* this
+        # attachment's basename must not reject the download.
+        with tempfile.TemporaryDirectory() as root:
+            image_dir = Path(root) / "1-green-valley" / "images"
+            image_dir.mkdir(parents=True)
+            (image_dir / "photo.pdf").write_bytes(b"attachment")
+            (image_dir / "my-photo.pdf").write_bytes(b"other asset")
+            self.db.add(
+                Media(
+                    media_id=902, school_id=1, title="Album", posted_by="Asha",
+                    file_url="/api/v1/media/files/report.jpg",
+                    thumbnail_url="/api/v1/media/files/my-photo.pdf",
+                    media_kind="image",
+                )
+            )
+            self.db.commit()
+            ticket = self.open_ticket(
+                attachments=["/api/v1/schools/1/uploads/photo.pdf"]
+            )
+            with patch.object(settings, "UPLOAD_LOCAL_PATH", root):
+                self.assertEqual(
+                    repo.attachment_path(self.db, ticket, "photo.pdf"),
+                    image_dir / "photo.pdf",
+                )
+
+    def test_flat_file_referenced_by_any_schools_ticket_requires_access(self):
+        # A legacy flat file lives outside every school's directory, so its
+        # URL may name any school: the guard must check tickets from every
+        # school, not just the one in the request path.
+        ticket = self.open_ticket(
+            self.admin2,  # school 2's ticket references the flat file
+            attachments=["/api/v1/schools/2/uploads/flat.pdf"],
+        )
+        self.assertEqual(ticket.school_id, 2)
+        from common.exceptions import NotFoundError, UnauthorizedError
+        from common.support_access import guard_support_referenced_file
+
+        # Anonymous callers are refused even though the request would name
+        # school 1, and an out-of-scope admin gets the same 404 shape the
+        # support API uses.
+        with self.assertRaises(UnauthorizedError):
+            guard_support_referenced_file(self.db, None, "flat.pdf", None)
+        with self.assertRaises(NotFoundError):
+            guard_support_referenced_file(self.db, self.admin1, "flat.pdf", None)
+        # The master (and school 2's own admin) may still read it.
+        guard_support_referenced_file(self.db, self.master, "flat.pdf", None)
+        guard_support_referenced_file(self.db, self.admin2, "flat.pdf", None)
+
+    def test_scoped_file_only_checks_its_own_schools_tickets(self):
+        # A file inside school 1's directory is not blocked by school 2's
+        # ticket naming the same basename — the scoped check stays narrow.
+        ticket = self.open_ticket(
+            self.admin2,
+            attachments=["/api/v1/schools/2/uploads/shared-name.pdf"],
+        )
+        self.assertEqual(ticket.school_id, 2)
+        from common.support_access import guard_support_referenced_file
+
+        guard_support_referenced_file(
+            self.db, None, "shared-name.pdf", 1, public_logo_url=None
+        )
+
+    def test_flat_upload_path_detection(self):
+        # Only files directly in the upload root or its sibling images
+        # directory count as flat; a school's own directories do not.
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "flat.pdf").write_bytes(b"f")
+            images_dir = Path(root).parent / "images"
+            with patch.object(settings, "UPLOAD_LOCAL_PATH", root):
+                self.assertTrue(is_flat_upload_path(Path(root) / "flat.pdf"))
+                self.assertTrue(
+                    is_flat_upload_path(images_dir / "legacy.jpg")
+                )
+                self.assertFalse(
+                    is_flat_upload_path(
+                        Path(root) / "1-green-valley" / "documents" / "doc.pdf"
+                    )
+                )
+
+    def test_activity_timestamps_are_utc_normalized(self):
+        # The PostgreSQL branch must normalize to UTC, not cast through the
+        # session timezone: a daylight-saving session would otherwise record
+        # naive local wall times that order two committed transitions
+        # backwards across a fall-back hour.
+        class _Dialect:
+            name = "postgresql"
+
+        class _Bind:
+            dialect = _Dialect()
+
+        class _Db:
+            get_bind = lambda self: _Bind()  # noqa: E731
+
+        sql = str(repo._activity_timestamp(_Db()))
+        self.assertIn("AT TIME ZONE 'UTC'", sql)
+
+        # On SQLite (tests) the helper falls back to naive UTC, and an event
+        # written without an explicit timestamp gets it from the same helper
+        # rather than the column default, so every event shares one timeline.
+        ticket = self.open_ticket()
+        event = repo._record_event(self.db, ticket, self.master, "note.added", {})
+        self.assertIsNotNone(event.created_at)
+        self.assertEqual(event.created_at.tzinfo, None)
+        self.assertLessEqual(event.created_at, datetime.utcnow())
 
     def test_default_port_variants_are_the_same_origin(self):
         self.assertEqual(
