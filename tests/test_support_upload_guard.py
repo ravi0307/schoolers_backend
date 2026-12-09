@@ -100,6 +100,52 @@ class SupportUploadGuardTests(unittest.TestCase):
             trusted_origins=("https://files.example",),
         )
 
+    def test_current_school_logo_stays_public(self):
+        # A school's own logo URL is public by design, even when a ticket
+        # happens to reference the same file.
+        self.guard(
+            self.db, None, "doc_1.pdf", 1,
+            trusted_origins=(ORIGIN,),
+            public_logo_url=f"{ORIGIN}/api/v1/schools/1/uploads/doc_1.pdf",
+        )
+        self.guard(
+            self.db, None, "doc_1.pdf", 1,
+            public_logo_url="/api/v1/schools/1/uploads/doc_1.pdf",
+        )
+
+    def test_logo_with_a_matching_basename_elsewhere_does_not_exempt(self):
+        # The exemption needs the logo URL to point at THIS school's upload
+        # route: another school's logo, an external URL, or a lookalike path
+        # with the same basename must not bypass the ticket check.
+        for logo in (
+            f"{ORIGIN}/api/v1/schools/2/uploads/doc_1.pdf",  # other school
+            "https://cdn.example.com/logos/doc_1.pdf",  # external
+            "/api/v1/leave/attachments/1/doc_1.pdf",  # different namespace
+        ):
+            with self.subTest(logo=logo):
+                with self.assertRaises(UnauthorizedError):
+                    self.guard(
+                        self.db, None, "doc_1.pdf", 1,
+                        trusted_origins=(ORIGIN,),
+                        public_logo_url=logo,
+                    )
+
+    def test_flat_file_check_is_never_bypassed_by_a_logo(self):
+        # A flat file (school_id=None) is shared by every school: even a
+        # school whose logo_url names the same basename cannot exempt it from
+        # the cross-school ticket check.
+        for logo in (
+            "/api/v1/schools/uploads/doc_1.pdf",  # legacy flat logo form
+            f"{ORIGIN}/api/v1/schools/1/uploads/doc_1.pdf",
+        ):
+            with self.subTest(logo=logo):
+                with self.assertRaises(UnauthorizedError):
+                    self.guard(
+                        self.db, None, "doc_1.pdf", None,
+                        trusted_origins=(ORIGIN,),
+                        public_logo_url=logo,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

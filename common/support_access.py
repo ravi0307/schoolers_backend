@@ -73,10 +73,21 @@ def guard_support_referenced_file(
     401, out-of-scope callers a 404 (same shape the support API uses to avoid
     confirming a file's existence). Files no ticket references stay public.
 
-    A school's current logo is public by design, so it skips the lookup.
+    A school's current logo is public by design, so it skips the lookup — but
+    only when the logo URL actually points at this school's own upload route.
+    A flat file (``school_id=None``) never gets the exemption: it is shared by
+    every school, so the cross-school ticket check below always decides. An
+    external or unrelated logo URL does not exempt either — a lookalike
+    basename must not bypass the check.
     """
-    if public_logo_url and public_logo_url.rsplit("/", 1)[-1] == filename:
-        return
+    if school_id is not None and public_logo_url:
+        from common.storage import is_school_upload_url
+
+        if is_school_upload_url(public_logo_url, trusted_origins) == (
+            school_id,
+            filename,
+        ):
+            return
 
     from common.exceptions import NotFoundError, UnauthorizedError
     from common.models import SupportTicket, SupportTicketMessage

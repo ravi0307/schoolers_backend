@@ -288,18 +288,24 @@ class SupportTicketTests(unittest.TestCase):
 
     def test_gallery_media_cannot_be_served_through_support(self):
         # A gallery asset shares the school's directory but is not a support
-        # attachment, even when a ticket names its file.
-        self.db.add(
-            Media(
-                media_id=900, school_id=1, title="Draft", posted_by="Asha",
-                file_url="/api/v1/media/files/doc_1.pdf", media_kind="image",
+        # attachment, even when a ticket names its file. The file exists on
+        # disk so only the gallery-ownership check can produce the None.
+        with tempfile.TemporaryDirectory() as root:
+            image_dir = Path(root) / "1-green-valley" / "images"
+            image_dir.mkdir(parents=True)
+            (image_dir / "doc_1.pdf").write_bytes(b"gallery asset")
+            self.db.add(
+                Media(
+                    media_id=900, school_id=1, title="Draft", posted_by="Asha",
+                    file_url="/api/v1/media/files/doc_1.pdf", media_kind="image",
+                )
             )
-        )
-        self.db.commit()
-        ticket = self.open_ticket(
-            attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
-        )
-        self.assertIsNone(repo.attachment_path(self.db, ticket, "doc_1.pdf"))
+            self.db.commit()
+            ticket = self.open_ticket(
+                attachments=["/api/v1/schools/1/uploads/doc_1.pdf"]
+            )
+            with patch.object(settings, "UPLOAD_LOCAL_PATH", root):
+                self.assertIsNone(repo.attachment_path(self.db, ticket, "doc_1.pdf"))
 
     def test_gallery_thumbnail_cannot_be_served_through_support(self):
         # The separately stored thumbnail is a real file on disk, so only the
