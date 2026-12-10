@@ -2404,6 +2404,40 @@ class SupportTicketMessage(AuditColumnsMixin, Base):
     )
 
 
+class SupportTicketEvent(Base):
+    """Append-only activity trail for one support ticket.
+
+    The conversation answers "what was said"; this table answers "what
+    happened, by whom, and when" — created, replied, attachment added, status
+    moved. It never stores message bodies or credentials, only small JSON
+    details (field names, status transitions, attachment filenames), so the
+    Activity tab cannot leak a conversation through a second path.
+
+    Deliberately has no AuditColumnsMixin: events are immutable, so there is
+    no "modified_by/modified_at" to track. ``actor_name`` is denormalised at
+    write time for the same reason as ``created_by_name`` on the ticket.
+    """
+
+    __tablename__ = "support_ticket_events"
+
+    event_id = Column(Integer, primary_key=True)
+    ticket_id = Column(
+        Integer,
+        ForeignKey("support_tickets.ticket_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    actor_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    actor_role = Column(String(20))
+    actor_name = Column(String(100))
+    action = Column(String(40), nullable=False)
+    details = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("idx_support_ticket_events_ticket_created", "ticket_id", "created_at"),
+    )
+
+
 class EmailDelivery(AuditColumnsMixin, Base):
     """Durable record of one logical outbound email.
 

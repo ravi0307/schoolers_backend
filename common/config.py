@@ -45,6 +45,12 @@ class Settings(BaseSettings):
     # CORS
     CORS_ORIGINS: list[str] = ["*"]
 
+    # Public API origin(s) the deployment is reached on (the gateway). Used to
+    # recognize an absolute upload URL as the same file as its relative form.
+    # Comma-separated, e.g. "https://portal.example.com,https://www.example.com".
+    # Empty by default; localhost gateway origins are added automatically.
+    PUBLIC_API_ORIGINS: str = ""
+
     # Outbound email (notifications, etc.)
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587

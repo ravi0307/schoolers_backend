@@ -22,6 +22,7 @@ import warnings
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlparse
 
 from common.config import settings
 
@@ -115,6 +116,23 @@ def get_category_dir(school_id: int, school_name: str, category: str) -> Path:
     category_dir = school_dir / category
     category_dir.mkdir(parents=True, exist_ok=True)
     return category_dir
+
+
+def is_flat_upload_path(path: Path) -> bool:
+    """Whether a resolved path lives directly in a legacy flat upload directory.
+
+    The resolver's backward-compatibility fallback returns files straight from
+    the upload root or its sibling ``images`` directory — locations shared by
+    every school, where a filename alone identifies nothing about ownership.
+    Callers that serve files publicly must treat such paths as schoolless and
+    apply the broadest ticket-reference check.
+    """
+    root = Path(settings.UPLOAD_LOCAL_PATH)
+    flat_dirs = (root.resolve(), (root.parent / "images").resolve())
+    try:
+        return path.resolve().parent in flat_dirs
+    except OSError:
+        return False
 
 
 def _write_atomically(path: Path, data: bytes) -> None:
@@ -304,15 +322,15 @@ def resolve_upload_path(
         if path.is_file():
             return path
 
-    # 2. Backward compatibility: flat upload directory used before this
-    #    refactoring.  The old UPLOAD_LOCAL_PATH was
-    #    /Users/ravi/Desktop/schoolers/images, i.e. the parent of the new
-    #    media root with "images" appended.  We derive it from the configured
-    #    media root so the fallback stays correct even if the path is changed.
-    old_flat_dir = get_upload_dir().parent / "images"
-    flat_path = old_flat_dir / filename
-    if flat_path.is_file():
-        return flat_path
+    # 2. Backward compatibility: flat upload directories used before the
+    #    scoped layout existed. Older deployments stored files either directly
+    #    in the upload root or in a sibling "images" directory, so both are
+    #    checked. The README's upgrade steps preserve either location.
+    root = get_upload_dir()
+    for flat_dir in (root, root.parent / "images"):
+        flat_path = flat_dir / filename
+        if flat_path.is_file():
+            return flat_path
 
     raise FileNotFoundError(filename)
 
@@ -320,8 +338,25 @@ def resolve_upload_path(
 def resolve_document_path(filename: str, school_id: int, school_name: str | None = None) -> Path:
     """Find a school's document across directories left by school renames.
 
-    This read-only lookup is constrained to the school's numeric directory
-    prefix and its ``documents`` category. It intentionally avoids
+    Thin wrapper over :func:`resolve_scoped_upload_path` constrained to the
+    ``documents`` category, kept for the callers that only ever store documents.
+    """
+    return resolve_scoped_upload_path(
+        filename, school_id, school_name, categories=(CATEGORY_DOCUMENTS,)
+    )
+
+
+def resolve_scoped_upload_path(
+    filename: str,
+    school_id: int,
+    school_name: str | None = None,
+    categories: tuple[str, ...] = (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS),
+) -> Path:
+    """Find a school-scoped upload across categories and renamed directories.
+
+    This read-only lookup is constrained to directories whose name starts with
+    the school's numeric id, so a renamed school's files stay reachable without
+    opening another school's storage. It intentionally avoids
     ``get_category_dir`` because that helper creates missing directories.
     """
     if ".." in Path(filename).parts or "/" in filename or "\\" in filename:
@@ -348,13 +383,22 @@ def resolve_document_path(filename: str, school_id: int, school_name: str | None
         and re.fullmatch(r"[0-9]+-[a-z0-9-]+", directory.name)
     )
     for school_dir in dict.fromkeys(candidates):
-        document_dir = school_dir / CATEGORY_DOCUMENTS
-        try:
-            if not document_dir.resolve().is_relative_to(root_resolved):
+        for category in categories:
+            category_dir = school_dir / category
+            try:
+                if not category_dir.resolve().is_relative_to(root_resolved):
+                    continue
+            except OSError:
                 continue
-        except OSError:
-            continue
-        candidate = document_dir / filename
+            candidate = category_dir / filename
+            if candidate.is_file():
+                return candidate
+    # Legacy flat layout: before the per-school directories existed, files were
+    # stored directly in the upload root (or in the sibling "images" directory
+    # the old UPLOAD_LOCAL_PATH pointed at). Keep those URLs working after an
+    # upgrade, as the README's migration steps promise.
+    for flat_dir in (root, root.parent / "images"):
+        candidate = flat_dir / filename
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(filename)
@@ -623,3 +667,134 @@ def _validate_webm(data: bytes) -> None:
             return
         pos = payload_end
     raise invalid
+
+
+# URL pattern for local school uploads (exact path match for security).
+# Only rewrites exact server-minted paths: /api/v1/schools/{school_id}/uploads/{filename}
+_SCHOOL_UPLOAD_RE = re.compile(
+    r"^/api/v1/schools/(?P<school_id>\d+)/uploads/(?P<filename>[^/?#]+)$"
+)
+
+# School ids are small integers; reject absurdly long digit sequences before
+# int() so a stored reference cannot hit Python's integer-conversion limit.
+_MAX_SCHOOL_ID_DIGITS = 18
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _normalize_origin(origin: str | None) -> str:
+    """Normalize a scheme://host[:port] origin for comparison, or "" if invalid.
+
+    The effective port is normalised away when it is the scheme's default, so
+    ``https://example.com`` and ``https://example.com:443`` compare equal.
+    Origins carrying userinfo, a non-numeric/out-of-range port, or no host are
+    rejected rather than guessed at.
+    """
+    text = str(origin or "").strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        parsed = urlparse(text)
+        port = parsed.port  # raises ValueError for a malformed port
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+    if port is not None and not (0 < port < 65536):
+        return ""
+    effective = port if port is not None else _DEFAULT_PORTS.get(scheme)
+    host_part = f"[{host}]" if ":" in host else host
+    if effective is None or effective == _DEFAULT_PORTS.get(scheme):
+        return f"{scheme}://{host_part}"
+    return f"{scheme}://{host_part}:{effective}"
+
+
+def _public_api_origins() -> list[str]:
+    """The configured public API origins, split from their raw setting."""
+    raw = settings.PUBLIC_API_ORIGINS
+    if isinstance(raw, (list, tuple)):
+        return [str(origin) for origin in raw]
+    return [part.strip() for part in str(raw or "").split(",") if part.strip()]
+
+
+def trusted_api_origins(request_origin: str | None = None) -> tuple[str, ...]:
+    """Origins treated as this deployment's own API for absolute upload URLs.
+
+    Combines the explicitly configured ``PUBLIC_API_ORIGINS``, the localhost
+    gateway defaults used in development, and the current request origin (the
+    gateway strips Host, so the request origin alone is not enough behind it).
+    """
+    candidates = [
+        *_public_api_origins(),
+        f"http://localhost:{settings.GATEWAY_PORT}",
+        f"http://127.0.0.1:{settings.GATEWAY_PORT}",
+        request_origin,
+    ]
+    seen = set()
+    origins = []
+    for candidate in candidates:
+        normalized = _normalize_origin(candidate)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            origins.append(normalized)
+    return tuple(origins)
+
+
+def is_school_upload_url(
+    url: str, trusted_origins: tuple[str, ...] = ()
+) -> tuple[int, str] | None:
+    """Check if a URL is a local school upload path.
+
+    Returns (school_id, filename) if the URL matches the exact pattern
+    ``/api/v1/schools/<school_id>/uploads/<filename>``, otherwise None.
+
+    A relative path always matches. An absolute URL matches only when its
+    origin is one of ``trusted_origins`` (the deployment's own API origin), so
+    a same-origin absolute reference is treated exactly like its relative form
+    while unrelated external origins stay unmatched. Malformed strings,
+    legacy flat paths, and out-of-range ids all return None.
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme or parsed.netloc:
+        normalized = _normalize_origin(url)
+        trusted = {_normalize_origin(origin) for origin in trusted_origins if origin}
+        if not normalized or normalized not in trusted:
+            return None  # external (untrusted) URL
+    match = _SCHOOL_UPLOAD_RE.fullmatch(parsed.path)
+    if match is None:
+        return None
+    digits = match["school_id"]
+    if len(digits) > _MAX_SCHOOL_ID_DIGITS:
+        return None
+    try:
+        school_id = int(digits)
+    except ValueError:
+        return None
+    return school_id, match["filename"]
+
+
+def extract_upload_filename(
+    url: str, expected_school_id: int, trusted_origins: tuple[str, ...] = ()
+) -> str | None:
+    """Extract filename from a school upload URL if it belongs to the expected school.
+
+    Returns the filename only if ``url`` is a same-school upload path (relative,
+    or absolute on a trusted origin). Otherwise returns None (external URLs,
+    other schools, unparseable strings, or out-of-range ids do not match).
+    """
+    parsed = is_school_upload_url(url, trusted_origins)
+    if parsed is None:
+        return None
+    school_id, filename = parsed
+    if school_id != expected_school_id:
+        return None
+    return filename

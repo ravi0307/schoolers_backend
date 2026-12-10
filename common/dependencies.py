@@ -25,14 +25,9 @@ class CurrentUser:
     linked_person_id: int | None = None
 
 
-# async on purpose: a sync dependency runs in a threadpool with a copied
-# context, which would discard set_current_actor() below — as async it runs in
-# the request's event-loop context so the audit listener sees the actor.
-async def get_current_user(
-    authorization: str | None = Header(default=None),
-    db: Session = Depends(get_db),
-) -> CurrentUser:
-    if not authorization or not authorization.lower().startswith("bearer "):
+def _user_from_authorization(authorization: str) -> CurrentUser:
+    """Decode a Bearer header into the session's CurrentUser (or raise 401)."""
+    if not authorization.lower().startswith("bearer "):
         raise UnauthorizedError("Missing or malformed Authorization header")
     token = authorization.split(" ", 1)[1]
     try:
@@ -49,6 +44,34 @@ async def get_current_user(
         school_id=payload.get("school_id"),
         linked_person_id=payload.get("linked_person_id"),
     )
+
+
+# async on purpose: a sync dependency runs in a threadpool with a copied
+# context, which would discard set_current_actor() below — as async it runs in
+# the request's event-loop context so the audit listener sees the actor.
+async def get_current_user(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> CurrentUser:
+    if not authorization:
+        raise UnauthorizedError("Missing or malformed Authorization header")
+    return _user_from_authorization(authorization)
+
+
+async def get_optional_current_user(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> CurrentUser | None:
+    """Like get_current_user, but an absent header yields None instead of 401.
+
+    For public routes that must tighten only for a known subset of files (e.g.
+    uploads a support ticket references): an anonymous caller stays anonymous,
+    while anything that looks like an attempted login is still validated, so a
+    malformed or expired token is reported rather than silently ignored.
+    """
+    if not authorization:
+        return None
+    return _user_from_authorization(authorization)
 
 
 def require_role(*allowed_roles: str):

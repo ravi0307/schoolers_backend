@@ -1,21 +1,33 @@
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.authz import SUBMASTER_ROLE
 from common.authz import is_school_admin
-from common.dependencies import require_role, require_examinations_enabled, CurrentUser
-from common.exceptions import NotFoundError, ForbiddenError, AppError
+from common.dependencies import (
+    require_role,
+    require_examinations_enabled,
+    get_optional_current_user,
+    CurrentUser,
+)
+from common.exceptions import (
+    NotFoundError,
+    ForbiddenError,
+    AppError,
+)
+from common.support_access import guard_support_referenced_file
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
     CATEGORY_DOCUMENTS,
     CATEGORY_IMAGES,
     CATEGORY_VIDEOS,
+    is_flat_upload_path,
     media_type_for_filename,
     resolve_upload_path,
     save_document,
     save_image,
+    trusted_api_origins,
 )
 import repository as repo
 from common.models import School
@@ -136,14 +148,27 @@ async def upload_student_document(
 
 
 @router.get("/{school_id}/uploads/{filename}")
-def serve_school_upload(school_id: int, filename: str, db: Session = Depends(get_db)):
+def serve_school_upload(
+    school_id: int,
+    filename: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser | None = Depends(get_optional_current_user),
+):
     """Serve any file uploaded for one school.
 
     The legacy /uploads/{filename} route resolves the school from the logo_url
     column, which only works for logos. Documents are not referenced there,
     so their URLs carry the school id and are resolved directly.
+
+    The route stays public for ordinary school files (logos must render in
+    <img> tags without a token). But when a support ticket references the
+    file, it is served only to callers who could read that ticket — the same
+    scope rule the support API applies, enforced here too so a shared URL
+    cannot leak a ticket's attachment to whoever guesses it.
     """
     school = _get_or_404(db, school_id)
+    path = None
     for category in (CATEGORY_DOCUMENTS, CATEGORY_IMAGES, CATEGORY_VIDEOS):
         try:
             path = resolve_upload_path(
@@ -154,12 +179,36 @@ def serve_school_upload(school_id: int, filename: str, db: Session = Depends(get
             )
         except FileNotFoundError:
             continue
-        return FileResponse(path, media_type=media_type_for_filename(filename))
-    raise NotFoundError("File not found")
+        break
+    if path is None:
+        raise NotFoundError("File not found")
+    # The guard needs the resolved location first: a file inside this school's
+    # own directory is only referenced by this school's tickets, but the legacy
+    # flat fallback is shared by every school, so the check must span them all.
+    guard_school = None if is_flat_upload_path(path) else school.school_id
+    guard_support_referenced_file(
+        db,
+        current_user,
+        filename,
+        guard_school,
+        trusted_origins=_request_origins(request),
+        public_logo_url=school.logo_url,
+    )
+    return FileResponse(path, media_type=media_type_for_filename(filename))
+
+
+def _request_origins(request: Request) -> tuple[str, ...]:
+    """The public origin(s) this upload route is reached on."""
+    return trusted_api_origins(str(request.base_url))
 
 
 @router.get("/uploads/{filename}")
-def serve_upload(filename: str, db: Session = Depends(get_db)):
+def serve_upload(
+    filename: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser | None = Depends(get_optional_current_user),
+):
     # Look up the school that owns this file so we can resolve the
     # school-scoped storage path. Falls back to the legacy flat directory
     # for files uploaded before this refactoring.
@@ -177,6 +226,18 @@ def serve_upload(filename: str, db: Session = Depends(get_db)):
         )
     except FileNotFoundError:
         raise NotFoundError("File not found") from None
+    # The legacy route is anonymous for ordinary school files (logos render in
+    # <img> tags without a token), but the resolver's flat fallback is shared
+    # by every school — so a ticket-referenced file must never be served here
+    # without the same visibility check the scoped route applies.
+    guard_support_referenced_file(
+        db,
+        current_user,
+        filename,
+        None,
+        trusted_origins=_request_origins(request),
+        public_logo_url=school.logo_url if school else None,
+    )
     return FileResponse(path, media_type=media_type_for_filename(filename))
 
 

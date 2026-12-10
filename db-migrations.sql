@@ -2082,3 +2082,118 @@ CREATE INDEX IF NOT EXISTS idx_learning_resources_class
 -- Mirrors db-migration-my-profile.sql.
 ALTER TABLE IF EXISTS schoolers.users
     ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(255);
+
+-- ============================================================================
+-- SUPPORT INBOX: ticket activity trail
+-- ============================================================================
+-- Mirrors db-migration-support-inbox.sql. Append-only "what happened" log
+-- behind the Activity tab; never stores message bodies or credentials.
+
+ALTER TABLE IF EXISTS schoolers.support_tickets
+    ADD COLUMN IF NOT EXISTS category VARCHAR(60);
+
+CREATE TABLE IF NOT EXISTS schoolers.support_ticket_events (
+    event_id      SERIAL PRIMARY KEY,
+    ticket_id     INTEGER NOT NULL
+                  REFERENCES schoolers.support_tickets(ticket_id) ON DELETE CASCADE,
+    actor_user_id INTEGER
+                  REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    actor_role    VARCHAR(20),
+    actor_name    VARCHAR(100),
+    action        VARCHAR(40) NOT NULL,
+    details       JSON NOT NULL DEFAULT '{}',
+    -- UTC-normalized: an offset-free wall-clock value from a daylight-saving
+    -- session timezone could order committed transitions backwards across a
+    -- fall-back hour; now() AT TIME ZONE 'UTC' keeps one absolute timeline.
+    created_at    TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'UTC')
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_ticket_events_ticket_created
+    ON schoolers.support_ticket_events (ticket_id, created_at);
+
+-- The actor's role is snapshotted from the ticket's opening message, not the
+-- user's current role: an account promoted or deactivated after opening a
+-- ticket must still appear as the role it had when it wrote it. Falls back to
+-- the user's current role only if a ticket has no messages.
+--
+-- Timestamps: ticket.created_at and support_ticket_messages.created_at are
+-- timezone-naive columns written through the session default now() — they
+-- hold wall-clock time from the session's timezone (Asia/Kolkata on this
+-- deployment). Live events are written on the UTC timeline
+-- (clock_timestamp() AT TIME ZONE 'UTC' in support_service). The backfill
+-- therefore converts IST -> UTC explicitly; the double AT TIME ZONE makes
+-- the result independent of whichever session runs this migration.
+
+INSERT INTO schoolers.support_ticket_events
+    (ticket_id, actor_user_id, actor_role, actor_name, action, details, created_at)
+SELECT
+    t.ticket_id,
+    t.created_by,
+    COALESCE(opening.author_role, u.role),
+    t.created_by_name,
+    'ticket.created',
+    json_build_object('subject', t.subject),
+    (t.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC'
+FROM schoolers.support_tickets t
+LEFT JOIN schoolers.users u ON u.user_id = t.created_by
+LEFT JOIN LATERAL (
+    SELECT m.author_role
+    FROM schoolers.support_ticket_messages m
+    WHERE m.ticket_id = t.ticket_id
+    ORDER BY m.created_at, m.message_id
+    LIMIT 1
+) opening ON TRUE
+WHERE NOT EXISTS (
+    SELECT 1 FROM schoolers.support_ticket_events e
+    WHERE e.ticket_id = t.ticket_id AND e.action = 'ticket.created'
+);
+
+-- Rows an earlier run inserted as the unchanged naive copy are converted too
+-- (the NOT EXISTS guard skips them). Equality with the source keeps the
+-- statement idempotent: once shifted, the event no longer matches the naive
+-- source value, so a re-run converts nothing twice.
+UPDATE schoolers.support_ticket_events e
+SET created_at = (e.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC'
+FROM schoolers.support_tickets t
+WHERE t.ticket_id = e.ticket_id
+  AND e.action = 'ticket.created'
+  AND e.created_at = t.created_at;
+
+-- A ticket's first message is its description, recorded live as ticket.created
+-- (never message.added), so the backfill replays replies only.
+--
+-- support_ticket_messages.created_at is session-local (Asia/Kolkata) wall time,
+-- converted to UTC like the ticket_created backfill above.
+
+INSERT INTO schoolers.support_ticket_events
+    (ticket_id, actor_user_id, actor_role, actor_name, action, details, created_at)
+SELECT
+    m.ticket_id,
+    m.author_user_id,
+    m.author_role,
+    m.author_name,
+    'message.added',
+    json_build_object('message_id', m.message_id),
+    (m.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC'
+FROM schoolers.support_ticket_messages m
+WHERE m.message_id NOT IN (
+    SELECT DISTINCT ON (ticket_id) message_id
+    FROM schoolers.support_ticket_messages
+    ORDER BY ticket_id, created_at, message_id
+)
+  AND NOT EXISTS (
+    SELECT 1 FROM schoolers.support_ticket_events e
+    WHERE e.ticket_id = m.ticket_id
+      AND e.action = 'message.added'
+      AND (e.details->>'message_id') = m.message_id::text
+  );
+
+-- Convert the naive copies an earlier run inserted (same guard as above, keyed
+-- on the message's created_at).
+UPDATE schoolers.support_ticket_events e
+SET created_at = (e.created_at AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'UTC'
+FROM schoolers.support_ticket_messages m
+WHERE m.message_id = (e.details->>'message_id')::integer
+  AND e.ticket_id = m.ticket_id
+  AND e.action = 'message.added'
+  AND e.created_at = m.created_at;

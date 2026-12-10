@@ -67,7 +67,7 @@ def build_teacher(staff_id=1, school_id=1):
 class AuditColumnsEverywhereTests(unittest.TestCase):
     # Tables that are intentionally exempt from modified_by/modified_at audit
     # because they serve a different purpose (append-only event logs, etc.)
-    AUDIT_EXEMPT_TABLES = {"school_audit_log"}
+    AUDIT_EXEMPT_TABLES = {"school_audit_log", "support_ticket_events"}
 
     def test_every_domain_table_has_modified_by_and_modified_at(self):
         mapped_tables = list(Base.metadata.tables.values())
