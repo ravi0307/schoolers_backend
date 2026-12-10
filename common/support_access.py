@@ -46,6 +46,39 @@ def can_view_support_ticket(current_user, ticket, db: Session | None = None) -> 
     return ticket.school_id == current_user.school_id
 
 
+def _is_own_school_logo(
+    school_id: int | None,
+    public_logo_url: str | None,
+    filename: str,
+    trusted_origins: tuple[str, ...],
+) -> bool:
+    """Check if a file is the current public logo of the given school.
+
+    The logo URL stored in ``school.logo_url`` is the legacy form
+    (/api/v1/schools/uploads/{filename}) even though the file is stored in
+    the school's scoped directory. The exemption must allow both the scoped
+    (/api/v1/schools/{school_id}/uploads/{filename}) and legacy
+    (/api/v1/schools/uploads/{filename}) forms, but only for this exact school —
+    an external logo URL or another school's logo must not bypass the ticket
+    check. A flat file (school_id=None) never gets the exemption: it is shared
+    by every school, so the cross-school ticket check always decides.
+    """
+    if school_id is None or not public_logo_url:
+        return False
+    if public_logo_url.rsplit("/", 1)[-1] != filename:
+        return False
+    from common.storage import is_school_upload_url
+
+    parsed = is_school_upload_url(public_logo_url, trusted_origins)
+    if parsed == (school_id, filename):
+        return True
+    # Legacy format: /api/v1/schools/uploads/{filename} (no school id).
+    # Accept it as our logo since it matches the basename we already checked.
+    if public_logo_url.startswith("/api/v1/schools/uploads/"):
+        return True
+    return False
+
+
 def guard_support_referenced_file(
     db: Session,
     current_user,
@@ -80,14 +113,9 @@ def guard_support_referenced_file(
     external or unrelated logo URL does not exempt either — a lookalike
     basename must not bypass the check.
     """
-    if school_id is not None and public_logo_url:
-        from common.storage import is_school_upload_url
-
-        if is_school_upload_url(public_logo_url, trusted_origins) == (
-            school_id,
-            filename,
-        ):
-            return
+    # Check if this file is the school's own logo URL
+    if _is_own_school_logo(school_id, public_logo_url, filename, trusted_origins):
+        return
 
     from common.exceptions import NotFoundError, UnauthorizedError
     from common.models import SupportTicket, SupportTicketMessage

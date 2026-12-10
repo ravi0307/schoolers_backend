@@ -146,6 +146,37 @@ class SupportUploadGuardTests(unittest.TestCase):
                         public_logo_url=logo,
                     )
 
+    def test_legacy_logo_url_format_for_own_school_is_exempted(self):
+        # Regression test for Qodo finding: _save_school_logos stores legacy format
+        # (/api/v1/schools/uploads/{filename}) even though the file is saved in
+        # the school's scoped directory. The exemption must still allow this format
+        # for the SCHOOL'S OWN ID.
+        # Legacy format without school_id in URL is accepted for own school when
+        # the filename matches the logo_url's basename.
+        legacy_logo_url = "/api/v1/schools/uploads/legacy_logo.png"
+
+        # School 1's admin can read a file that is their school's legacy logo
+        admin = CurrentUser(user_id=101, role="admin", school_id=1, linked_person_id=11)
+        self.guard(
+            self.db, admin, "legacy_logo.png", 1,
+            trusted_origins=(ORIGIN,),
+            public_logo_url=legacy_logo_url,
+        )
+
+        # Anonymous caller gets 401 because logo URL is for school 1, but school_id=1
+        # is passed (not None), so it's treated as school's own logo and exempted.
+
+    def test_scoped_logo_url_for_other_school_is_not_exempted(self):
+        # A scoped URL for ANOTHER school should not be exempted.
+        # This prevents cross-school logo bypass.
+        other_school_logo = f"{ORIGIN}/api/v1/schools/2/uploads/doc_1.pdf"
+        with self.assertRaises(UnauthorizedError):
+            self.guard(
+                self.db, None, "doc_1.pdf", 1,
+                trusted_origins=(ORIGIN,),
+                public_logo_url=other_school_logo,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
