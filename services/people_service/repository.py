@@ -121,6 +121,7 @@ def teacher_response(staff: Staff) -> dict:
         "present_address": staff.present_address,
         "permanent_address": staff.permanent_address,
         "date_of_birth": staff.date_of_birth,
+        "date_of_joining": staff.date_of_joining,
         "emergency_number": staff.emergency_number,
         "gender": staff.gender,
         "is_active": staff.is_active,

@@ -552,6 +552,8 @@ class Staff(AuditColumnsMixin, Base):
     phone = Column(String(30))
     email = Column(String(120))
     date_of_birth = Column(Date)
+    # Employment start date (nullable so legacy rows stay valid until backfilled).
+    date_of_joining = Column(Date)
     marital_status = Column(String(20))
     gender = Column(String(20))
     present_address = Column(String(255))
