@@ -179,6 +179,8 @@ class BackendContractTests(unittest.TestCase):
             "promotions",
             "results",
             "teachers",
+            "teacher-responsibilities",
+            "teacher-permissions",
             "staff",
             "students",
             "timetable",
