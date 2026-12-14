@@ -50,6 +50,11 @@ from common.security import generate_temp_password, hash_password
 TEACHER_PERSON_TYPE = "teacher"
 
 
+# Fields that may be explicitly set to null via PATCH to clear their value.
+# For other fields, None in PATCH means "omitted, leave unchanged".
+CLEARABLE_NULL_FIELDS = {"date_of_joining"}
+
+
 def _fmt_value(db: Session, field: str, value) -> str:
     if field == "class_id":
         row = db.query(SchoolClass.name).filter(
@@ -69,7 +74,8 @@ def _fmt_value(db: Session, field: str, value) -> str:
 def _changed_fields(db: Session, obj, data: dict) -> list[tuple[str, object, object]]:
     changes = []
     for k, v in data.items():
-        if v is None:
+        # date_of_joining can be cleared explicitly: None is a valid change.
+        if v is None and k not in CLEARABLE_NULL_FIELDS:
             continue
         old = getattr(obj, k, None)
         if str(old) != str(v):
@@ -180,7 +186,8 @@ def update_teacher(db: Session, staff: Staff, data: dict) -> dict:
     changes = _changed_fields(db, staff, data)
     old_email = staff.email
     for k, v in data.items():
-        if v is not None:
+        # date_of_joining can be cleared explicitly: None is a valid value.
+        if v is not None or k in CLEARABLE_NULL_FIELDS:
             setattr(staff, k, v)
     staff.person_type = TEACHER_PERSON_TYPE
     db.commit()
@@ -569,7 +576,8 @@ def update_staff(db: Session, staff: Staff, data: dict) -> Staff:
     old_label = staff.role
     old_active = staff.is_active
     for k, v in data.items():
-        if v is not None:
+        # date_of_joining can be cleared explicitly: None is a valid value.
+        if v is not None or k in CLEARABLE_NULL_FIELDS:
             setattr(staff, k, v)
     if staff.person_type == "pilot" and not is_subadmin_label(staff.role):
         _sync_pilot_from_staff(db, staff)
