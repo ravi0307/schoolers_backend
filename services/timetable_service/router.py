@@ -6,13 +6,33 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.dependencies import require_role, require_school_scope, CurrentUser
 from common.exceptions import NotFoundError
+from common import teacher_scope
 import repository as repo
 from schemas import (
+    TeacherTimetableDayRead, TeacherTimetableWeekRead,
     TimetableDateRead,
     TimetableEntryRead, TimetableEntryUpdate, TimetableWeekCreate, TimetableWeekRead,
 )
 
 router = APIRouter(prefix="/timetable", tags=["timetable"])
+
+
+def _assert_class_read_scope(
+    db: Session, school_id: int, class_id: int, current_user: CurrentUser
+) -> None:
+    """Teachers only read classes they actually coordinate or teach.
+
+    Parents and admins keep the existing school-scoped access. A teacher denied
+    by responsibility gets the same 404 as an unknown class, so the endpoint
+    never confirms that the class exists.
+    """
+    if current_user.role != "teacher":
+        return
+    staff_id = teacher_scope.require_teacher_actor(current_user)
+    if not teacher_scope.can_monitor_class(
+        db, staff_id, class_id, school_id=school_id
+    ):
+        raise NotFoundError("Class not found")
 
 
 @router.get("/class/{class_id}", response_model=list[TimetableEntryRead])
@@ -26,6 +46,7 @@ def get_class_timetable(
     # school's class timetable to any authenticated parent/teacher/admin.
     if not repo.get_class_in_school(db, class_id, school_id):
         raise NotFoundError("Class not found")
+    _assert_class_read_scope(db, school_id, class_id, current_user)
     return repo.get_class_timetable(db, class_id, school_id)
 
 
@@ -44,6 +65,7 @@ def get_class_week(
     """
     if not repo.get_class_in_school(db, class_id, school_id):
         raise NotFoundError("Class not found")
+    _assert_class_read_scope(db, school_id, class_id, current_user)
     return repo.get_class_week(db, class_id, school_id, week_start)
 
 
@@ -63,7 +85,41 @@ def get_class_day(
     """
     if not repo.get_class_in_school(db, class_id, school_id):
         raise NotFoundError("Class not found")
+    _assert_class_read_scope(db, school_id, class_id, current_user)
     return repo.get_class_day(db, class_id, school_id, day)
+
+
+@router.get("/teacher/me/week", response_model=TeacherTimetableWeekRead)
+def get_my_teacher_week(
+    week_start: date | None = None,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """The signed-in teacher's own week, with holidays resolved by date.
+
+    The staff id is derived from the token's linked person record; no teacher
+    or class id is accepted from the caller. ``week_start`` may be any day in
+    the desired week and is normalised to that week's Monday.
+    """
+    staff_id = teacher_scope.require_teacher_actor(current_user)
+    return repo.get_teacher_week(db, school_id, staff_id, week_start)
+
+
+@router.get("/teacher/me/day", response_model=TeacherTimetableDayRead)
+def get_my_teacher_day(
+    day: date = Query(...),
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("teacher")),
+):
+    """The signed-in teacher's effective schedule for one date.
+
+    Only active entries are returned: a holiday clears the day unless an entry
+    is explicitly marked as an extra class.
+    """
+    staff_id = teacher_scope.require_teacher_actor(current_user)
+    return repo.get_teacher_day(db, school_id, staff_id, day)
 
 
 @router.post("/class/{class_id}/period", response_model=list[TimetableEntryRead], status_code=201)
@@ -132,6 +188,14 @@ def get_entry(
     entry = repo.get_entry(db, entry_id, school_id)
     if not entry:
         raise NotFoundError("Timetable entry not found")
+    if current_user.role == "teacher":
+        staff_id = teacher_scope.require_teacher_actor(current_user)
+        if not teacher_scope.can_monitor_class(
+            db, staff_id, entry.class_id, school_id=school_id
+        ):
+            # Same 404 as an unknown entry: an unauthorized teacher must not
+            # learn that the entry exists.
+            raise NotFoundError("Timetable entry not found")
     return entry
 
 

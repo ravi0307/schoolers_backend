@@ -1,5 +1,5 @@
 import re
-from datetime import date
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
@@ -16,6 +16,7 @@ class TeacherCreate(BaseModel):
     present_address: str | None = None
     permanent_address: str | None = None
     date_of_birth: date | None = None
+    date_of_joining: date | None = None
     emergency_number: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -38,6 +39,7 @@ class TeacherUpdate(BaseModel):
     present_address: str | None = None
     permanent_address: str | None = None
     date_of_birth: date | None = None
+    date_of_joining: date | None = None
     emergency_number: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -68,6 +70,7 @@ class TeacherRead(BaseModel):
     present_address: str | None
     permanent_address: str | None
     date_of_birth: date | None
+    date_of_joining: date | None
     emergency_number: str | None
     gender: str | None
     is_active: bool
@@ -93,6 +96,8 @@ class StaffCreate(BaseModel):
         validation_alias=AliasChoices("email", "email_id"),
     )
     date_of_birth: date
+    # Employment start date; optional on create so imports can omit it.
+    date_of_joining: date | None = None
     marital_status: str = Field(min_length=1)
     gender: str = Field(min_length=1)
     present_address: str
@@ -131,6 +136,7 @@ class StaffUpdate(BaseModel):
         validation_alias=AliasChoices("email", "email_id"),
     )
     date_of_birth: date | None = None
+    date_of_joining: date | None = None
     marital_status: str | None = Field(default=None, min_length=1)
     gender: str | None = Field(default=None, min_length=1)
     present_address: str | None = None
@@ -165,6 +171,7 @@ class StaffRead(BaseModel):
     phone: str | None
     email: str | None
     date_of_birth: date | None
+    date_of_joining: date | None
     marital_status: str | None
     gender: str | None
     present_address: str | None
@@ -327,6 +334,75 @@ class StudentsSummary(BaseModel):
     not_marked_today: int
 
 
+# ---- Teacher Portal: student directory -------------------------------------
+
+
+class TeacherStudentRead(BaseModel):
+    """Teacher-safe projection of a student.
+
+    Deliberately excludes identity documents and every parent/guardian field:
+    a teacher needs the roster and classroom context, not a family record.
+    """
+
+    student_id: int
+    school_id: int
+    class_id: int
+    class_name: str | None = None
+    admission_no: str
+    roll_number: str | None = None
+    name: str
+    date_of_birth: date | None = None
+    gender: str | None = None
+    photo_url: str | None = None
+    present_today: bool
+    attendance_status: str | None = None
+    is_active: bool = True
+
+    class Config:
+        extra = "forbid"
+
+
+class TeacherDirectorySummary(BaseModel):
+    my_classes: int
+    total_students: int
+    average_attendance: float | None = None
+    # No verified teacher-scoped marks aggregate exists yet; stay null rather
+    # than presenting an invented or school-wide number as a class average.
+    class_average: float | None = None
+
+
+class TeacherStudentListResponse(BaseModel):
+    students: list[TeacherStudentRead]
+    total: int
+    page: int
+    page_size: int
+    summary: TeacherDirectorySummary
+
+
+class TeacherSubjectAccess(BaseModel):
+    subject_id: int
+    subject_name: str | None = None
+    ownership: Literal["teaches", "read_only"]
+
+
+class TeacherAttendanceSummary(BaseModel):
+    percent: float | None = None
+    present: int = 0
+    absent: int = 0
+    leave: int = 0
+    total_marked: int = 0
+    date_from: date
+    date_to: date
+
+
+class TeacherStudentDetailRead(TeacherStudentRead):
+    class_teacher_name: str | None = None
+    academic_year_id: int | None = None
+    academic_year_name: str | None = None
+    subjects: list[TeacherSubjectAccess] = Field(default_factory=list)
+    attendance: TeacherAttendanceSummary | None = None
+
+
 class TeacherClassSubjectCreate(BaseModel):
     # staff_id is the stored key; teacher_id is accepted as an alias so existing
     # clients keep working now that the teachers table is gone.
@@ -334,20 +410,57 @@ class TeacherClassSubjectCreate(BaseModel):
     class_id: int
     subject_id: int
     is_class_teacher: bool = False
+    academic_year_id: int | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    is_active: bool = True
+
+
+class ClassTeacherAssignmentCreate(BaseModel):
+    staff_id: int = Field(validation_alias=AliasChoices("staff_id", "teacher_id"))
+    class_id: int
+    academic_year_id: int | None = None
+    responsibility_type: Literal["primary", "assistant", "substitute"] = "primary"
+    valid_from: date | None = None
+    valid_to: date | None = None
+    is_active: bool = True
+
+
+class TeacherPermissionCreate(BaseModel):
+    staff_id: int = Field(validation_alias=AliasChoices("staff_id", "teacher_id"))
+    permission_key: Literal["school_broadcast", "approve_leave", "manage_timetable"]
 
 
 # ---- Promotion and carry-forward (Phase 5) ----
 
 
 class ClassMapEntry(BaseModel):
+    """One source→destination class mapping.
+
+    `source_year_id`/`target_year_id` identify the promotion cycle and are
+    required when saving a mapping. Preview/commit payloads reuse this model
+    for the inline map, where the years live on the parent object, so they
+    stay optional here.
+    """
     from_class_id: int
     to_class_id: int
+    source_year_id: int | None = None
+    target_year_id: int | None = None
+
+
+class PromotionOptions(BaseModel):
+    """Options that control promotion behavior."""
+    create_enrollment: bool = True
+    carry_forward_electives: bool = True
+    keep_records: bool = True
+    notify_parents: bool = False
 
 
 class PromotionPreview(BaseModel):
     source_year_id: int | None = None
     target_year_id: int
     class_map: list[ClassMapEntry] = []
+    options: PromotionOptions = PromotionOptions()
 
 
 class PromotionProposedRow(BaseModel):
@@ -356,18 +469,25 @@ class PromotionProposedRow(BaseModel):
     from_class_id: int | None
     to_class_id: int | None
     suggested_status: str
+    exception_reason: str | None = None
 
 
 class PromotionPreviewResult(BaseModel):
     proposed: list[PromotionProposedRow]
     exceptions: list[dict]
     already_done: list[int]
+    # KPI counts for the dashboard
+    total_students: int = 0
+    eligible_students: int = 0
+    exception_count: int = 0
+    class_mappings_count: int = 0
 
 
 class PromotionAssignment(BaseModel):
     student_id: int
     to_class_id: int | None = None
     status: Literal["promoted", "retained", "transferred", "withdrawn", "new", "enrolled"]
+    remarks: str | None = None
 
 
 class PromotionCommit(BaseModel):
@@ -375,6 +495,25 @@ class PromotionCommit(BaseModel):
     target_year_id: int
     assignments: list[PromotionAssignment]
     idempotency_key: str
+    options: PromotionOptions = PromotionOptions()
+    class_map: list[ClassMapEntry] = []
+
+
+class IndividualPromotionRequest(BaseModel):
+    """One-off administrative promotion for a single student.
+
+    `remarks` is mandatory: an individual decision is an explicit
+    administrative act and must say why (e.g. "promoted on merit",
+    "retained — incomplete results", "manual review").
+    """
+    student_id: int
+    target_year_id: int
+    source_year_id: int | None = None
+    class_map: list[ClassMapEntry] = []
+    status: Literal["promoted", "retained", "transferred", "withdrawn", "new", "enrolled"]
+    to_class_id: int | None = None
+    remarks: str = Field(min_length=1)
+    options: PromotionOptions = PromotionOptions()
 
 
 class PromotionBatchRead(BaseModel):
@@ -384,9 +523,35 @@ class PromotionBatchRead(BaseModel):
     target_year_id: int
     status: str
     applied: int = 0
+    created_at: datetime | None = None
+    created_by: int | None = None
+    options: dict | None = None
 
     class Config:
         from_attributes = True
+
+
+class PromotionBatchDetail(BaseModel):
+    batch_id: int
+    school_id: int
+    source_year_id: int | None
+    target_year_id: int
+    status: str
+    applied: int = 0
+    created_at: datetime | None = None
+    created_by: int | None = None
+    options: dict | None = None
+    class_map: list[ClassMapEntry] = []
+    rows: list[dict] = []
+    counts: dict = {}
+
+
+# Pagination schemas
+class PaginatedPromotionBatches(BaseModel):
+    items: list[PromotionBatchRead]
+    total: int
+    page: int
+    page_size: int
 
 
 # ---- Student subject enrollment reads/writes (Phase 5) ----

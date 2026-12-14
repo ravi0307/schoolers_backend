@@ -194,6 +194,7 @@ class StopRead(BaseModel):
     drop_order: int | None
     pickup_stop_id: int | None = None
     drop_stop_id: int | None = None
+    is_active: bool = True
 
 
 
@@ -446,7 +447,12 @@ class VehicleMonitorTripRead(BaseModel):
 
 
 class ParentTripRead(TripSummaryRead):
-    """A completed trip as seen by a parent: trip facts + this child's snapshot."""
+    """A trip as seen by a parent: trip facts + this child's own snapshot.
+
+    Scheduled times are the route's own recorded stop times for the trip's
+    direction. They are strings ("07:45") exactly as stored, and stay None when
+    the route has no stops for that direction - nothing is invented here.
+    """
 
     boarding_status: str  # 'pending' | 'picked' | 'did_not_board'
     boarding_at: datetime | None = None
@@ -456,6 +462,47 @@ class ParentTripRead(TripSummaryRead):
     drop_at: datetime | None = None
     drop_stop_id: int | None = None
     drop_stop_name: str | None = None
+    scheduled_start: str | None = None
+    scheduled_end: str | None = None
+    scheduled_time: str | None = None
+
+
+class ParentTripStudentRead(BaseModel):
+    """The child a parent detail view is about. School name is the trip's own
+    school, resolved server-side; the client never supplies it."""
+
+    student_id: int
+    name: str
+    class_name: str | None = None
+    photo_url: str | None = None
+    admission_no: str | None = None
+    school_name: str | None = None
+
+
+class ParentTripStopProgressRead(BaseModel):
+    """One genuinely recorded stop-progress row. No rows are synthesized for
+    stops the pilot never logged."""
+
+    stop_id: int
+    stop_name: str
+    stop_order: int | None = None
+    stop_type: str | None = None
+    scheduled_time: str | None = None
+    arrived_at: datetime | None = None
+    pickup_completed_at: datetime | None = None
+    drop_completed_at: datetime | None = None
+    is_completed: bool = False
+
+
+class ParentTripDetailRead(ParentTripRead):
+    """One of the parent's own child's trips, with the child identity and the
+    journey's recorded stop progress. Remarks/incidents are not stored by the
+    transport service, so they are intentionally absent rather than faked."""
+
+    student: ParentTripStudentRead
+    cancellation_reason: str | None = None
+    reopened_at: datetime | None = None
+    stop_progress: list[ParentTripStopProgressRead] = Field(default_factory=list)
 
 
 class PilotStudentRead(BaseModel):

@@ -65,16 +65,24 @@ def build_teacher(staff_id=1, school_id=1):
 
 
 class AuditColumnsEverywhereTests(unittest.TestCase):
+    # Tables that are intentionally exempt from modified_by/modified_at audit
+    # because they serve a different purpose (append-only event logs, etc.)
+    AUDIT_EXEMPT_TABLES = {"school_audit_log"}
+
     def test_every_domain_table_has_modified_by_and_modified_at(self):
         mapped_tables = list(Base.metadata.tables.values())
         self.assertGreater(len(mapped_tables), 25)
         for table in mapped_tables:
             with self.subTest(table=table.name):
+                if table.name in self.AUDIT_EXEMPT_TABLES:
+                    continue
                 self.assertIn("modified_by", table.c)
                 self.assertIn("modified_at", table.c)
 
     def test_modified_by_references_users_on_every_table(self):
         for table in Base.metadata.tables.values():
+            if table.name in self.AUDIT_EXEMPT_TABLES:
+                continue
             fk = table.c.modified_by.foreign_keys
             with self.subTest(table=table.name):
                 self.assertEqual(len(fk), 1)

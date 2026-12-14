@@ -1,4 +1,4 @@
-from datetime import date, time
+from datetime import date, datetime, time
 from typing import Literal
 
 from pydantic import BaseModel
@@ -32,6 +32,78 @@ class ClassAttendanceSummary(BaseModel):
     present: int
     absent: int
     total: int
+
+
+class AttendanceSessionOne(BaseModel):
+    student_id: int
+    status: Literal["Present", "Absent", "Unmarked"]
+
+
+class AttendanceSessionCreate(BaseModel):
+    class_id: int
+    date: date
+    subject_id: int | None = None
+    entries: list[AttendanceSessionOne]
+
+
+class AttendanceSheetRow(BaseModel):
+    student_id: int
+    student_name: str
+    roll_number: str | None = None
+    admission_no: str | None = None
+    status: str
+    workflow_status: str
+    marked_by: int | None = None
+    session_id: int | None = None
+    date: date
+
+
+class AttendanceHistoryRead(BaseModel):
+    history_id: int
+    attendance_id: int
+    student_id: int
+    class_id: int
+    date: date
+    old_status: str | None = None
+    new_status: str
+    changed_by: int | None = None
+    reason: str | None = None
+    created_at: datetime | None = None
+
+
+class AttendanceRangeStudent(BaseModel):
+    student_id: int
+    student_name: str
+    roll_number: str | None = None
+    admission_no: str | None = None
+    present: int
+    absent: int
+    unmarked_days: int
+    marked_days: int
+    percentage: int
+
+
+class AttendanceRangeRead(BaseModel):
+    class_id: int
+    date_from: date
+    date_to: date
+    present: int
+    absent: int
+    marked_days: int
+    students: list[AttendanceRangeStudent]
+
+
+class AttendanceCorrectionCreate(BaseModel):
+    attendance_id: int
+    # A correction must resolve to a final marked state. "Unmarked" is a
+    # pre-submission state and can never be the outcome of a correction.
+    requested_status: Literal["Present", "Absent"]
+    reason: str
+
+
+class AttendanceCorrectionDecision(BaseModel):
+    approve: bool
+    decision_note: str | None = None
 
 
 class StaffAttendanceMarkOne(BaseModel):

@@ -8,8 +8,8 @@ from sqlalchemy.orm import Session
 
 from common.config import settings
 from common.database import get_db
-from common.dependencies import CurrentUser, require_role, require_school_scope
-from common.exceptions import AppError, NotFoundError
+from common.dependencies import CurrentUser, require_feature, require_role
+from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
     get_upload_dir,
@@ -78,7 +78,7 @@ def _published_response(site) -> PublishedWebsite:
 @router.get("/builder", response_model=WebsiteBuilderState)
 def get_builder(
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return _site_state(repo.get_site(db, school_id))
@@ -88,7 +88,7 @@ def get_builder(
 def save_builder_draft(
     payload: WebsiteBuilderContent,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     content = payload.as_json()
@@ -100,7 +100,7 @@ def save_builder_draft(
 @router.post("/builder/publish", response_model=PublishedWebsite)
 def publish_builder(
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     site = repo.publish_site(db, school_id)
@@ -115,7 +115,7 @@ def publish_builder(
 @router.post("/builder/assets")
 async def upload_builder_asset(
     file: UploadFile = File(...),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     content_type = file.content_type or ""
@@ -139,7 +139,7 @@ async def upload_builder_asset(
 def get_website_queries(
     status: str | None = None,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     return repo.list_website_queries_by_status(db, school_id, status)
@@ -150,7 +150,7 @@ def respond_to_website_query(
     query_id: int,
     payload: WebsiteQueryResponseRequest,
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     query = repo.respond_to_website_query(db, school_id, query_id, payload.status, payload.response)
@@ -163,7 +163,7 @@ def respond_to_website_query(
 def get_testimonials(
     status: str = "live",
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     if status not in {"live", "pending", "rejected"}:
@@ -174,7 +174,7 @@ def get_testimonials(
 @router.get("/versions", response_model=WebsiteVersionList)
 def list_website_versions(
     db: Session = Depends(get_db),
-    school_id: int = Depends(require_school_scope),
+    school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     versions = [
@@ -211,7 +211,7 @@ def serve_builder_asset(filename: str):
 def get_builder_for_school(
     school_id: int,
     db: Session = Depends(get_db),
-    scoped_school_id: int = Depends(require_school_scope),
+    scoped_school_id: int = Depends(require_feature("website_enabled")),
     current_user: CurrentUser = Depends(require_role("admin")),
 ):
     if school_id != scoped_school_id:
@@ -229,13 +229,15 @@ def _matches_image_signature(content_type: str, data: bytes, signature: bytes | 
 @public_router.get("/by-name/{school_name}", response_model=PublishedWebsite)
 def public_site_by_name(school_name: str, db: Session = Depends(get_db)):
     site = repo.find_published_site_by_slug(db, school_name)
-    if site is None:
-        raise NotFoundError("This school has not published a website yet")
+    if site is None or not repo.is_website_enabled(db, site.school_id):
+        raise NotFoundError("This school website is currently unavailable")
     return _published_response(site)
 
 
 @public_router.get("/{school_id}", response_model=PublishedWebsite)
 def public_site(school_id: int, db: Session = Depends(get_db)):
+    if not repo.is_website_enabled(db, school_id):
+        raise NotFoundError("This school website is currently unavailable")
     site = repo.get_published_site(db, school_id)
     if site is None:
         raise NotFoundError("This school has not published a website yet")
@@ -248,6 +250,12 @@ def submit_website_query(
     payload: WebsiteQueryCreate,
     db: Session = Depends(get_db),
 ):
+    # Distinguish a missing school from an existing but disabled inquiry service.
+    website_enabled = repo.is_website_enabled(db, school_id)
+    if website_enabled is None:
+        raise NotFoundError("This school has not published a website yet")
+    if not website_enabled:
+        raise ForbiddenError("Contact inquiries are disabled for this school's website")
     if repo.get_published_site(db, school_id) is None:
         raise NotFoundError("This school has not published a website yet")
     return repo.create_website_query(db, school_id, payload.model_dump())

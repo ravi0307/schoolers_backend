@@ -55,6 +55,9 @@ JOURNEY_TABLES = [
     in {
         "route_status_history",
         "route_stop_progress",
+        "trip_stop_progress",
+        "trips",
+        "trip_students",
         "routes",
         "route_stops",
         "route_students",

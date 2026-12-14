@@ -1,3 +1,6 @@
+from __future__ import annotations
+from datetime import date, datetime, time
+
 from pydantic import BaseModel
 
 
@@ -221,6 +224,8 @@ class StaffAttendanceDay(BaseModel):
     status: str
     check_in: str | None = None
     check_out: str | None = None
+    # The note whoever marked the day left against it, when there was one.
+    remarks: str | None = None
 
 
 class StaffReportAttendance(BaseModel):
@@ -567,3 +572,379 @@ class StaffReportPage(BaseModel):
     page: int = 1
     page_size: int = 20
     pages: int = 1
+
+
+# ---- Teacher dashboard ----------------------------------------------------
+#
+# One read-only, teacher-scoped snapshot. Every figure is derived from the
+# source modules' own rows; the endpoint never accepts a teacher id, class id
+# or school id from the caller.
+
+
+class TeacherDashboardSubjectRead(BaseModel):
+    subject_id: int
+    subject_name: str | None = None
+
+
+class TeacherDashboardAttendanceRead(BaseModel):
+    present: int = 0
+    absent: int = 0
+    leave: int = 0
+    total: int = 0
+    marked: int = 0
+    percent: float | None = None
+
+
+class TeacherDashboardClassRead(BaseModel):
+    class_id: int
+    class_name: str
+    is_class_teacher: bool = False
+    student_count: int = 0
+    subjects: list[TeacherDashboardSubjectRead] = []
+    attendance: TeacherDashboardAttendanceRead
+
+
+class TeacherDashboardPeriodRead(BaseModel):
+    date: date
+    entry_id: int
+    period_id: int
+    period_no: int | None = None
+    start_time: time | None = None
+    end_time: time | None = None
+    subject_id: int | None = None
+    subject_name: str | None = None
+    class_id: int
+    class_name: str
+    is_current: bool = False
+    is_upcoming: bool = False
+
+
+class TeacherDashboardTimetableRead(BaseModel):
+    date: date
+    day_of_week: str
+    is_holiday: bool = False
+    holiday_name: str | None = None
+    periods: list[TeacherDashboardPeriodRead] = []
+
+
+class TeacherPendingAttendanceItem(BaseModel):
+    session_id: int | None = None
+    class_id: int
+    class_name: str
+    subject_id: int | None = None
+    subject_name: str | None = None
+    date: date
+    workflow_status: str
+    marked: int = 0
+    total: int = 0
+    missing: int = 0
+
+
+class TeacherPendingAttendanceRead(BaseModel):
+    count: int = 0
+    items: list[TeacherPendingAttendanceItem] = []
+
+
+class TeacherPendingMarksItem(BaseModel):
+    session_id: int
+    exam_id: int
+    exam_name: str
+    class_id: int
+    class_name: str
+    subject_id: int
+    subject_name: str | None = None
+    date: date
+    total: int = 0
+    entered: int = 0
+    missing: int = 0
+    status: str
+
+
+class TeacherPendingMarksRead(BaseModel):
+    count: int = 0
+    items: list[TeacherPendingMarksItem] = []
+
+
+class TeacherAttendanceTrendPoint(BaseModel):
+    date: date
+    present: int = 0
+    absent: int = 0
+
+
+class TeacherRepeatedAbsenceRead(BaseModel):
+    student_id: int
+    student_name: str
+    absences: int
+
+
+class TeacherSubjectPerformanceRead(BaseModel):
+    subject_id: int
+    subject_name: str | None = None
+    average: float | None = None
+    entered: int = 0
+    total: int = 0
+
+
+class TeacherAttentionStudentRead(BaseModel):
+    student_id: int
+    student_name: str
+    reason: str
+
+
+class TeacherClassInsightRead(BaseModel):
+    class_id: int
+    class_name: str
+    total_students: int = 0
+    present: int = 0
+    absent: int = 0
+    leave: int = 0
+    attendance_percent: float | None = None
+    trend: list[TeacherAttendanceTrendPoint] = []
+    repeated_absences: list[TeacherRepeatedAbsenceRead] = []
+    subject_performance: list[TeacherSubjectPerformanceRead] = []
+    attention_students: list[TeacherAttentionStudentRead] = []
+    missing_marks: int = 0
+
+
+class TeacherSubjectInsightRead(BaseModel):
+    class_id: int
+    class_name: str
+    subject_id: int
+    subject_name: str | None = None
+    next_period: TeacherDashboardPeriodRead | None = None
+    pending_marks: int = 0
+    incomplete_sessions: int = 0
+    performance: TeacherSubjectPerformanceRead | None = None
+
+
+class TeacherLeaveVisibilityItem(BaseModel):
+    student_id: int
+    student_name: str
+    from_date: date
+    to_date: date
+    status: str
+    leave_type: str | None = None
+
+
+class TeacherLeaveVisibilityClass(BaseModel):
+    class_id: int
+    class_name: str
+    items: list[TeacherLeaveVisibilityItem] = []
+
+
+class TeacherUpcomingActivityRead(BaseModel):
+    activity_id: str
+    activity_type: str
+    title: str
+    date: date
+    end_date: date | None = None
+    class_id: int | None = None
+    class_name: str | None = None
+    subject_name: str | None = None
+    venue: str | None = None
+    status: str | None = None
+
+
+class TeacherRecentBroadcastRead(BaseModel):
+    broadcast_id: int
+    title: str
+    message: str
+    category: str | None = None
+    priority: str | None = None
+    sender_name: str | None = None
+    scope: str
+    published_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+class TeacherDashboardRead(BaseModel):
+    staff_id: int
+    name: str
+    role_title: str | None = None
+    marking_system: str
+    today: date
+    classes: list[TeacherDashboardClassRead] = []
+    timetable: TeacherDashboardTimetableRead
+    pending_attendance: TeacherPendingAttendanceRead
+    pending_marks: TeacherPendingMarksRead
+    class_insights: list[TeacherClassInsightRead] = []
+    subject_insights: list[TeacherSubjectInsightRead] = []
+    leave_visibility: list[TeacherLeaveVisibilityClass] = []
+    upcoming_activities: list[TeacherUpcomingActivityRead] = []
+    recent_broadcasts: list[TeacherRecentBroadcastRead] = []
+
+
+# ---- My Reports teacher-scoped reports ----------------------------------
+#
+# Each endpoint below returns the authenticated teacher's own personal records
+# only. Identity is resolved from current_user.linked_person_id -- no staff id
+# is ever accepted from the caller -- so these cannot be pointed at a colleague.
+
+
+class MyReportDashboardRead(BaseModel):
+    """Aggregated view of teacher's personal reports - KPI cards and summary data."""
+    staff_id: int
+    name: str
+    role_title: str | None = None
+    employee_id: str | None = None
+    designation: str | None = None
+    department: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    today: date
+    # The summaries are composed dicts that evolve with the source modules;
+    # typing them as models here would silently drop newly-added keys.
+    attendance_summary: dict | None = None
+    salary_summary: dict | None = None
+    leave_summary: dict | None = None
+    teaching_summary: dict | None = None
+    recent_reports: list[dict] = []
+
+
+class MyReportAttendanceSummary(BaseModel):
+    """Summary cards for attendance report."""
+    total_working_days: int = 0
+    present_days: int = 0
+    absent_days: int = 0
+    approved_leave_days: int = 0
+    half_days: int = 0
+    attendance_percentage: float | None = None
+    trend_data: list[dict] = []
+    days: list[dict] = []
+
+
+class MyReportTrendPoint(BaseModel):
+    """Monthly attendance trend point."""
+    month: str | None = None
+    label: str | None = None
+    present: int = 0
+    absent: int = 0
+    leave: int = 0
+    marked: int = 0
+    percentage: float | None = None
+
+
+class MyReportSalarySummary(BaseModel):
+    """Summary cards for salary report."""
+    latest_salary: MyReportSalaryRecord | None = None
+    salary_history: list[MyReportSalaryRecord] = []
+    total_paid: float = 0.0
+    outstanding_months: int = 0
+
+
+class MyReportSalaryRecord(BaseModel):
+    """Single salary record. Breakdown fields are None when not recorded."""
+    salary_id: int | None = None
+    month: str
+    amount: float
+    net_salary: float | None = None
+    basic_salary: float | None = None
+    allowances: float | None = None
+    deductions: float | None = None
+    gross_salary: float | None = None
+    paid_on: date | None = None
+    status: str  # Paid, Pending, etc.
+    note: str | None = None
+    generated_on: date | None = None
+
+
+class MyReportLeaveSummary(BaseModel):
+    """Summary cards for leave report.
+
+    Allocated/remaining leave are left null: leave entitlement is school
+    policy and not stored in any table, so we never invent a balance.
+    """
+    used_leave_days: int = 0
+    pending_requests: int = 0
+    approved_requests: int = 0
+    rejected_requests: int = 0
+    total_allocation: int | None = None
+    remaining_leave: int | None = None
+
+
+class MyReportTeachingSummary(BaseModel):
+    """Summary cards for teaching activity report."""
+    assigned_classes: int = 0
+    assigned_subjects: int = 0
+    weekly_periods: int = 0
+    estimated_hours_week: float = 0.0
+
+
+class MyReportRecentReport(BaseModel):
+    """Single row in the Recent Reports table."""
+    report: str
+    period: str
+    generated_date: date
+    action: str
+
+
+class MyReportLeaveRecord(BaseModel):
+    """Single leave record row."""
+    leave_id: int
+    leave_type: str
+    from_date: date
+    to_date: date
+    days: int
+    applied_on: date | None = None
+    status: str
+    reason: str | None = None
+    review_remark: str | None = None
+
+
+class MyReportTeachingRow(BaseModel):
+    """Single teaching activity row."""
+    class_id: int
+    class_name: str
+    subject_id: int | None = None
+    subject_name: str | None = None
+    weekly_periods: int = 0
+    scheduled_hours: float = 0.0
+
+
+class MyReportAttendanceDay(BaseModel):
+    """Single attendance day record."""
+    date: date
+    status: str
+    check_in: time | None = None
+    check_out: time | None = None
+    working_hours: float | None = None
+    remarks: str | None = None
+
+
+class MyReportSalaryDetail(BaseModel):
+    """Single salary detail record."""
+    record_id: int
+    month: str
+    amount: float
+    paid_on: date | None = None
+    status: str
+    generated_on: date | None = None
+
+
+class MyReportLeaveDetail(BaseModel):
+    """Single leave detail record."""
+    request_id: int
+    request_type: str
+    from_date: date
+    to_date: date
+    days: int
+    status: str
+    reason: str | None = None
+    application_date: date | None = None
+    reviewer: str | None = None
+
+
+class MyReportTeachingDetail(BaseModel):
+    """Single teaching activity detail."""
+    class_id: int
+    class_name: str
+    subject_id: int | None = None
+    subject_name: str | None = None
+    period_id: int | None = None
+    period_start_time: time | None = None
+    period_end_time: time | None = None
+    teacher_id: int | None = None
+    teacher_name: str | None = None
+    day_of_week: str
+    date: date
+    is_active_on_date: bool = False

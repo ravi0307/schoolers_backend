@@ -132,3 +132,57 @@ class TimetableWeekRead(BaseModel):
     week_start: date
     week_end: date
     days: list[TimetableDayRead]
+
+
+class TeacherTimetableEntryRead(BaseModel):
+    """One timetable slot rendered for the teacher who owns it.
+
+    The ids come from the entry itself; names and period metadata are joined
+    from the existing class/subject/staff/period rows. ``date`` and
+    ``is_active_on_date`` are resolved against the displayed calendar date,
+    because entries are a recurring weekday template with no date of their own.
+    """
+
+    entry_id: int
+    school_id: int
+    class_id: int
+    class_name: str | None = None
+    subject_id: int | None = None
+    subject_name: str | None = None
+    teacher_id: int | None = None
+    teacher_name: str | None = None
+    period_id: int
+    period_no: int | None = None
+    period_start_time: time | None = None
+    period_end_time: time | None = None
+    day_of_week: str
+    date: date
+    is_holiday_override: bool
+    is_active_on_date: bool = True
+
+    class Config:
+        from_attributes = True
+
+
+class TeacherTimetableDayRead(BaseModel):
+    """The teacher's effective schedule for one calendar date."""
+
+    school_id: int
+    staff_id: int
+    day_of_week: str
+    date: date
+    is_holiday: bool
+    is_school_day: bool
+    holiday_name: str | None = None
+    academic_events: list[CalendarEventRead] = []
+    entries: list[TeacherTimetableEntryRead]
+
+
+class TeacherTimetableWeekRead(BaseModel):
+    """A teacher's own slots resolved against one calendar week."""
+
+    school_id: int
+    staff_id: int
+    week_start: date
+    week_end: date
+    days: list[TeacherTimetableDayRead]

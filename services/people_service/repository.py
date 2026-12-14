@@ -1,17 +1,21 @@
 import random
 import re
 import secrets
+from datetime import date, timedelta
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from sqlalchemy import exists, or_
+from sqlalchemy import and_, exists, func, inspect, or_, tuple_
 
+from common import teacher_scope
 from common.models import (
     Staff,
     Parent,
     Student,
     ParentStudent,
     TeacherClassSubject,
+    ClassTeacherAssignment,
+    TeacherPermission,
     RouteStudent,
     Pilot,
     SchoolClass,
@@ -20,7 +24,9 @@ from common.models import (
     Subject,
     AcademicYear,
     ClassEnrollment,
+    ClassSubject,
     PromotionBatch,
+    ClassMapping,
     Attendance,
 )
 from common.audit import bulk_modified_columns
@@ -44,6 +50,11 @@ from common.security import generate_temp_password, hash_password
 TEACHER_PERSON_TYPE = "teacher"
 
 
+# Fields that may be explicitly set to null via PATCH to clear their value.
+# For other fields, None in PATCH means "omitted, leave unchanged".
+CLEARABLE_NULL_FIELDS = {"date_of_joining"}
+
+
 def _fmt_value(db: Session, field: str, value) -> str:
     if field == "class_id":
         row = db.query(SchoolClass.name).filter(
@@ -63,7 +74,8 @@ def _fmt_value(db: Session, field: str, value) -> str:
 def _changed_fields(db: Session, obj, data: dict) -> list[tuple[str, object, object]]:
     changes = []
     for k, v in data.items():
-        if v is None:
+        # date_of_joining can be cleared explicitly: None is a valid change.
+        if v is None and k not in CLEARABLE_NULL_FIELDS:
             continue
         old = getattr(obj, k, None)
         if str(old) != str(v):
@@ -115,6 +127,7 @@ def teacher_response(staff: Staff) -> dict:
         "present_address": staff.present_address,
         "permanent_address": staff.permanent_address,
         "date_of_birth": staff.date_of_birth,
+        "date_of_joining": staff.date_of_joining,
         "emergency_number": staff.emergency_number,
         "gender": staff.gender,
         "is_active": staff.is_active,
@@ -173,7 +186,8 @@ def update_teacher(db: Session, staff: Staff, data: dict) -> dict:
     changes = _changed_fields(db, staff, data)
     old_email = staff.email
     for k, v in data.items():
-        if v is not None:
+        # date_of_joining can be cleared explicitly: None is a valid value.
+        if v is not None or k in CLEARABLE_NULL_FIELDS:
             setattr(staff, k, v)
     staff.person_type = TEACHER_PERSON_TYPE
     db.commit()
@@ -228,11 +242,29 @@ def add_teaching_assignment(db: Session, school_id: int, data: dict) -> TeacherC
     if existing:
         raise ConflictError("This teacher is already assigned to that class and subject")
 
+    academic_year_id = data.get("academic_year_id")
+    if academic_year_id is not None:
+        year = db.query(AcademicYear).filter(
+            AcademicYear.year_id == academic_year_id,
+            AcademicYear.school_id == school_id,
+        ).first()
+        if not year:
+            raise ConflictError("Academic year does not belong to this school")
+
+    valid_from = data.get("valid_from")
+    valid_to = data.get("valid_to")
+    if valid_from and valid_to and valid_from > valid_to:
+        raise ConflictError("valid_from must be on or before valid_to")
+
     tcs = TeacherClassSubject(
         staff_id=staff_id,
         class_id=data["class_id"],
         subject_id=data["subject_id"],
         is_class_teacher=data.get("is_class_teacher", False),
+        academic_year_id=academic_year_id,
+        valid_from=valid_from,
+        valid_to=valid_to,
+        is_active=data.get("is_active", True),
     )
     db.add(tcs)
     db.commit()
@@ -246,6 +278,131 @@ def teaching_load(db: Session, teacher_id: int) -> list[TeacherClassSubject]:
         .filter(TeacherClassSubject.staff_id == teacher_id)
         .all()
     )
+
+
+def _teacher_in_school(db: Session, school_id: int, staff_id: int) -> Staff:
+    teacher = get_teacher(db, school_id, staff_id)
+    if not teacher:
+        raise ConflictError("Teacher does not belong to this school")
+    return teacher
+
+
+def _class_in_school(db: Session, school_id: int, class_id: int) -> SchoolClass:
+    school_class = db.query(SchoolClass).filter(
+        SchoolClass.class_id == class_id,
+        SchoolClass.school_id == school_id,
+        SchoolClass.is_active.is_(True),
+    ).first()
+    if not school_class:
+        raise ConflictError("Class does not belong to this school")
+    return school_class
+
+
+def create_class_teacher_assignment(
+    db: Session, school_id: int, data: dict, granted_by: int | None = None
+) -> ClassTeacherAssignment:
+    staff_id = data.get("staff_id", data.get("teacher_id"))
+    _teacher_in_school(db, school_id, staff_id)
+    _class_in_school(db, school_id, data["class_id"])
+
+    academic_year_id = data.get("academic_year_id")
+    if academic_year_id is not None:
+        year = db.query(AcademicYear).filter(
+            AcademicYear.year_id == academic_year_id,
+            AcademicYear.school_id == school_id,
+        ).first()
+        if not year:
+            raise ConflictError("Academic year does not belong to this school")
+
+    valid_from, valid_to = data.get("valid_from"), data.get("valid_to")
+    if valid_from and valid_to and valid_from > valid_to:
+        raise ConflictError("valid_from must be on or before valid_to")
+
+    row = ClassTeacherAssignment(
+        school_id=school_id,
+        staff_id=staff_id,
+        class_id=data["class_id"],
+        academic_year_id=academic_year_id,
+        responsibility_type=data.get("responsibility_type", "primary"),
+        valid_from=valid_from,
+        valid_to=valid_to,
+        is_active=data.get("is_active", True),
+        modified_by=granted_by,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_class_teacher_assignments(
+    db: Session,
+    school_id: int,
+    staff_id: int | None = None,
+    class_id: int | None = None,
+) -> list[ClassTeacherAssignment]:
+    q = db.query(ClassTeacherAssignment).filter(
+        ClassTeacherAssignment.school_id == school_id
+    )
+    if staff_id is not None:
+        q = q.filter(ClassTeacherAssignment.staff_id == staff_id)
+    if class_id is not None:
+        q = q.filter(ClassTeacherAssignment.class_id == class_id)
+    return q.order_by(ClassTeacherAssignment.class_id, ClassTeacherAssignment.assignment_id).all()
+
+
+def deactivate_class_teacher_assignment(
+    db: Session, school_id: int, assignment_id: int
+) -> bool:
+    row = db.query(ClassTeacherAssignment).filter(
+        ClassTeacherAssignment.assignment_id == assignment_id,
+        ClassTeacherAssignment.school_id == school_id,
+    ).first()
+    if not row:
+        return False
+    row.is_active = False
+    db.commit()
+    return True
+
+
+def grant_teacher_permission(
+    db: Session, school_id: int, staff_id: int, permission_key: str, granted_by: int
+) -> TeacherPermission:
+    _teacher_in_school(db, school_id, staff_id)
+    row = db.query(TeacherPermission).filter(
+        TeacherPermission.school_id == school_id,
+        TeacherPermission.staff_id == staff_id,
+        TeacherPermission.permission_key == permission_key,
+    ).first()
+    if row is None:
+        row = TeacherPermission(
+            school_id=school_id,
+            staff_id=staff_id,
+            permission_key=permission_key,
+            granted_by=granted_by,
+        )
+        db.add(row)
+    else:
+        row.is_active = True
+        row.granted_by = granted_by
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def revoke_teacher_permission(
+    db: Session, school_id: int, staff_id: int, permission_key: str
+) -> bool:
+    row = db.query(TeacherPermission).filter(
+        TeacherPermission.school_id == school_id,
+        TeacherPermission.staff_id == staff_id,
+        TeacherPermission.permission_key == permission_key,
+    ).first()
+    if not row:
+        return False
+    row.is_active = False
+    db.commit()
+    return True
 
 
 # ---- Staff ----
@@ -419,7 +576,8 @@ def update_staff(db: Session, staff: Staff, data: dict) -> Staff:
     old_label = staff.role
     old_active = staff.is_active
     for k, v in data.items():
-        if v is not None:
+        # date_of_joining can be cleared explicitly: None is a valid value.
+        if v is not None or k in CLEARABLE_NULL_FIELDS:
             setattr(staff, k, v)
     if staff.person_type == "pilot" and not is_subadmin_label(staff.role):
         _sync_pilot_from_staff(db, staff)
@@ -702,16 +860,34 @@ def _parent_for_student(db: Session, student_id: int) -> Parent | None:
     )
 
 
-def student_response(db: Session, student: Student, attendance_date=None) -> dict:
-    return student_responses(db, [student], attendance_date)[0]
+def student_response(
+    db: Session,
+    student: Student,
+    attendance_date=None,
+    attendance_class_id: int | None = None,
+) -> dict:
+    classes = (
+        {student.student_id: attendance_class_id}
+        if attendance_class_id is not None else None
+    )
+    return student_responses(db, [student], attendance_date, classes)[0]
 
 
-def student_responses(db: Session, students: list[Student], attendance_date=None) -> list[dict]:
+def student_responses(
+    db: Session,
+    students: list[Student],
+    attendance_date=None,
+    attendance_classes: dict[int, int] | None = None,
+) -> list[dict]:
     """Serialise students with one batched lookup per relation.
 
     The list endpoint used to call a per-student helper, which produced an
     N+1 query pattern on schools with hundreds of students. Class names,
     parents, and attendance are now fetched for the whole page at once.
+
+    ``attendance_classes`` binds each status lookup to the class that
+    authorized the row; without it the legacy, class-agnostic lookup is kept
+    for admin and parent callers.
     """
     if not students:
         return []
@@ -742,14 +918,21 @@ def student_responses(db: Session, students: list[Student], attendance_date=None
 
     attendance_status: dict[int, str | None] = {}
     if attendance_date is not None:
-        attendance_rows = (
-            db.query(Attendance.student_id, Attendance.status)
-            .filter(
-                Attendance.student_id.in_(student_ids),
-                Attendance.date == attendance_date,
-            )
-            .all()
+        attendance_query = db.query(Attendance.student_id, Attendance.status).filter(
+            Attendance.student_id.in_(student_ids),
+            Attendance.date == attendance_date,
         )
+        if attendance_classes is not None:
+            pairs = [
+                (student.student_id, attendance_classes.get(student.student_id))
+                for student in students
+                if attendance_classes.get(student.student_id) is not None
+            ]
+            if pairs:
+                attendance_query = attendance_query.filter(
+                    tuple_(Attendance.student_id, Attendance.class_id).in_(pairs)
+                )
+        attendance_rows = attendance_query.all()
         for student_id, status in attendance_rows:
             if student_id not in attendance_status:
                 attendance_status[student_id] = (status or "").lower() or None
@@ -971,6 +1154,552 @@ def get_student(db: Session, school_id: int, student_id: int) -> Student | None:
     return db.query(Student).filter(Student.school_id == school_id, Student.student_id == student_id, Student.is_active.is_(True)).first()
 
 
+# ---- Teacher Portal student directory ---------------------------------------
+# A teacher's roster is not the school directory: every row must be justified
+# by a current responsibility for the class, and the projection must never
+# carry identity documents or parent/guardian data.
+
+TEACHER_STUDENT_FIELDS = (
+    "student_id", "school_id", "class_id", "class_name", "admission_no",
+    "roll_number", "name", "date_of_birth", "gender", "photo_url",
+    "present_today", "attendance_status",
+)
+
+ACTIVE_ENROLLMENT_STATUSES = ("enrolled", "promoted", "retained", "new")
+MARKED_ATTENDANCE_STATUSES = ("present", "absent", "leave")
+
+
+def _teacher_scoped_class_ids(
+    db: Session, school_id: int, staff_id: int, academic_year_id: int | None
+) -> list[int]:
+    """Union of class-teacher and subject-teaching responsibilities.
+
+    ``responsibilities`` already applies active/effective-date rules and drops
+    deferred legacy pointers; the class rows are additionally bound to the
+    JWT school because subject assignments carry no school column of their own.
+    """
+    snapshot = teacher_scope.responsibilities(
+        db, staff_id, school_id, academic_year_id
+    )
+    class_ids = {
+        row["class_id"] for row in snapshot["class_teacher_classes"]
+    } | {row["class_id"] for row in snapshot["subject_assignments"]}
+    if not class_ids:
+        return []
+    return [
+        row[0]
+        for row in db.query(SchoolClass.class_id).filter(
+            SchoolClass.class_id.in_(class_ids),
+            SchoolClass.school_id == school_id,
+            SchoolClass.is_active.is_(True),
+        ).all()
+    ]
+
+
+def _school_academic_year(
+    db: Session, school_id: int, year_id: int | None = None
+) -> AcademicYear | None:
+    q = db.query(AcademicYear).filter(AcademicYear.school_id == school_id)
+    if year_id is not None:
+        return q.filter(AcademicYear.year_id == year_id).first()
+    today = date.today()
+    current = q.filter(
+        AcademicYear.is_active.is_(True),
+        AcademicYear.start_date <= today,
+        AcademicYear.end_date >= today,
+    ).order_by(AcademicYear.start_date.desc(), AcademicYear.year_id.desc()).first()
+    if current:
+        return current
+    return q.filter(AcademicYear.is_active.is_(True)).order_by(
+        AcademicYear.start_date.desc(), AcademicYear.year_id.desc()
+    ).first()
+
+
+def _teacher_student_base_query(
+    db: Session,
+    school_id: int,
+    class_ids: list[int],
+    academic_year_id: int | None,
+    status: str,
+    class_id: int | None,
+):
+    """Status/year/class scope before search and attendance filters.
+
+    Returns ``(query, effective_class)``. A year-scoped roster qualifies
+    through the enrollment class for that year; without a year the student's
+    current cached class remains the basis for every decision.
+    """
+    if not class_ids:
+        return None, None
+    if academic_year_id is not None:
+        # A year must belong to this school, and the historical enrollment
+        # class (not today's cached student.class_id) must be in the teacher's
+        # responsibility set for that year.
+        if _school_academic_year(db, school_id, academic_year_id) is None:
+            return None, None
+        effective_class = (
+            db.query(ClassEnrollment.class_id)
+            .filter(
+                ClassEnrollment.student_id == Student.student_id,
+                ClassEnrollment.academic_year_id == academic_year_id,
+                ClassEnrollment.status.in_(ACTIVE_ENROLLMENT_STATUSES),
+                ClassEnrollment.class_id.in_(class_ids),
+            )
+            .limit(1)
+            # The historical `not_marked` filter nests this scalar inside an
+            # EXISTS, two SELECT levels below the roster student. SQLAlchemy
+            # 2.0 auto-correlates only the immediate parent, so bind this
+            # scalar to the outer Student row explicitly.
+            .correlate(Student)
+            .scalar_subquery()
+        )
+        q = db.query(Student).filter(
+            Student.school_id == school_id,
+            effective_class.is_not(None),
+        )
+    else:
+        effective_class = Student.class_id
+        q = db.query(Student).filter(
+            Student.school_id == school_id,
+            Student.class_id.in_(class_ids),
+        )
+    if class_id is not None:
+        q = q.filter(effective_class == class_id)
+    if status == "active":
+        q = q.filter(Student.is_active.is_(True))
+    elif status == "inactive":
+        q = q.filter(Student.is_active.is_(False))
+    return q, effective_class
+
+
+def _teacher_student_attendance_filter(q, the_date: date, category: str | None, effective_class):
+    if the_date is None:
+        return q
+    if category is None:
+        return q
+    attendance_match = and_(
+        Attendance.student_id == Student.student_id,
+        Attendance.class_id == effective_class,
+        Attendance.date == the_date,
+    )
+    if category == "not_marked":
+        return q.filter(
+            ~exists().where(
+                and_(
+                    attendance_match,
+                    func.lower(Attendance.status).in_(MARKED_ATTENDANCE_STATUSES),
+                )
+            )
+        )
+    return q.join(Attendance, attendance_match).filter(
+        func.lower(Attendance.status) == category
+    )
+
+
+def _teacher_student_order(q, sort_by: str, sort_dir: str, effective_class):
+    sort_columns = {
+        "name": Student.name,
+        "admission_no": Student.admission_no,
+        "roll_number": Student.roll_number,
+        "class_name": SchoolClass.name,
+    }
+    column = sort_columns[sort_by]  # allowlist only; no client-built SQL
+    if sort_by == "class_name":
+        q = q.join(SchoolClass, SchoolClass.class_id == effective_class)
+    ordered = column.asc() if sort_dir == "asc" else column.desc()
+    return q.order_by(ordered, Student.student_id.asc())
+
+
+def _teacher_average_attendance(
+    db: Session, base_query, the_date: date, effective_class
+) -> float | None:
+    """Present / marked percent over the 30 days ending on ``the_date``.
+
+    Only real Attendance rows count. Unmarked days are absent from the marked
+    denominator, and a window with no marked rows yields None (never 0%).
+    Rows are bound to the same class that qualified the student.
+    """
+    if base_query is None:
+        return None
+    try:
+        date_from = the_date - timedelta(days=29)
+    except OverflowError:
+        date_from = date.min
+    student_ids = base_query.with_entities(
+        Student.student_id.label("student_id"),
+        effective_class.label("effective_class_id"),
+    ).subquery()
+    rows = (
+        db.query(func.lower(Attendance.status), func.count())
+        .join(
+            student_ids,
+            and_(
+                student_ids.c.student_id == Attendance.student_id,
+                student_ids.c.effective_class_id == Attendance.class_id,
+            ),
+        )
+        .filter(
+            Attendance.date >= date_from,
+            Attendance.date <= the_date,
+            func.lower(Attendance.status).in_(MARKED_ATTENDANCE_STATUSES),
+        )
+        .group_by(func.lower(Attendance.status))
+        .all()
+    )
+    counts = {status: count for status, count in rows}
+    marked = sum(counts.values())
+    if not marked:
+        return None
+    return round(counts.get("present", 0) / marked * 100, 2)
+
+
+def _project_teacher_student(
+    student: Student,
+    response: dict,
+    effective_class_id: int | None = None,
+    class_name: str | None = None,
+) -> dict:
+    projected = {key: response.get(key) for key in TEACHER_STUDENT_FIELDS}
+    if effective_class_id is not None:
+        projected["class_id"] = effective_class_id
+    if class_name is not None:
+        projected["class_name"] = class_name
+    projected["is_active"] = bool(student.is_active)
+    return projected
+
+
+def teacher_student_directory(
+    db: Session,
+    school_id: int,
+    staff_id: int,
+    *,
+    search: str | None = None,
+    class_id: int | None = None,
+    academic_year_id: int | None = None,
+    status: str = "active",
+    attendance_date: date | None = None,
+    attendance_category: str | None = None,
+    sort_by: str = "name",
+    sort_dir: str = "asc",
+    page: int = 1,
+    page_size: int = 25,
+) -> dict:
+    class_ids = _teacher_scoped_class_ids(
+        db, school_id, staff_id, academic_year_id
+    )
+    base, effective_class = _teacher_student_base_query(
+        db, school_id, class_ids, academic_year_id, status, class_id
+    )
+    total_students = base.count() if base is not None else 0
+    the_date = attendance_date or date.today()
+    summary = {
+        "my_classes": len(class_ids),
+        "total_students": total_students,
+        "average_attendance": _teacher_average_attendance(
+            db, base, the_date, effective_class
+        ),
+        "class_average": None,
+    }
+    if base is None:
+        return {
+            "students": [], "total": 0, "page": page,
+            "page_size": page_size, "summary": summary,
+        }
+
+    q = base
+    if search:
+        like = f"%{search}%"
+        q = q.filter(
+            or_(
+                Student.name.ilike(like),
+                Student.admission_no.ilike(like),
+                Student.roll_number.ilike(like),
+            )
+        )
+    q = _teacher_student_attendance_filter(
+        q, the_date, attendance_category, effective_class
+    )
+    total = q.count()
+    paged = (
+        _teacher_student_order(q, sort_by, sort_dir, effective_class)
+        .add_columns(effective_class.label("effective_class_id"))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    rows = []
+    attendance_classes: dict[int, int] = {}
+    for student, resolved_class_id in paged:
+        rows.append(student)
+        if resolved_class_id is not None:
+            attendance_classes[student.student_id] = resolved_class_id
+    class_names = {}
+    if attendance_classes:
+        class_names = dict(
+            db.query(SchoolClass.class_id, SchoolClass.name)
+            .filter(SchoolClass.class_id.in_(set(attendance_classes.values())))
+            .all()
+        )
+    responses = student_responses(db, rows, the_date, attendance_classes)
+    return {
+        "students": [
+            _project_teacher_student(
+                student,
+                response,
+                attendance_classes.get(student.student_id),
+                class_names.get(attendance_classes.get(student.student_id)),
+            )
+            for student, response in zip(rows, responses)
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "summary": summary,
+    }
+
+
+def _class_teacher_name(
+    db: Session, school_id: int, class_id: int, year_id: int | None
+) -> str | None:
+    today = date.today()
+    q = (
+        db.query(Staff.name)
+        .join(
+            ClassTeacherAssignment,
+            ClassTeacherAssignment.staff_id == Staff.staff_id,
+        )
+        .filter(
+            ClassTeacherAssignment.school_id == school_id,
+            ClassTeacherAssignment.class_id == class_id,
+            ClassTeacherAssignment.is_active.is_(True),
+            or_(
+                ClassTeacherAssignment.valid_from.is_(None),
+                ClassTeacherAssignment.valid_from <= today,
+            ),
+            or_(
+                ClassTeacherAssignment.valid_to.is_(None),
+                ClassTeacherAssignment.valid_to >= today,
+            ),
+        )
+    )
+    if year_id is not None:
+        q = q.filter(
+            or_(
+                ClassTeacherAssignment.academic_year_id.is_(None),
+                ClassTeacherAssignment.academic_year_id == year_id,
+            )
+        )
+    row = q.order_by(ClassTeacherAssignment.assignment_id.desc()).first()
+    if row:
+        return row[0]
+    # A deactivated/expired explicit record means no current class teacher; do
+    # not fall back to the compatibility pointer in that case.
+    if db.query(ClassTeacherAssignment.assignment_id).filter(
+        ClassTeacherAssignment.school_id == school_id,
+        ClassTeacherAssignment.class_id == class_id,
+    ).first():
+        return None
+    legacy = (
+        db.query(Staff.name)
+        .select_from(SchoolClass)
+        .join(Staff, Staff.staff_id == SchoolClass.class_teacher_staff_id)
+        .filter(
+            SchoolClass.class_id == class_id,
+            SchoolClass.school_id == school_id,
+        )
+        .first()
+    )
+    return legacy[0] if legacy else None
+
+
+def _teacher_subjects(
+    db: Session,
+    school_id: int,
+    staff_id: int,
+    class_id: int,
+    year_id: int | None,
+    is_class_teacher: bool,
+) -> list[dict]:
+    taught = {
+        row.subject_id
+        for row in teacher_scope.teaching_assignments(
+            db, staff_id, class_id=class_id, academic_year_id=year_id
+        )
+    }
+    ownership = {subject_id: "teaches" for subject_id in taught}
+    if is_class_teacher:
+        offered: list[int] = []
+        if inspect(db.connection()).has_table(ClassSubject.__tablename__):
+            offered = [
+                row[0]
+                for row in db.query(ClassSubject.subject_id).filter(
+                    ClassSubject.class_id == class_id
+                ).all()
+            ]
+        if not offered:
+            today = date.today()
+            fallback = db.query(TeacherClassSubject.subject_id).filter(
+                TeacherClassSubject.class_id == class_id,
+                TeacherClassSubject.is_active.is_(True),
+                or_(
+                    TeacherClassSubject.valid_from.is_(None),
+                    TeacherClassSubject.valid_from <= today,
+                ),
+                or_(
+                    TeacherClassSubject.valid_to.is_(None),
+                    TeacherClassSubject.valid_to >= today,
+                ),
+            )
+            if year_id is not None:
+                fallback = fallback.filter(
+                    or_(
+                        TeacherClassSubject.academic_year_id.is_(None),
+                        TeacherClassSubject.academic_year_id == year_id,
+                    )
+                )
+            offered = [row[0] for row in fallback.all()]
+        for subject_id in offered:
+            ownership.setdefault(subject_id, "read_only")
+    if not ownership:
+        return []
+    names = dict(
+        db.query(Subject.subject_id, Subject.name).filter(
+            Subject.school_id == school_id,
+            Subject.subject_id.in_(ownership),
+        ).all()
+    )
+    return [
+        {
+            "subject_id": subject_id,
+            "subject_name": names.get(subject_id),
+            "ownership": owner,
+        }
+        for subject_id, owner in sorted(ownership.items())
+    ]
+
+
+def _teacher_attendance_summary(
+    db: Session, student_id: int, class_id: int, date_from: date, date_to: date
+) -> dict | None:
+    rows = (
+        db.query(func.lower(Attendance.status), func.count())
+        .filter(
+            Attendance.student_id == student_id,
+            Attendance.class_id == class_id,
+            Attendance.date >= date_from,
+            Attendance.date <= date_to,
+        )
+        .group_by(func.lower(Attendance.status))
+        .all()
+    )
+    if not rows:
+        return None
+    counts = dict(rows)
+    present = counts.get("present", 0)
+    absent = counts.get("absent", 0)
+    leave = counts.get("leave", 0)
+    marked = present + absent + leave
+    return {
+        "percent": round(present / marked * 100, 2) if marked else None,
+        "present": present,
+        "absent": absent,
+        "leave": leave,
+        "total_marked": marked,
+        "date_from": date_from,
+        "date_to": date_to,
+    }
+
+
+def teacher_student_detail(
+    db: Session,
+    school_id: int,
+    staff_id: int,
+    student_id: int,
+    *,
+    academic_year_id: int | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+) -> dict | None:
+    """One authorized student, or None for every unknown/outsider case."""
+    student = (
+        db.query(Student)
+        .filter(Student.student_id == student_id, Student.school_id == school_id)
+        .first()
+    )
+    if student is None:
+        return None
+    class_ids = _teacher_scoped_class_ids(
+        db, school_id, staff_id, academic_year_id
+    )
+    effective_class_id = student.class_id
+    year = None
+    if academic_year_id is not None:
+        year = _school_academic_year(db, school_id, academic_year_id)
+        if year is None:
+            return None
+        enrollment = (
+            db.query(ClassEnrollment)
+            .filter(
+                ClassEnrollment.student_id == student_id,
+                ClassEnrollment.academic_year_id == academic_year_id,
+                ClassEnrollment.status.in_(ACTIVE_ENROLLMENT_STATUSES),
+                ClassEnrollment.class_id.in_(class_ids),
+            )
+            .first()
+        )
+        if enrollment is None:
+            return None
+        effective_class_id = enrollment.class_id
+    elif effective_class_id not in class_ids:
+        return None
+
+    if year is None:
+        year = _school_academic_year(db, school_id, academic_year_id)
+    is_class_teacher = teacher_scope.has_class_teacher_responsibility(
+        db, staff_id, effective_class_id, school_id, academic_year_id
+    )
+    if date_from is None or date_to is None:
+        today = date.today()
+        default_from = today - timedelta(days=89)
+        default_to = today
+        if year is not None:
+            default_from, default_to = year.start_date, year.end_date
+        date_from = date_from or default_from
+        date_to = date_to or default_to
+    if date_from > date_to:
+        raise AppError("date_from cannot be after date_to", status_code=400)
+
+    effective_class_name = (
+        db.query(SchoolClass.name)
+        .filter(
+            SchoolClass.class_id == effective_class_id,
+            SchoolClass.school_id == school_id,
+        )
+        .scalar()
+    )
+    response = student_response(
+        db, student, date.today(), effective_class_id
+    )
+    detail = _project_teacher_student(
+        student, response, effective_class_id, effective_class_name
+    )
+    detail.update({
+        "class_teacher_name": _class_teacher_name(
+            db, school_id, effective_class_id, academic_year_id
+        ),
+        "academic_year_id": year.year_id if year else None,
+        "academic_year_name": year.name if year else None,
+        "subjects": _teacher_subjects(
+            db, school_id, staff_id, effective_class_id,
+            academic_year_id, is_class_teacher,
+        ),
+        "attendance": _teacher_attendance_summary(
+            db, student_id, effective_class_id, date_from, date_to
+        ),
+    })
+    return detail
+
+
 def create_student(db: Session, school_id: int, data: dict) -> Student:
     # Validate that the class belongs to this school and is active.
     class_id = data.get("class_id")
@@ -1127,6 +1856,106 @@ def get_academic_year(db: Session, school_id: int, year_id: int):
     )
 
 
+def _bump_year_date(value, new_year: int):
+    """Move a date to another year, clamping 29 Feb to the 28th."""
+    try:
+        return value.replace(year=new_year)
+    except ValueError:
+        return value.replace(year=new_year, day=28)
+
+
+def _next_year_name(current: AcademicYear) -> str:
+    """Derive the following year's label from the current one.
+
+    The seeded convention is `2026-27` (or `2026-2027`). Anything else falls
+    back to deriving the label from the start/end dates.
+    """
+    match = re.match(r"^(\d{4})-(\d{2}|\d{4})$", (current.name or "").strip())
+    if match:
+        start = int(match.group(1)) + 1
+        tail = match.group(2)
+        suffix = str(start + 1)[-2:] if len(tail) == 2 else str(start + 1)
+        return f"{start}-{suffix}"
+    start_year = current.start_date.year + 1
+    return f"{start_year}-{str(start_year + 1)[-2:]}"
+
+
+def get_or_create_promotion_context(db: Session, school_id: int) -> dict:
+    """Return the current and next academic year for the promotion screen.
+
+    "Current" is the active year (else the latest by start date). "Next" is
+    the nearest year after it; when the school has none yet it is created
+    idempotently from the current year's dates so the target dropdown is
+    never empty. The created year is inactive until the admin promotes.
+    """
+    years = (
+        db.query(AcademicYear)
+        .filter(AcademicYear.school_id == school_id)
+        .order_by(AcademicYear.start_date)
+        .all()
+    )
+    if not years:
+        raise NotFoundError("No academic year configured for this school")
+
+    # Pick the latest active year (not the earliest) so the promotion screen
+    # defaults to the current year instead of an obsolete one.
+    current = next((y for y in reversed(years) if y.is_active), years[-1])
+    # Prevent runaway auto-creation when the school has no active year.
+    # If current is inactive we treat the current year as the "next" and
+    # never auto-provision, otherwise the dashboard would create a new
+    # inactive year on every load.
+    if not current.is_active:
+        following = [y for y in years if y.start_date > current.start_date]
+        nxt = following[0] if following else current
+    else:
+        following = [y for y in years if y.start_date > current.start_date]
+        if following:
+            nxt = following[0]
+        else:
+            start = _bump_year_date(current.start_date, current.start_date.year + 1)
+            end = _bump_year_date(current.end_date, current.end_date.year + 1)
+            nxt = AcademicYear(
+                school_id=school_id,
+                name=_next_year_name(current),
+                start_date=start,
+                end_date=end,
+                is_active=False,
+                is_founding=False,
+            )
+            db.add(nxt)
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+                nxt = (
+                    db.query(AcademicYear)
+                    .filter(
+                        AcademicYear.school_id == school_id,
+                        AcademicYear.name == _next_year_name(current),
+                    )
+                    .first()
+                )
+                if nxt is None:
+                    raise
+            else:
+                db.refresh(nxt)
+
+    fresh = (
+        db.query(AcademicYear)
+        .filter(AcademicYear.school_id == school_id)
+        .order_by(AcademicYear.start_date)
+        .all()
+    )
+    return {
+        "current": {"year_id": current.year_id, "name": current.name},
+        "next": {"year_id": nxt.year_id, "name": nxt.name},
+        "years": [
+            {"year_id": y.year_id, "name": y.name, "is_active": y.is_active}
+            for y in fresh
+        ],
+    }
+
+
 def active_enrollment(db: Session, student_id: int, year_id: int):
     return (
         db.query(ClassEnrollment)
@@ -1211,12 +2040,124 @@ def preview_promotion(
     return {"proposed": proposed, "exceptions": exceptions, "already_done": already_done}
 
 
+def _notify_parents(db, school_id, student, target_year_name):
+    """Best-effort in-app notification for a promoted student.
+
+    The notifications service requires the master role to send, so we write
+    directly to the school_notifications table instead. This is the only
+    option that has a side effect beyond the enrollment row.
+
+    The notification type must be one of the permitted CHECK constraint values
+    ('Dues', 'Activation', 'General'); we use 'General' for promotion notices.
+    The insert runs inside a savepoint so a notification failure never aborts
+    the promotion transaction.
+    """
+    from common.models import SchoolNotification
+    from sqlalchemy.exc import IntegrityError
+
+    sp = db.begin_nested()
+    try:
+        db.add(SchoolNotification(
+            school_id=school_id,
+            type="General",  # Permitted by the type CHECK constraint
+            message=(
+                f"{student.name} has been promoted for {target_year_name}. "
+                "Please review the student's new class and subject enrollment."
+            ),
+            status="Sent",
+        ))
+        db.flush()
+        sp.commit()
+    except IntegrityError:
+        # Notification insert failed (e.g., constraint violation). Release the
+        # savepoint only so the enrollment transaction can still commit.
+        sp.rollback()
+
+
+def _carry_forward_subjects(db, school_id, student_id, source_year_id, target_year_id, destination_class_id: int | None = None):
+    """Copy elective subject enrollments from the source year to the target.
+
+    `carry_forward_electives` is the only option that changes state: without
+    it, promoted students start the target year with no subject rows and the
+    Subject Enrollment tab shows the full destination catalog as available.
+
+    Only source-year rows with ``state='enrolled'`` are carried. Existing
+    target-year rows that were explicitly dropped are left untouched. When a
+    destination class is supplied, only subjects that the destination class
+    offers (via ``ClassSubject``) are carried; classes with no offering rows
+    keep the legacy behavior of carrying every enrolled source subject.
+    """
+    from common.models import StudentSubject, ClassSubject
+
+    if source_year_id is None or source_year_id == target_year_id:
+        return 0
+
+    # Build the set of subjects the destination class offers, when the class
+    # has any offering rows. Classes without offering rows keep legacy behavior.
+    offered_subject_ids: set[int] | None = None
+    if destination_class_id is not None:
+        offering_rows = (
+            db.query(ClassSubject.subject_id)
+            .filter(ClassSubject.class_id == destination_class_id)
+            .all()
+        )
+        if offering_rows:
+            offered_subject_ids = {r[0] for r in offering_rows}
+
+    carried = 0
+    for row in (
+        db.query(StudentSubject)
+        .filter(
+            StudentSubject.student_id == student_id,
+            StudentSubject.academic_year_id == source_year_id,
+            StudentSubject.state == "enrolled",
+        )
+        .all()
+    ):
+        # Skip subjects the destination class does not offer
+        if offered_subject_ids is not None and row.subject_id not in offered_subject_ids:
+            continue
+
+        existing = (
+            db.query(StudentSubject)
+            .filter(
+                StudentSubject.student_id == student_id,
+                StudentSubject.subject_id == row.subject_id,
+                StudentSubject.academic_year_id == target_year_id,
+            )
+            .first()
+        )
+        if existing is not None:
+            # Preserve an explicit drop: never reactivate a dropped row.
+            if existing.state == "dropped":
+                continue
+            # An existing enrolled row is fine; refresh the optional flag.
+            existing.is_optional = row.is_optional
+            continue
+        db.add(StudentSubject(
+            student_id=student_id,
+            subject_id=row.subject_id,
+            academic_year_id=target_year_id,
+            state="enrolled",
+            is_optional=row.is_optional,
+        ))
+        carried += 1
+    return carried
+
+
 def commit_promotion(
     db: Session, school_id: int, user_id: int | None, source_year_id: int | None,
     target_year_id: int, assignments: list[dict], idempotency_key: str,
+    options: dict | None = None, class_map: dict[int, int] | None = None,
 ) -> dict:
     """Apply enrollment rows + class-cache updates atomically. Idempotent by
-    (school, idempotency_key): retries return the prior receipt."""
+    (school, idempotency_key): retries return the prior receipt.
+
+    `options` (PromotionOptions) is persisted on the batch row so the
+    confirmation screen and later audit can replay what was ticked.
+    `class_map` is persisted alongside so the batch is self-describing.
+    Per-assignment `remarks` are stored on the enrollment row.
+    """
     from sqlalchemy.exc import IntegrityError
 
     if get_academic_year(db, school_id, target_year_id) is None:
@@ -1237,6 +2178,11 @@ def commit_promotion(
         school_id=school_id, source_year_id=source_year_id,
         target_year_id=target_year_id, created_by=user_id,
         status="committed", idempotency_key=idempotency_key,
+        options=options,
+        class_map=[
+            {"from_class_id": int(src), "to_class_id": int(dst)}
+            for src, dst in (class_map or {}).items()
+        ],
     )
     db.add(batch)
     try:
@@ -1284,23 +2230,49 @@ def commit_promotion(
             status=status,
             batch_id=batch.batch_id,
             decided_by=user_id,
+            remarks=item.get("remarks"),
         ))
         if status in ("promoted", "retained", "enrolled", "new"):
             student.class_id = to_class
+        # `carry_forward_electives` is the only option that changes state:
+        # promoted/retained students keep their source-year elective rows so
+        # the target year doesn't start empty.
+        if options and options.get("carry_forward_electives", True):
+            _carry_forward_subjects(
+                db, school_id, student.student_id, source_year_id, target_year_id,
+                destination_class_id=to_class,
+            )
+        # `notify_parents` is best-effort: an in-app notification for the
+        # promoted student's family. It never blocks the enrollment.
+        if options and options.get("notify_parents", False):
+            target_year = get_academic_year(db, school_id, target_year_id)
+            _notify_parents(db, school_id, student, target_year.name if target_year else str(target_year_id))
         applied.append({
             "student_id": student.student_id,
             "class_id": to_class,
             "status": status,
+            "remarks": item.get("remarks"),
         })
     db.commit()
-    return {"batch_id": batch.batch_id, "status": "committed",
-            "applied": len(applied), "rows": applied, "duplicate_receipt": False}
+    return {
+        "batch_id": batch.batch_id, "status": "committed",
+        "applied": len(applied), "rows": applied, "duplicate_receipt": False,
+        "options": options, "class_map": class_map,
+    }
 
 
 def _promotion_receipt(db: Session, batch, duplicate: bool) -> dict:
+    """Build a full receipt for an idempotent retry.
+
+    Retries must return the same shape as the commit path: options, the
+    class map snapshot, and per-row remarks. Without these the confirmation
+    screen and later audit would show an empty batch for a duplicate call.
+    """
     rows = (
-        db.query(ClassEnrollment)
+        db.query(ClassEnrollment, Student)
+        .join(Student, Student.student_id == ClassEnrollment.student_id)
         .filter(ClassEnrollment.batch_id == batch.batch_id)
+        .order_by(Student.name)
         .all()
     )
     return {
@@ -1308,9 +2280,17 @@ def _promotion_receipt(db: Session, batch, duplicate: bool) -> dict:
         "status": batch.status,
         "applied": len(rows),
         "rows": [
-            {"student_id": r.student_id, "class_id": r.class_id, "status": r.status}
-            for r in rows
+            {
+                "student_id": r.student_id,
+                "student_name": student.name,
+                "class_id": r.class_id,
+                "status": r.status,
+                "remarks": r.remarks,
+            }
+            for r, student in rows
         ],
+        "options": batch.options,
+        "class_map": batch.class_map,
         "duplicate_receipt": duplicate,
     }
 
@@ -1330,3 +2310,395 @@ def list_promotion_batches(db: Session, school_id: int):
         .order_by(PromotionBatch.batch_id.desc())
         .all()
     )
+
+
+def count_promotion_rows(db: Session, batch_ids: list[int]) -> dict[int, int]:
+    """Students per batch for the history table, in one grouped query."""
+    if not batch_ids:
+        return {}
+    from sqlalchemy import func
+
+    return {
+        batch_id: total
+        for batch_id, total in (
+            db.query(ClassEnrollment.batch_id, func.count(ClassEnrollment.enroll_id))
+            .filter(ClassEnrollment.batch_id.in_(batch_ids))
+            .group_by(ClassEnrollment.batch_id)
+            .all()
+        )
+    }
+
+
+# ---- Class Mappings ----
+def list_class_mappings(db: Session, school_id: int, source_year_id: int, target_year_id: int):
+    """Get all class mappings for a promotion cycle."""
+    from common.models import ClassMapping
+    return (
+        db.query(ClassMapping)
+        .filter(
+            ClassMapping.school_id == school_id,
+            ClassMapping.source_year_id == source_year_id,
+            ClassMapping.target_year_id == target_year_id,
+            ClassMapping.is_active.is_(True),
+        )
+        .order_by(ClassMapping.source_class_id)
+        .all()
+    )
+
+
+def upsert_class_mapping(
+    db: Session, school_id: int, source_year_id: int, target_year_id: int,
+    source_class_id: int, destination_class_id: int
+):
+    """Create or update a class mapping."""
+    from common.models import ClassMapping
+    mapping = (
+        db.query(ClassMapping)
+        .filter(
+            ClassMapping.school_id == school_id,
+            ClassMapping.source_year_id == source_year_id,
+            ClassMapping.target_year_id == target_year_id,
+            ClassMapping.source_class_id == source_class_id,
+        )
+        .first()
+    )
+    if mapping:
+        mapping.destination_class_id = destination_class_id
+        mapping.is_active = True
+    else:
+        mapping = ClassMapping(
+            school_id=school_id,
+            source_year_id=source_year_id,
+            target_year_id=target_year_id,
+            source_class_id=source_class_id,
+            destination_class_id=destination_class_id,
+        )
+        db.add(mapping)
+    db.commit()
+    db.refresh(mapping)
+    return mapping
+
+
+def delete_class_mapping(db: Session, school_id: int, source_year_id: int, target_year_id: int, source_class_id: int):
+    """Soft delete a class mapping."""
+    from common.models import ClassMapping
+    mapping = (
+        db.query(ClassMapping)
+        .filter(
+            ClassMapping.school_id == school_id,
+            ClassMapping.source_year_id == source_year_id,
+            ClassMapping.target_year_id == target_year_id,
+            ClassMapping.source_class_id == source_class_id,
+        )
+        .first()
+    )
+    if mapping:
+        mapping.is_active = False
+        db.commit()
+    return mapping
+
+
+# ---- Enhanced Preview with KPIs ----
+def preview_promotion_with_kpis(
+    db: Session, school_id: int, source_year_id: int | None,
+    target_year_id: int, class_map: dict[int, int],
+    options: dict
+) -> dict:
+    """Enhanced preview with KPI counts for dashboard."""
+    if source_year_id is not None:
+        ay = get_academic_year(db, school_id, source_year_id)
+        if ay is None:
+            raise NotFoundError("Source academic year not found")
+    ay_target = get_academic_year(db, school_id, target_year_id)
+    if ay_target is None:
+        raise NotFoundError("Target academic year not found")
+
+    # Get class mappings from DB if not provided in class_map
+    db_mappings = {}
+    if source_year_id is not None:
+        for m in list_class_mappings(db, school_id, source_year_id, target_year_id):
+            db_mappings[m.source_class_id] = m.destination_class_id
+    
+    # Merge: class_map from request takes precedence over saved mappings
+    final_map = {**db_mappings, **class_map}
+
+    query = db.query(Student).filter(
+        Student.school_id == school_id, Student.is_active.is_(True)
+    )
+    
+    # Get all students in source year if specified
+    if source_year_id is not None:
+        # Students enrolled in source year — load the enrollment class_id too
+        enrollments_in_year = {
+            r.student_id: r.class_id
+            for r in db.query(ClassEnrollment.student_id, ClassEnrollment.class_id)
+            .filter(
+                ClassEnrollment.academic_year_id == source_year_id,
+                ClassEnrollment.status.in_(("enrolled", "promoted", "retained", "new"))
+            ).all()
+        }
+        student_ids_in_year = list(enrollments_in_year.keys())
+        if student_ids_in_year:
+            query = query.filter(Student.student_id.in_(student_ids_in_year))
+        else:
+            # No enrollment rows exist for the source year; nothing to preview
+            query = query.filter(Student.is_active.is_(False))
+    
+    proposed, exceptions, already_done = [], [], []
+    eligible_count = 0
+    exception_count = 0
+    class_mapping_count = len(final_map)
+    
+    for student in query.order_by(Student.name).all():
+        if active_enrollment(db, student.student_id, target_year_id) is not None:
+            already_done.append(student.student_id)
+            continue
+        
+        # Use the source-year enrollment class, falling back to the current
+        # Student.class_id cache when enrollment rows don't exist (founding year).
+        source_class_id = enrollments_in_year.get(
+            student.student_id, student.class_id
+        ) if source_year_id is not None else student.class_id
+        
+        to_class = final_map.get(source_class_id)
+        suggested = "promoted"
+        exception_reason = None
+        
+        if to_class is None and source_year_id is None and not final_map:
+            # Founding-year reconciliation
+            to_class, suggested = source_class_id, "enrolled"
+        elif to_class is None:
+            exception_count += 1
+            exceptions.append({
+                "student_id": student.student_id,
+                "student_name": student.name,
+                "from_class_id": source_class_id,
+                "reason": "no target class mapped; assign one at commit",
+            })
+            continue
+        
+        to_row = (
+            db.query(SchoolClass)
+            .filter(SchoolClass.school_id == school_id, SchoolClass.class_id == to_class)
+            .first()
+        )
+        if to_row is None:
+            exception_count += 1
+            exceptions.append({
+                "student_id": student.student_id,
+                "student_name": student.name,
+                "from_class_id": source_class_id,
+                "reason": f"target class {to_class} is not in this school",
+            })
+            continue
+        
+        if suggested == "enrolled":
+            final_status = "enrolled"
+        else:
+            final_status = "retained" if to_class == source_class_id else "promoted"
+        
+        eligible_count += 1
+        proposed.append({
+            "student_id": student.student_id,
+            "student_name": student.name,
+            "from_class_id": source_class_id,
+            "to_class_id": to_class,
+            "suggested_status": final_status,
+            "exception_reason": exception_reason,
+        })
+    
+    total_students = len(proposed) + exception_count + len(already_done)
+    
+    return {
+        "proposed": proposed,
+        "exceptions": exceptions,
+        "already_done": already_done,
+        "total_students": total_students,
+        "eligible_students": eligible_count,
+        "exception_count": exception_count,
+        "class_mappings_count": class_mapping_count,
+    }
+
+
+# ---- Enhanced Batch Listing with Pagination ----
+def list_promotion_batches_paginated(
+    db: Session, school_id: int, page: int = 1, page_size: int = 20,
+    search: str | None = None, status: str | None = None
+) -> tuple[list, int]:
+    """List promotion batches with pagination and filters."""
+    query = db.query(PromotionBatch).filter(PromotionBatch.school_id == school_id)
+    
+    if status:
+        query = query.filter(PromotionBatch.status == status)
+    
+    if search:
+        term = search.strip()
+        clauses = []
+        if term.isdigit():
+            clauses.append(PromotionBatch.batch_id == int(term))
+        # Match year names without dropping numeric searches that found nothing.
+        clauses.append(
+            PromotionBatch.target_year_id.in_(
+                db.query(AcademicYear.year_id).filter(
+                    AcademicYear.school_id == school_id,
+                    AcademicYear.name.ilike(f"%{term}%"),
+                )
+            )
+        )
+        clauses.append(
+            PromotionBatch.source_year_id.in_(
+                db.query(AcademicYear.year_id).filter(
+                    AcademicYear.school_id == school_id,
+                    AcademicYear.name.ilike(f"%{term}%"),
+                )
+            )
+        )
+        query = query.filter(or_(*clauses))
+    
+    total = query.count()
+    batches = (
+        query.order_by(PromotionBatch.batch_id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return batches, total
+
+
+# ---- Enhanced Batch Detail ----
+def get_promotion_batch_detail(db: Session, school_id: int, batch_id: int) -> dict | None:
+    """Get detailed batch information including class map and row counts."""
+    batch = get_promotion_batch(db, school_id, batch_id)
+    if not batch:
+        return None
+    
+    # Class map: the batch's own audit snapshot wins; fall back to the live
+    # mappings only when no snapshot was persisted at all (class_map is None).
+    class_map = batch.class_map if batch.class_map is not None else []
+    if class_map == [] and batch.class_map is None and batch.source_year_id and batch.target_year_id:
+        mappings = list_class_mappings(db, school_id, batch.source_year_id, batch.target_year_id)
+        class_map = [
+            {"from_class_id": m.source_class_id, "to_class_id": m.destination_class_id}
+            for m in mappings
+        ]
+
+    class_names = {
+        c.class_id: c.name
+        for c in db.query(SchoolClass).filter(SchoolClass.school_id == school_id).all()
+    }
+
+    # Get rows with student details
+    rows = (
+        db.query(ClassEnrollment, Student)
+        .join(Student, Student.student_id == ClassEnrollment.student_id)
+        .filter(ClassEnrollment.batch_id == batch_id)
+        .order_by(Student.name)
+        .all()
+    )
+
+    # Count by status
+    counts = {}
+    for r, _student in rows:
+        counts[r.status] = counts.get(r.status, 0) + 1
+
+    return {
+        "batch_id": batch.batch_id,
+        "school_id": batch.school_id,
+        "source_year_id": batch.source_year_id,
+        "target_year_id": batch.target_year_id,
+        "status": batch.status,
+        "applied": len(rows),
+        "created_at": batch.created_at,
+        "created_by": batch.created_by,
+        "options": batch.options,
+        "class_map": class_map,
+        "rows": [
+            {
+                "student_id": r.student_id,
+                "student_name": student.name,
+                "admission_no": student.admission_no,
+                "class_id": r.class_id,
+                "class_name": class_names.get(r.class_id),
+                "status": r.status,
+                "decided_by": r.decided_by,
+                "decided_at": r.decided_at,
+                "remarks": r.remarks,
+            }
+            for r, student in rows
+        ],
+        "counts": counts,
+    }
+
+
+# ---- Individual Promotion Eligibility ----
+def get_student_promotion_eligibility(
+    db: Session, school_id: int, student_id: int, source_year_id: int | None,
+    target_year_id: int, class_map: dict[int, int]
+) -> dict | None:
+    """Eligibility for promoting a single student.
+
+    Mirrors `preview_promotion`'s rules so an individual decision and a batch
+    preview never disagree: already-enrolled students are blocked, unmapped
+    classes are blocked, and the founding-year (no source year, no map) case
+    proposes "enrolled" into the current class.
+    """
+    student = db.query(Student).filter(
+        Student.school_id == school_id, Student.student_id == student_id
+    ).first()
+    if not student:
+        return None
+
+    current_class_name = None
+    if student.class_id:
+        current_class_name = (
+            db.query(SchoolClass.name)
+            .filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.class_id == student.class_id,
+            )
+            .scalar()
+        )
+
+    def _blocked(reason: str, already_promoted: bool = False) -> dict:
+        return {
+            "student_id": student_id,
+            "student_name": student.name,
+            "current_class_id": student.class_id,
+            "current_class_name": current_class_name,
+            "already_promoted": already_promoted,
+            "eligible": False,
+            "reason": reason,
+        }
+
+    if active_enrollment(db, student_id, target_year_id) is not None:
+        return _blocked("Already enrolled in target year", already_promoted=True)
+
+    to_class = class_map.get(student.class_id)
+    founding_year = to_class is None and source_year_id is None and not class_map
+    if founding_year:
+        to_class, suggested = student.class_id, "enrolled"
+    elif to_class is None:
+        return _blocked("No target class mapped for current class")
+
+    to_row = db.query(SchoolClass).filter(
+        SchoolClass.school_id == school_id, SchoolClass.class_id == to_class
+    ).first()
+    if not to_row:
+        return _blocked(f"Target class {to_class} not found")
+
+    # Founding-year reconciliation keeps "enrolled" (no promotion); every
+    # other case promotes or retains based on the destination class.
+    if not founding_year:
+        suggested = "retained" if to_class == student.class_id else "promoted"
+
+    return {
+        "student_id": student_id,
+        "student_name": student.name,
+        "current_class_id": student.class_id,
+        "current_class_name": current_class_name,
+        "proposed_class_id": to_class,
+        "proposed_class_name": to_row.name,
+        "eligible": True,
+        "suggested_status": suggested,
+        "reason": None,
+    }

@@ -22,6 +22,13 @@ class SalaryCreate(BaseModel):
     staff_id: int
     month: str
     amount: float = Field(ge=0)
+    # Optional payslip breakdown. The grid has always stored a net `amount`;
+    # these let a school that tracks gross/deductions record them without
+    # forcing every school to. Omitted values stay NULL.
+    basic_salary: float | None = Field(default=None, ge=0)
+    allowances: float | None = Field(default=None, ge=0)
+    deductions: float | None = Field(default=None, ge=0)
+    gross_salary: float | None = Field(default=None, ge=0)
     paid_on: date | None = None
     note: str | None = Field(default=None, max_length=200)
 
@@ -75,6 +82,10 @@ class SalaryEntry(BaseModel):
     staff_id: int
     month: str
     amount: float
+    basic_salary: float | None = None
+    allowances: float | None = None
+    deductions: float | None = None
+    gross_salary: float | None = None
     paid_on: date | None = None
     note: str | None = None
 

@@ -1,3 +1,4 @@
+import importlib.util
 import sys
 import unittest
 from datetime import date, timedelta
@@ -9,9 +10,6 @@ from sqlalchemy.orm import sessionmaker
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-SERVICE_DIR = Path(__file__).resolve().parents[1] / "services" / "billing_service"
-sys.path.insert(0, str(SERVICE_DIR))
-
 from common.dependencies import CurrentUser, get_current_user
 from common.exceptions import ConflictError
 from common.database import get_db
@@ -20,9 +18,42 @@ from common.models import (
     Base, BillingAuditLog, BillingInvoice, BillingInvoiceSequence, BillingPayment,
     BillingSupplierConfig, School, SchoolBillingConfig, Student,
 )
-import repository as billing
-from router import router as billing_router
-from schemas import BillingConfigWrite, InvoiceCreate, InvoiceQuery, PaymentCreate
+
+SERVICE_DIR = Path(__file__).resolve().parents[1] / "services" / "billing_service"
+
+# Sibling modules inside the service import each other by bare name
+# (`schemas`, `repository`, `router`), which collide with other services'
+# modules of the same name during a full test run. Load this service's
+# modules under unique test-only names with the service directory temporarily
+# on sys.path, then restore global import state so test discovery cannot leak
+# them into another service's tests.
+_LOAD_ORDER = ("schemas", "repository", "router")
+_saved_service_modules = {name: sys.modules.pop(name, None) for name in _LOAD_ORDER}
+sys.path.insert(0, str(SERVICE_DIR))
+try:
+    _loaded = {}
+    for _name in _LOAD_ORDER:
+        _spec = importlib.util.spec_from_file_location(
+            f"billing_service_test_{_name}", SERVICE_DIR / f"{_name}.py"
+        )
+        _module = importlib.util.module_from_spec(_spec)
+        sys.modules[f"billing_service_test_{_name}"] = _module
+        # Siblings import each other by bare name while this service loads.
+        sys.modules[_name] = _module
+        _spec.loader.exec_module(_module)
+        _loaded[_name] = _module
+    billing = _loaded["repository"]
+    billing_router = _loaded["router"].router
+    BillingConfigWrite = _loaded["schemas"].BillingConfigWrite
+    InvoiceCreate = _loaded["schemas"].InvoiceCreate
+    InvoiceQuery = _loaded["schemas"].InvoiceQuery
+    PaymentCreate = _loaded["schemas"].PaymentCreate
+finally:
+    sys.path.remove(str(SERVICE_DIR))
+    for _name in _LOAD_ORDER:
+        sys.modules.pop(_name, None)
+        if _saved_service_modules[_name] is not None:
+            sys.modules[_name] = _saved_service_modules[_name]
 
 
 TABLES = ["schools", "students", "school_billing_configs", "billing_supplier_config",

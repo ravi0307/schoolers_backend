@@ -1,11 +1,16 @@
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
 from common.dependencies import require_role, require_examinations_enabled, require_school_scope, CurrentUser
-from common.exceptions import AppError, ConflictError, NotFoundError
+from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
+from common.parent_notifications import (
+    notify_parents_for_parent_ids,
+    parents_for_exam,
+    schedule_deliveries,
+)
 import repository as repo
 from schemas import (
     ClassCreate, ClassUpdate, ClassRead, SubjectRead, SubjectCreate, SubjectUpdate,
@@ -150,7 +155,9 @@ def update_period(
     payload: PeriodUpdate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("admin", "teacher")),
+    # require_role("admin") also admits Sub-Admin via role_allowed; teachers
+    # are read-only on the timetable (they may view periods, not change them).
+    current_user: CurrentUser = Depends(require_role("admin")),
 ):
     period = repo.update_period(
         db,
@@ -174,7 +181,9 @@ def list_holidays(
     category: str | None = Query(default=None),
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
-    current_user: CurrentUser = Depends(require_role("parent", "teacher", "admin")),
+    current_user: CurrentUser = Depends(
+        require_role("parent", "teacher", "admin", "staff", "pilot")
+    ),
 ):
     """The school's holidays, optionally narrowed by year, dates or category.
 
@@ -609,7 +618,21 @@ def examination_timetable(
     # NOTE: defined before /examinations/{exam_id} so "timetable" is not
     # captured as an exam id.
     require_examinations_enabled(db, school_id)
-    return repo.timetable(db, school_id, year_id, class_id, date_from, date_to)
+    allowed_class_ids = None
+    if current_user.role == "parent":
+        if not current_user.linked_person_id:
+            raise ForbiddenError("This parent account isn't linked to a parent record")
+        allowed_class_ids = repo.class_ids_for_parent(
+            db, school_id, current_user.linked_person_id, year_id
+        )
+        if class_id is not None and class_id not in allowed_class_ids:
+            raise ForbiddenError(
+                "You can only view the examination schedule for your own children"
+            )
+    return repo.timetable(
+        db, school_id, year_id, class_id, date_from, date_to,
+        class_ids=allowed_class_ids,
+    )
 
 
 @router.get("/examinations/{exam_id}", response_model=ExaminationRead)
@@ -647,12 +670,37 @@ def publish_examination(
     db: Session = Depends(get_db),
     school_id: int = Depends(require_school_scope),
     current_user: CurrentUser = Depends(require_role("admin")),
+    background_tasks: BackgroundTasks = None,
 ):
     require_examinations_enabled(db, school_id)
     exam = repo.get_examination(db, school_id, exam_id)
     if exam is None:
         raise NotFoundError("Examination not found")
-    return repo.publish_examination(db, exam)
+    exam = repo.publish_examination(db, exam)
+
+    parent_ids = [
+        parent.parent_id for parent, _ in parents_for_exam(db, school_id, exam.exam_id)
+    ]
+    created = notify_parents_for_parent_ids(
+        db,
+        school_id,
+        parent_ids,
+        category="academics",
+        title=f"Examination scheduled: {exam.name}",
+        message=(
+            f"The examination '{exam.name}' has been published. "
+            "Please check the examination schedule in the Parent Portal."
+        ),
+        source_module="academics",
+        source_type="examination",
+        source_event_key=f"exam:{exam.exam_id}:published",
+        priority="important",
+        deep_link="/parent/exams",
+    )
+    if created:
+        db.commit()
+        schedule_deliveries(background_tasks, created)
+    return exam
 
 
 @router.post("/examinations/{exam_id}/unpublish", response_model=ExaminationRead)
@@ -812,6 +860,44 @@ def list_class_offerings(
     if repo.get_class(db, school_id, class_id) is None:
         raise NotFoundError("Class not found")
     return repo.list_offerings(db, class_id)
+
+
+@router.get("/promotion/destination-subjects", response_model=dict)
+def list_destination_subjects(
+    class_id: int,
+    year_id: int,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Destination subjects for a class in a target year: compulsory +
+    elective, with per-subject compatibility flags against the source
+    class's offerings. Used by the Subject Enrollment tab."""
+    require_examinations_enabled(db, school_id)
+    return repo.list_destination_subjects(db, school_id, class_id, year_id)
+
+
+@router.post("/promotion/validate-enrollment", response_model=dict)
+def validate_subject_enrollment(
+    payload: dict,
+    db: Session = Depends(get_db),
+    school_id: int = Depends(require_school_scope),
+    current_user: CurrentUser = Depends(require_role("admin")),
+):
+    """Validate a proposed subject enrollment for a student in a year.
+
+    Returns compatibility flags, duplicate detection, and any blocking
+    problems. Writes nothing — this is a dry-run validator.
+    """
+    require_examinations_enabled(db, school_id)
+    return repo.validate_subject_enrollment(
+        db, school_id,
+        payload.get("student_id"),
+        payload.get("subject_id"),
+        payload.get("year_id"),
+        payload.get("is_optional", False),
+        payload.get("class_id"),
+    )
 
 
 @router.post("/classes/{class_id}/subjects", response_model=ClassSubjectRead, status_code=201)

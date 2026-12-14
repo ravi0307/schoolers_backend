@@ -1,6 +1,6 @@
 from datetime import date, timedelta
 
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from common.models import (
@@ -9,6 +9,7 @@ from common.models import (
     ExaminationType, GradeScale, GradeLevel,
     Examination, ExaminationSession, ExaminationSessionVersion,
     Mark, ClassSubject, StudentSubject,
+    Parent, ParentStudent, ClassEnrollment,
 )
 from common.holidays import (
     expand_holiday_range,
@@ -1163,11 +1164,13 @@ def list_examinations(db: Session, school_id: int, year_id: int | None = None):
             class_names_subq.c.class_names,
             ExaminationType.name.label("type_name"),
             AcademicYear.name.label("year_name"),
+            AcademicPeriod.name.label("period_name"),
         )
         .outerjoin(session_agg, session_agg.c.exam_id == Examination.exam_id)
         .outerjoin(class_names_subq, class_names_subq.c.exam_id == Examination.exam_id)
         .join(ExaminationType, ExaminationType.type_id == Examination.type_id)
         .join(AcademicYear, AcademicYear.year_id == Examination.year_id)
+        .outerjoin(AcademicPeriod, AcademicPeriod.period_id == Examination.period_id)
         .filter(Examination.school_id == school_id)
     )
 
@@ -1186,6 +1189,7 @@ def list_examinations(db: Session, school_id: int, year_id: int | None = None):
         class_names = row[4] or []
         type_name = row[5]
         year_name = row[6]
+        period_name = row[7]
 
         # Compute display_status based on exam status and session statuses
         if exam.status == "draft":
@@ -1236,6 +1240,7 @@ def list_examinations(db: Session, school_id: int, year_id: int | None = None):
             "classes": classes,
             "type_name": type_name,
             "year_name": year_name,
+            "period_name": period_name,
             "display_status": display_status,
             "sessions_count": sessions_count,
         }
@@ -1594,6 +1599,72 @@ def complete_session(db: Session, exam, session, user_id: int | None):
     return session, []
 
 
+def class_ids_for_parent(db: Session, school_id: int, parent_id: int, year_id: int | None = None) -> list[int]:
+    """Class ids the parent may read examination schedules for.
+
+    For a specific year: look up the enrollment table, which preserves
+    class assignments through promotion. A student promoted from 8-A to 9-A
+    would appear in 8-A's historical sessions for year 1, and 9-A's
+    sessions for year 2. If a child has no enrollment for that year, use
+    their current class if they are active.
+
+    Without year context: fall back to current class cache. Used by
+    the non-year-filtered attendance/marks endpoints.
+
+    The join requires the parent and student to share a school, so a corrupt
+    or guessed linkage spanning schools contributes nothing. An empty list is
+    meaningful: it must filter everything out, never mean "no filter".
+    """
+    _ACTIVE_ENROLLMENT = ("enrolled", "promoted", "retained", "new")
+
+    if year_id is not None:
+        rows = (
+            db.query(func.coalesce(ClassEnrollment.class_id, Student.class_id))
+            .select_from(Student)
+            .outerjoin(
+                ClassEnrollment,
+                and_(
+                    ClassEnrollment.student_id == Student.student_id,
+                    ClassEnrollment.academic_year_id == year_id,
+                ),
+            )
+            .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+            .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+            .filter(
+                ParentStudent.parent_id == parent_id,
+                Parent.school_id == school_id,
+                Student.school_id == school_id,
+                or_(
+                    ClassEnrollment.status.in_(_ACTIVE_ENROLLMENT),
+                    and_(
+                        ClassEnrollment.enroll_id.is_(None),
+                        Student.is_active.is_(True),
+                        Student.class_id.is_not(None),
+                    ),
+                ),
+            )
+            .distinct()
+            .all()
+        )
+    else:
+        # Current view: use the student's current class
+        rows = (
+            db.query(Student.class_id)
+            .join(ParentStudent, ParentStudent.student_id == Student.student_id)
+            .join(Parent, Parent.parent_id == ParentStudent.parent_id)
+            .filter(
+                ParentStudent.parent_id == parent_id,
+                Parent.school_id == school_id,
+                Student.school_id == school_id,
+                Student.is_active.is_(True),
+                Student.class_id.isnot(None),
+            )
+            .distinct()
+            .all()
+        )
+    return [row[0] for row in rows]
+
+
 def timetable(
     db: Session,
     school_id: int,
@@ -1601,6 +1672,7 @@ def timetable(
     class_id: int | None = None,
     date_from=None,
     date_to=None,
+    class_ids: list[int] | None = None,
 ):
     """Session rows with their exam/class/subject names, ordered by slot."""
     query = (
@@ -1621,6 +1693,8 @@ def timetable(
         query = query.filter(Examination.year_id == year_id)
     if class_id is not None:
         query = query.filter(ExaminationSession.class_id == class_id)
+    if class_ids is not None:
+        query = query.filter(ExaminationSession.class_id.in_(class_ids))
     if date_from is not None:
         query = query.filter(ExaminationSession.date >= date_from)
     if date_to is not None:
@@ -1786,3 +1860,130 @@ def student_enrolled_in(db: Session, student_id: int, subject_id: int, year_id: 
         .first()
         is not None
     )
+
+
+def list_destination_subjects(
+    db: Session, school_id: int, class_id: int, year_id: int
+) -> dict:
+    """Destination subjects for a class in a target year.
+
+    Compulsory subjects and electives both come from the destination class's
+    offerings: `is_required` says which is which. Each row carries a
+    `compatible` flag; every offered subject is compatible, and a class with
+    no offerings at all (legacy behaviour) offers the catalog as electives.
+    """
+    if get_class(db, school_id, class_id) is None:
+        raise NotFoundError("Class not found")
+    if get_year(db, school_id, year_id) is None:
+        raise NotFoundError("Academic year not found")
+
+    offerings = list_offerings(db, class_id)
+    has_offerings = len(offerings) > 0
+
+    compulsory_out = []
+    for o in offerings:
+        if o["is_required"]:
+            compulsory_out.append({
+                "subject_id": o["subject_id"],
+                "subject_name": o["subject_name"],
+                "is_required": True,
+                "compatible": True,
+            })
+
+    elective_out = []
+    if has_offerings:
+        for o in offerings:
+            if o["is_required"]:
+                continue
+            elective_out.append({
+                "subject_id": o["subject_id"],
+                "subject_name": o["subject_name"],
+                "is_required": False,
+                "compatible": True,
+            })
+    else:
+        # Legacy opt-in gate: a class with no offering rows accepts the
+        # catalog, so show it as available electives rather than an empty tab.
+        for s in list_subjects(db, school_id):
+            elective_out.append({
+                "subject_id": s.subject_id,
+                "subject_name": s.name,
+                "is_required": False,
+                "compatible": True,
+            })
+
+    return {
+        "class_id": class_id,
+        "year_id": year_id,
+        "compulsory": compulsory_out,
+        "electives": elective_out,
+        "has_offerings": has_offerings,
+    }
+
+
+def validate_subject_enrollment(
+    db: Session, school_id: int, student_id: int, subject_id: int,
+    year_id: int, is_optional: bool = False, dest_class_id: int | None = None,
+) -> dict:
+    """Dry-run validator for a proposed subject enrollment.
+
+    Returns duplicate detection, compatibility flags, and any blocking
+    problems. `dest_class_id` is the class the student will be in for the
+    target year (post-promotion); it defaults to the student's current class
+    for callers that enrol in-year. Writes nothing.
+    """
+    from common.models import Student, StudentSubject
+
+    problems: list[str] = []
+
+    student = db.query(Student).filter(
+        Student.school_id == school_id, Student.student_id == student_id
+    ).first()
+    if student is None:
+        raise NotFoundError("Student not found")
+
+    subject = get_subject(db, school_id, subject_id)
+    if subject is None:
+        raise NotFoundError("Subject not found")
+
+    if get_year(db, school_id, year_id) is None:
+        raise NotFoundError("Academic year not found")
+
+    existing = (
+        db.query(StudentSubject)
+        .filter(
+            StudentSubject.student_id == student_id,
+            StudentSubject.subject_id == subject_id,
+            StudentSubject.academic_year_id == year_id,
+        )
+        .first()
+    )
+    duplicate = existing is not None and existing.state == "enrolled"
+    if duplicate:
+        problems.append("Student is already enrolled in this subject for this year")
+
+    # Destination class compatibility: if the destination class has
+    # offerings, the subject must be among them.
+    target_class_id = dest_class_id or student.class_id
+    dest_offerings = list_offerings(db, target_class_id) if target_class_id else []
+    if dest_offerings:
+        offered_ids = {o["subject_id"] for o in dest_offerings}
+        compatible = subject_id in offered_ids
+        if not compatible:
+            problems.append(
+                f"{subject.name} is not offered by class {target_class_id}"
+            )
+    else:
+        compatible = True
+
+    return {
+        "student_id": student_id,
+        "subject_id": subject_id,
+        "subject_name": subject.name,
+        "year_id": year_id,
+        "is_optional": is_optional,
+        "duplicate": duplicate,
+        "compatible": compatible,
+        "valid": not problems,
+        "problems": problems,
+    }

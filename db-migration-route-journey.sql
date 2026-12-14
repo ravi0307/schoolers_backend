@@ -18,7 +18,17 @@ ALTER TABLE IF EXISTS schoolers.routes
     ADD COLUMN IF NOT EXISTS last_status_update TIMESTAMP;
 
 -- ---------------------------------------------------------------------------
--- 2. Extend the route status vocabulary (keep legacy "On route" / "Inactive")
+-- 2. Retired stops
+-- ---------------------------------------------------------------------------
+-- Removed stops are soft-deleted, not deleted, so live route/timetable views
+-- keep their reference. RouteStop.is_active is read by every transport route
+-- query, so deployments upgrading an existing database need this column even
+-- when they only apply the journey migration.
+ALTER TABLE IF EXISTS schoolers.route_stops
+    ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
+
+-- ---------------------------------------------------------------------------
+-- 3. Extend the route status vocabulary (keep legacy "On route" / "Inactive")
 -- ---------------------------------------------------------------------------
 DO $$
 BEGIN
@@ -50,7 +60,7 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------
--- 3. Route status history (append-only audit trail)
+-- 4. Route status history (append-only audit trail)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS schoolers.route_status_history (
     history_id    SERIAL PRIMARY KEY,
@@ -72,7 +82,7 @@ ALTER TABLE IF EXISTS schoolers.route_status_history
     ADD COLUMN IF NOT EXISTS action VARCHAR(60);
 
 -- ---------------------------------------------------------------------------
--- 4. Stop-wise progress (no GPS; arrival / pickup / drop timestamps)
+-- 5. Stop-wise progress (no GPS; arrival / pickup / drop timestamps)
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS schoolers.route_stop_progress (
     progress_id        SERIAL PRIMARY KEY,
@@ -91,3 +101,30 @@ CREATE TABLE IF NOT EXISTS schoolers.route_stop_progress (
 
 CREATE INDEX IF NOT EXISTS route_stop_progress_route_idx
     ON schoolers.route_stop_progress (route_id);
+
+-- ---------------------------------------------------------------------------
+-- 6. Immutable stop identity for completed trips
+-- ---------------------------------------------------------------------------
+-- Trip-stop progress records the stop name/order at write time. Retiring,
+-- renaming or reordering a RouteStop must not rewrite trip history, while the
+-- live route/timetable views keep reading RouteStop. db-migrations.sql owns
+-- the table and its backfill; this idempotent repair keeps standalone journey
+-- deployments in sync.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+         WHERE table_schema = 'schoolers' AND table_name = 'trip_stop_progress'
+    ) THEN
+        ALTER TABLE schoolers.trip_stop_progress
+            ADD COLUMN IF NOT EXISTS stop_name VARCHAR(120),
+            ADD COLUMN IF NOT EXISTS stop_order INTEGER;
+
+        UPDATE schoolers.trip_stop_progress tsp
+           SET stop_name = COALESCE(tsp.stop_name, rs.name),
+               stop_order = COALESCE(tsp.stop_order, rs.stop_order)
+          FROM schoolers.route_stops rs
+         WHERE tsp.stop_id = rs.stop_id
+           AND (tsp.stop_name IS NULL OR tsp.stop_order IS NULL);
+    END IF;
+END $$;

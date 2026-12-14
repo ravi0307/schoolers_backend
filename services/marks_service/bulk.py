@@ -13,8 +13,7 @@ import io
 from sqlalchemy.orm import Session
 
 from common.models import (
-    AcademicPeriod, Examination, ExaminationSession, Mark, MarkImportBatch,
-    MarkImportRow, Student,
+    Examination, ExaminationSession, Mark, MarkImportBatch, MarkImportRow, Student,
 )
 from common.exceptions import AppError, ConflictError, NotFoundError
 import repository as repo
@@ -93,12 +92,11 @@ def _validate_row(db: Session, session, exam, row_no: int, row: dict):
     if status not in ASSESSMENT_CHOICES:
         return "invalid", None, [f"assessment_status must be one of {', '.join(ASSESSMENT_CHOICES)}"]
     raw_value = str(row.get("score_or_grade") or "").strip()
-    term = "Term 1"
-    if exam.period_id is not None:
-        period = db.query(AcademicPeriod).filter(
-            AcademicPeriod.period_id == exam.period_id).first()
-        if period is not None:
-            term = period.name
+    # Period name when configured, otherwise the examination's own name —
+    # both are authoritative school data, never an invented term label.
+    # The examination name is required by the schema, so imported marks still
+    # satisfy the legacy non-null term column.
+    term = repo.default_term_for_exam(db, exam) or exam.name
     if status != "present":
         if raw_value:
             return "invalid", None, [f"a '{status}' row must leave score_or_grade empty"]
@@ -282,7 +280,7 @@ def commit_batch(db: Session, batch, apply_partial: bool, is_admin: bool):
             db.add(Mark(
                 student_id=row.student_id,
                 subject_id=row.subject_id,
-                term=cols.get("term") or "Term 1",
+                term=cols.get("term") or repo.default_term_for_exam(db, exam) or exam.name,
                 examination_session_id=batch.session_id,
                 workflow_status="draft",
                 is_withheld=False,

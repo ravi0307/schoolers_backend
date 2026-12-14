@@ -25,11 +25,11 @@ from common.database import Base, get_db
 from common.dependencies import CurrentUser, get_current_user
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import ForbiddenError
-from common.models import School, SchoolClass, Subject
+from common.models import School, SchoolAuditLog, SchoolClass, Subject, User
 
 ROOT = Path(__file__).resolve().parents[1]
 
-TABLES = ["schools", "classes", "subjects", "class_subjects"]
+TABLES = ["users", "schools", "school_audit_log", "classes", "subjects", "class_subjects"]
 
 
 def _load(service_dir, package):
@@ -137,6 +137,38 @@ class FeatureAccessTests(unittest.TestCase):
         off = client.patch("/schools/1/features", json={"examinations_enabled": False})
         self.assertFalse(off.json()["examinations_enabled"])
         self.assertFalse(client.get("/schools/1/features").json()["examinations_enabled"])
+
+    def test_feature_audit_records_the_values_that_were_applied(self):
+        response = self._as(self.master).patch(
+            "/schools/1/features",
+            json={"website_enabled": True, "route_enabled": False},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        audit = self.db.query(SchoolAuditLog).filter_by(
+            school_id=1, action="school.features_updated"
+        ).one()
+        self.assertEqual(audit.details, {
+            "features": {"website_enabled": True, "route_enabled": False}
+        })
+
+    def test_master_can_update_school_status_and_audit_it(self):
+        self.db.add(User(
+            user_id=self.master.user_id,
+            role="master",
+            username="master",
+            password_hash="x",
+        ))
+        self.db.commit()
+
+        resp = self._as(self.master).patch("/schools/1/status", json={"status": "Inactive"})
+
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["status"], "Inactive")
+        audit = self.db.query(SchoolAuditLog).filter_by(
+            school_id=1, action="school.status_changed"
+        ).one()
+        self.assertEqual(audit.details, {"from": "Active", "to": "Inactive"})
 
     def test_unsupported_feature_key_is_rejected(self):
         resp = self._as(self.master).patch(

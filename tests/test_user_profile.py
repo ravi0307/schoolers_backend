@@ -129,6 +129,21 @@ class UserProfileTests(unittest.TestCase):
         self.assertEqual(out["email"], "ravi@greenvalley.test")
         self.assertEqual(out["display_name"], "Ravi Tejaswi")
 
+    def test_teacher_gets_only_the_features_their_ui_needs(self):
+        # The teacher dashboard must know whether exams exist and which
+        # marking system is in force, but must not receive the admin-only
+        # feature set (fees/salary/website/...).
+        self.db.query(School).filter(School.school_id == SCHOOL_A).update(
+            {"examinations_enabled": True, "marking_system": "grades"}
+        )
+        self.db.commit()
+        out = self._me(1, "teacher", 1)
+        self.assertEqual(out["features"], {"examinations_enabled": True})
+        self.assertEqual(out["marking_system"], "grades")
+        admin = self._me(3, "admin", 3)
+        self.assertIsNone(admin["features"])
+        self.assertIsNone(admin["marking_system"])
+
     def test_name_resolves_per_role(self):
         # linked_person_id 1 is a teacher and a parent in the same database,
         # so only the role can decide which row the name comes from.

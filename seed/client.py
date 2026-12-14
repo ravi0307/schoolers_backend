@@ -6,13 +6,14 @@ database work is in `seed/db.py` (logins the app has no endpoint for).
 """
 from __future__ import annotations
 
+import os
 import re
 import time
 from pathlib import Path
 
 import httpx
 
-DEFAULT_BASE = "http://127.0.0.1:8000/api/v1"
+DEFAULT_BASE = os.environ.get("SEED_API_BASE", "http://127.0.0.1:8000/api/v1")
 OTP_RE = re.compile(r"code is:\s*(\d{6})")
 
 

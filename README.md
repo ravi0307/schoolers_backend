@@ -131,6 +131,18 @@ Desktop running out of memory while 15 `pip install` processes run
 concurrently. The root `.dockerignore` also excludes local virtual
 environments and caches from every build context.
 
+### Internal service transport
+
+The gateway forwards `Authorization` headers to internal services, so those
+hops must stay inside a deployment-controlled boundary. In Compose, only the
+gateway publishes a port; every service (including `people_service`) stays on
+the private Compose network. Do not publish service ports in production. If a
+gateway-to-service hop leaves that network — a separate host, a shared or VPN
+segment, or any externally reachable service URL — enable TLS on that hop and
+switch its `SERVICE_HOSTS` entry to `https://...` before forwarding credentials.
+This applies to every service that receives a forwarded token, not only
+`people_service`.
+
 ## What's been verified end-to-end
 
 Using `run_all.sh`'s exact launch pattern, tested live:
@@ -177,6 +189,25 @@ original router had no single path prefix:
 | `website`, `public` (public site pages) | website_service |
 | `notifications` | notifications_service |
 | `reports` | reports_service |
+
+## Parent Barter deployment
+
+Run `db-migration-parent-barter.sql` (mirrored at the end of
+`db-migrations.sql`) before enabling the parent Barter UI. Listing photos are
+stored by `barter_service` under `UPLOAD_LOCAL_PATH`; Compose mounts the named
+`barter_media` volume at `/srv/barter-media` so a container rebuild does not
+orphan the database's image records. `docker-compose.override.yml` binds the
+same target to the local host image directory for development. Any non-Compose
+deployment must provide equivalent persistent storage or move uploads to
+object storage.
+
+When upgrading an existing deployment, copy each school's
+`<school-id>-<school-name-slug>/images/` directory from the previous upload root
+into the `barter_media` volume at the same relative path **before** starting the
+upgraded `barter_service`. Keep the directory names unchanged: the resolver
+builds the path from the school ID and school-name slug. Skipping this step
+leaves the migrated `barter_images` rows active but their photo requests return
+`Image not found`.
 
 ## Regenerating a service from the monolith
 

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from common.exceptions import NotFoundError
+from common.exceptions import ForbiddenError, NotFoundError
 from services.website_service.schemas import (
     WebsiteBuilderContent,
     WebsiteQueryCreate,
@@ -351,20 +351,38 @@ class WebsiteBuilderPersistenceTests(unittest.TestCase):
         )
         db = _FakeSession(site)
 
-        with patch.object(self.router.repo, "get_published_site", return_value=site):
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "get_published_site", return_value=site):
             response = self.router.public_site(17, db)
         self.assertEqual(response.school_id, 17)
         self.assertEqual(response.nodes, [{"id": "live"}])
         self.assertEqual(response.canvas_background, "#f0f4f8")
 
-        with patch.object(self.router.repo, "find_published_site_by_slug", return_value=site) as find:
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "find_published_site_by_slug", return_value=site) as find:
             response = self.router.public_site_by_name("sunrise-public-school", db)
         find.assert_called_once_with(db, "sunrise-public-school")
         self.assertEqual(response.school_name, "Sunrise Public School")
 
-        with patch.object(self.router.repo, "get_published_site", return_value=None):
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "get_published_site", return_value=None):
             with self.assertRaises(NotFoundError):
                 self.router.public_site(17, db)
+
+    def test_public_site_is_hidden_when_website_feature_is_disabled(self):
+        site = SimpleNamespace(school_id=17)
+        db = _FakeSession(site)
+
+        with patch.object(self.router.repo, "is_website_enabled", return_value=False), \
+             patch.object(self.router.repo, "get_published_site") as get_site:
+            with self.assertRaisesRegex(NotFoundError, "website is currently unavailable"):
+                self.router.public_site(17, db)
+            get_site.assert_not_called()
+
+        with patch.object(self.router.repo, "find_published_site_by_slug", return_value=site), \
+             patch.object(self.router.repo, "is_website_enabled", return_value=False):
+            with self.assertRaisesRegex(NotFoundError, "website is currently unavailable"):
+                self.router.public_site_by_name("sunrise-public-school", db)
 
     def test_admin_draft_and_publish_handlers_use_the_callers_school(self):
         payload = WebsiteBuilderContent.model_validate({
@@ -440,18 +458,38 @@ class WebsiteBuilderPersistenceTests(unittest.TestCase):
             created_at=datetime.now(timezone.utc),
         )
         db = object()
-        with patch.object(self.router.repo, "get_published_site", return_value=object()) as published, \
-                patch.object(self.router.repo, "create_website_query", return_value=query) as create:
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "get_published_site", return_value=object()) as published, \
+             patch.object(self.router.repo, "create_website_query", return_value=query) as create:
             response = self.router.submit_website_query(17, payload, db)
         published.assert_called_once_with(db, 17)
         create.assert_called_once_with(db, 17, payload.model_dump())
         self.assertEqual(response.query_id, 23)
         self.assertEqual(response.school_id, 17)
 
-        with patch.object(self.router.repo, "get_published_site", return_value=None), \
-                patch.object(self.router.repo, "create_website_query") as create:
+        with patch.object(self.router.repo, "is_website_enabled", return_value=True), \
+             patch.object(self.router.repo, "get_published_site", return_value=None), \
+             patch.object(self.router.repo, "create_website_query") as create:
             with self.assertRaises(NotFoundError):
                 self.router.submit_website_query(17, payload, db)
+        create.assert_not_called()
+
+        with patch.object(self.router.repo, "is_website_enabled", return_value=False), \
+             patch.object(self.router.repo, "get_published_site") as published, \
+             patch.object(self.router.repo, "create_website_query") as create:
+            with self.assertRaisesRegex(
+                ForbiddenError, "Contact inquiries are disabled"
+            ):
+                self.router.submit_website_query(17, payload, db)
+        published.assert_not_called()
+        create.assert_not_called()
+
+        with patch.object(self.router.repo, "is_website_enabled", return_value=None), \
+             patch.object(self.router.repo, "get_published_site") as published, \
+             patch.object(self.router.repo, "create_website_query") as create:
+            with self.assertRaises(NotFoundError):
+                self.router.submit_website_query(17, payload, db)
+        published.assert_not_called()
         create.assert_not_called()
 
     def test_admin_query_list_is_filtered_to_the_authenticated_school(self):

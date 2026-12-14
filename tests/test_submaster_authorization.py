@@ -105,8 +105,13 @@ def _seed(db):
             School(school_id=2, name="Blue Ridge", address="2 Road", pincode="560002",
                    city="Bengaluru", state="KA", primary_contact="9000000002",
                    primary_email="br@example.com"),
+            # School created by Sub-Master (user_id=2) — used for Sub-Master scope tests
+            School(school_id=3, name="SubMaster Academy", address="3 Road", pincode="560003",
+                   city="Bengaluru", state="KA", primary_contact="9000000003",
+                   primary_email="sma@example.com", created_by_user_id=2),
             Staff(staff_id=11, school_id=1, name="Asha Rao", role="Admin"),
             Staff(staff_id=12, school_id=2, name="Bilal Khan", role="Admin"),
+            Staff(staff_id=13, school_id=3, name="Cara Lee", role="Admin"),
             User(user_id=1, school_id=None, role="master", username="master",
                  password_hash="x"),
             User(user_id=2, school_id=None, role="submaster", username="sub.admin",
@@ -116,6 +121,8 @@ def _seed(db):
                  password_hash="x", linked_person_id=11),
             User(user_id=102, school_id=2, role="admin", username="admin2",
                  password_hash="x", linked_person_id=12),
+            User(user_id=103, school_id=3, role="admin", username="admin3",
+                 password_hash="x", linked_person_id=13),
             User(user_id=201, school_id=1, role="teacher", username="teach1",
                  password_hash="x"),
             User(user_id=301, school_id=1, role="parent", username="paren1",
@@ -468,12 +475,17 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         self.assertEqual(admin_status.status_code, 403)
 
     def test_school_feature_guard_admits_submaster_across_schools(self):
+        # Sub-Master can only access schools they created (school_id=3).
+        response = self.client.get("/schools/3/features", headers=self.sub_headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["school_id"], 3)
+
+        # Sub-Master cannot access schools created by others (returns 404).
         for school_id in (1, 2):
             with self.subTest(school_id=school_id):
                 response = self.client.get(
                     f"/schools/{school_id}/features", headers=self.sub_headers)
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["school_id"], school_id)
+                self.assertEqual(response.status_code, 404)
 
         # Admin of school 1 still refused on school 2 — unchanged.
         cross = self.client.get("/schools/2/features", headers=self.admin1_headers)
@@ -482,6 +494,37 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         # Admin cannot read features of their own school? (they can) — sanity.
         own = self.client.get("/schools/1/features", headers=self.admin1_headers)
         self.assertEqual(own.status_code, 200)
+
+    def test_school_create_accepts_status_without_returning_admin_credentials(self):
+        payload = {
+            "name": "Status Choice Academy",
+            "code": "STATUS01",
+            "school_type": "Co-educational",
+            "category": "Private",
+            "status": "Inactive",
+            "address": "4 Example Road",
+            "city": "Bengaluru",
+            "state": "Karnataka",
+            "country": "India",
+            "pincode": "560004",
+            "first_name": "Asha",
+            "last_name": "Rao",
+            "primary_contact": "9000000014",
+            "primary_email": "status-admin@example.test",
+        }
+        with mock.patch.object(
+            self.schools_router.repo, "send_school_registered_email"
+        ):
+            response = self.client.post(
+                "/schools", headers=self.master_headers, json=payload
+            )
+
+        self.assertEqual(response.status_code, 201)
+        body = response.json()
+        self.assertEqual(body["status"], "Inactive")
+        self.assertEqual(body["code"], "STATUS01")
+        self.assertNotIn("admin_username", body)
+        self.assertNotIn("admin_password", body)
 
     def test_marks_master_scope_requires_explicit_school_for_submaster(self):
         scope = self.marks_router._master_scope
@@ -499,18 +542,20 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         # full-path module), so the call is deterministic in every
         # environment and can never attempt a real SMTP send. The point under
         # test is only which role passes the require_role("master") gate.
+        # Sub-Master can only notify schools they created (school_id=3).
         with mock.patch.object(
             self.notifications_router.repo, "is_email_configured",
             return_value=False,
         ):
             sub = self.client.post(
-                "/notifications/school/1", headers=self.sub_headers,
+                "/notifications/school/3", headers=self.sub_headers,
                 json={"type": "General", "message": "Exam timetable updated."})
             self.assertNotEqual(sub.status_code, 403)
             self.assertEqual(sub.status_code, 400)  # email gate, not authz
 
+            # Admin of school 1 cannot notify school 3 (different school).
             admin = self.client.post(
-                "/notifications/school/1", headers=self.admin1_headers,
+                "/notifications/school/3", headers=self.admin1_headers,
                 json={"type": "General", "message": "Exam timetable updated."})
             self.assertEqual(admin.status_code, 403)
 

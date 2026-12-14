@@ -47,6 +47,53 @@ class NotificationType(str, Enum):
     general = "General"
 
 
+class AnnouncementCategory(str, Enum):
+    general = "general"
+    academic = "academic"
+    events = "events"
+    holidays = "holidays"
+    transport = "transport"
+    administration = "administration"
+
+
+class CommunicationPriority(str, Enum):
+    normal = "normal"
+    important = "important"
+    urgent = "urgent"
+
+
+class PublicationStatus(str, Enum):
+    draft = "draft"
+    published = "published"
+    expired = "expired"
+    archived = "archived"
+
+
+class ParentNotificationCategory(str, Enum):
+    attendance = "attendance"
+    transport = "transport"
+    academics = "academics"
+    leave = "leave"
+    gallery = "gallery"
+    fees = "fees"
+    general = "general"
+    announcement = "announcement"
+
+
+class DeliveryChannel(str, Enum):
+    in_app = "in_app"
+    email = "email"
+    sms = "sms"
+    push = "push"
+
+
+class DeliveryStatus(str, Enum):
+    queued = "queued"
+    sent = "sent"
+    delivered = "delivered"
+    failed = "failed"
+
+
 class TicketStatus(str, Enum):
     open = "Open"
     in_progress = "In progress"

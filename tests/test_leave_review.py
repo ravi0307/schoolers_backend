@@ -280,7 +280,7 @@ class LeaveReviewRepositoryTests(unittest.TestCase):
         self.assertEqual(listed[row.leave_id].reviewed_by, "Meera Nair")
         self.assertEqual(listed[row.leave_id].reviewed_at, out.reviewed_at)
 
-    def test_admin_account_without_linked_person_uses_username(self):
+    def test_admin_account_without_linked_person_is_labelled_by_role(self):
         repo = self._repo()
         self.session.add(
             User(
@@ -300,7 +300,9 @@ class LeaveReviewRepositoryTests(unittest.TestCase):
         finally:
             set_current_actor(None)
 
-        self.assertEqual(out.reviewed_by, "blue.horizon")
+        # The school admin login has no person row; its username is not a
+        # useful approver label, so the drawer shows the role instead.
+        self.assertEqual(out.reviewed_by, "School Admin")
 
     def test_rows_without_an_audit_actor_keep_reviewer_blank(self):
         repo = self._repo()
@@ -361,10 +363,10 @@ class LeaveReviewGuardTests(unittest.TestCase):
         self.assertIn("remark=payload.remark if payload else None", src)
 
     def test_decisions_require_school_scope(self):
-        router_path = ROOT / "services/leave_service/router.py"
+        router_path = ROOT / "services" / "leave_service" / "router.py"
         src = router_path.read_text(encoding="utf-8")
-        # create, admin list, parent/staff own history, approve, reject
-        self.assertEqual(src.count("school_id: int = Depends(require_school_scope)"), 5)
+        # create, admin list, parent/staff own history, upload attachment, approve, reject
+        self.assertEqual(src.count("school_id: int = Depends(require_school_scope)"), 6)
 
 
 def tearDownModule():

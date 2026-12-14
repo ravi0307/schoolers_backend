@@ -167,6 +167,194 @@ def get_class_day(
     }
 
 
+def _teacher_entry_sort_key(entry: dict) -> tuple:
+    """Start time, then period number, then id: stable even for missing times."""
+    start = entry["period_start_time"]
+    period_no = entry["period_no"]
+    return (
+        start is None,
+        start if start is not None else time.min,
+        period_no is None,
+        period_no if period_no is not None else 0,
+        entry["entry_id"],
+    )
+
+
+def _teacher_entry_rows(
+    db: Session, school_id: int, staff_id: int, day_of_week: str | None = None
+) -> list[dict]:
+    """The staff member's slots with display names and resolved period times.
+
+    Each join is on a primary key, so a row cannot be multiplied by a lookup;
+    the entry school and staff filters are applied before any of them. The
+    returned dictionaries are shaped for ``TeacherTimetableEntryRead``.
+    """
+    query = (
+        db.query(TimetableEntry, SchoolClass, Subject, Staff, Period)
+        .outerjoin(SchoolClass, SchoolClass.class_id == TimetableEntry.class_id)
+        .outerjoin(Subject, Subject.subject_id == TimetableEntry.subject_id)
+        .outerjoin(Staff, Staff.staff_id == TimetableEntry.staff_id)
+        .outerjoin(Period, Period.period_id == TimetableEntry.period_id)
+        .filter(
+            TimetableEntry.school_id == school_id,
+            TimetableEntry.staff_id == staff_id,
+        )
+    )
+    if day_of_week is not None:
+        query = query.filter(TimetableEntry.day_of_week == day_of_week)
+
+    rows = []
+    for entry, school_class, subject, staff, period in query.all():
+        start, end = _entry_bounds(entry, period)
+        rows.append(
+            {
+                "entry_id": entry.entry_id,
+                "school_id": entry.school_id,
+                "class_id": entry.class_id,
+                "class_name": school_class.name if school_class is not None else None,
+                "subject_id": entry.subject_id,
+                "subject_name": subject.name if subject is not None else None,
+                # The column is staff_id; the API keeps teacher_id for clients.
+                "teacher_id": entry.staff_id,
+                "teacher_name": staff.name if staff is not None else None,
+                "period_id": entry.period_id,
+                "period_no": period.period_no if period is not None else None,
+                "period_start_time": start,
+                "period_end_time": end,
+                "day_of_week": entry.day_of_week,
+                "date": None,
+                "is_holiday_override": bool(entry.is_holiday_override),
+                "is_active_on_date": True,
+            }
+        )
+    return rows
+
+
+def _teacher_entries_on_date(
+    rows: list[dict], day_date: date, is_holiday: bool
+) -> list[dict]:
+    """Stamp a calendar date on each row and resolve whether it may run.
+
+    A closed day empties the schedule unless an entry is explicitly marked as
+    an extra class, matching the active-entry rule used by ``get_class_day``.
+    """
+    entries = []
+    for row in rows:
+        item = dict(row)
+        item["date"] = day_date
+        item["is_active_on_date"] = not is_holiday or item["is_holiday_override"]
+        entries.append(item)
+    entries.sort(key=_teacher_entry_sort_key)
+    return entries
+
+
+def _events_for_classes(
+    db: Session, school_id: int, day_date: date, class_ids: set[int]
+) -> list[dict]:
+    """School-wide and class-targeted events that apply on ``day_date``."""
+    events = (
+        db.query(AcademicEvent)
+        .filter(
+            AcademicEvent.school_id == school_id,
+            AcademicEvent.is_active.is_(True),
+            AcademicEvent.start_date <= day_date,
+            AcademicEvent.end_date >= day_date,
+        )
+        .order_by(AcademicEvent.start_date, AcademicEvent.title)
+        .all()
+    )
+    result = []
+    for event in events:
+        applicable = event.applicable_class_ids or []
+        if applicable and not (set(applicable) & class_ids):
+            continue
+        result.append(
+            {
+                "event_id": event.event_id,
+                "title": event.title,
+                "event_type": event.event_type,
+                "start_date": event.start_date,
+                "end_date": event.end_date,
+            }
+        )
+    return result
+
+
+def get_teacher_week(
+    db: Session, school_id: int, staff_id: int, week_start: date | None = None
+) -> dict:
+    """The teacher's own recurring slots resolved against one calendar week."""
+    start = monday_of(week_start or date.today())
+    end = start + timedelta(days=6)
+    holidays = holidays_in_range(db, school_id, start, end)
+
+    # Read the template once: entries are weekday rows, not dated rows, so the
+    # same slots are re-stamped for each displayed date below.
+    rows_by_day = {}
+    for row in _teacher_entry_rows(db, school_id, staff_id):
+        rows_by_day.setdefault(row["day_of_week"], []).append(row)
+
+    days = []
+    for abbreviation, day_date in week_dates(start):
+        occasion = holidays.get(day_date)
+        is_holiday = occasion is not None
+        entries = _teacher_entries_on_date(
+            rows_by_day.get(abbreviation, []), day_date, is_holiday
+        )
+        days.append(
+            {
+                "school_id": school_id,
+                "staff_id": staff_id,
+                "day_of_week": abbreviation,
+                "date": day_date,
+                "is_holiday": is_holiday,
+                "is_school_day": not is_holiday,
+                "holiday_name": occasion,
+                # A week column carries no event feed; the day endpoint does.
+                "academic_events": [],
+                "entries": entries,
+            }
+        )
+    return {
+        "school_id": school_id,
+        "staff_id": staff_id,
+        "week_start": start,
+        "week_end": end,
+        "days": days,
+    }
+
+
+def get_teacher_day(
+    db: Session, school_id: int, staff_id: int, day_date: date
+) -> dict:
+    """The teacher's effective schedule for one date, with closures resolved."""
+    abbreviation = DAY_ABBREVIATIONS[day_date.weekday()]
+    occasion = holidays_in_range(db, school_id, day_date, day_date).get(day_date)
+    is_holiday = occasion is not None
+    rows = _teacher_entry_rows(db, school_id, staff_id, abbreviation)
+    entries = [
+        entry
+        for entry in _teacher_entries_on_date(rows, day_date, is_holiday)
+        if entry["is_active_on_date"]
+    ]
+    # Academic events are independent of whether a holiday suppresses the
+    # regular lessons. Scope them to every class the teacher is assigned to
+    # on this weekday, not only to classes with an active entry on this date.
+    class_ids = {row["class_id"] for row in rows}
+
+    return {
+        "school_id": school_id,
+        "staff_id": staff_id,
+        "date": day_date,
+        "day_of_week": abbreviation,
+        "is_holiday": is_holiday,
+        "is_school_day": not is_holiday,
+        "holiday_name": occasion,
+        "academic_events": _events_for_classes(db, school_id, day_date, class_ids),
+        "entries": entries,
+    }
+
+
 def get_entry(db: Session, entry_id: int, school_id: int | None = None) -> TimetableEntry | None:
     query = db.query(TimetableEntry).filter(TimetableEntry.entry_id == entry_id)
     if school_id is not None:

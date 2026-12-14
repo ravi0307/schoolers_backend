@@ -44,6 +44,44 @@ def _school(school_id, name):
 
 
 class ExamFixtureSeedTests(unittest.TestCase):
+    def test_scale_defaults_only_for_new_seed_scale(self):
+        with self.Session() as db:
+            school = db.get(School, 1)
+            scale = exams_mod._ensure_scale(db, school, exams_mod.Summary())
+            self.assertEqual(scale.description, "Letter grades A (80–100) and B (60–79)")
+            levels = db.query(GradeLevel).filter_by(scale_id=scale.scale_id).order_by(GradeLevel.rank).all()
+            self.assertEqual([(l.grade_point, l.remark) for l in levels],
+                             [(10, "Outstanding"), (8, "Very Good")])
+            scale.description = "Custom"
+            levels[0].grade_point, levels[0].remark = 0, "Custom"
+            levels[1].grade_point, levels[1].remark = None, ""
+            db.flush()
+            exams_mod._ensure_scale(db, school, exams_mod.Summary())
+            self.assertEqual(scale.description, "Custom")
+            self.assertEqual([(l.grade_point, l.remark) for l in levels],
+                             [(0, "Custom"), (None, "")])
+
+    def test_existing_school_scales_are_not_given_seed_defaults(self):
+        with self.Session() as db:
+            school = db.get(School, 1)
+            existing = GradeScale(school_id=1, name="Alpha", version=1)
+            later = GradeScale(school_id=1, name="Alpha", version=2)
+            other = GradeScale(school_id=2, name="Alpha", version=1)
+            cgpa = GradeScale(school_id=1, name="CGPA", version=1)
+            db.add_all([existing, later, other, cgpa])
+            db.flush()
+            # Even an exact fixture layout does not establish provenance.
+            for scale in (existing, later, other):
+                for label, rank, lo, hi in exams_mod.SCALE_LEVELS:
+                    db.add(GradeLevel(scale_id=scale.scale_id, label=label,
+                                      rank=rank, min_score=lo, max_score=hi))
+            db.flush()
+            for _ in range(2):
+                exams_mod._ensure_scale(db, school, exams_mod.Summary())
+                self.assertTrue(all(scale.description is None for scale in (existing, later, other, cgpa)))
+                self.assertTrue(all(level.grade_point is None and level.remark is None
+                                    for level in db.query(GradeLevel).all()))
+
     @classmethod
     def setUpClass(cls):
         cls.engine = create_engine("sqlite://")

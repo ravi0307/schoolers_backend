@@ -35,6 +35,14 @@ services:
     <<: *host_database
   barter_service:
     <<: *host_database
+    volumes:
+      # Keep barter media out of the unscoped schools/website uploads root.
+      - /Users/ravi/Desktop/schoolers/barter-media:/srv/barter-media
+    environment:
+      DATABASE_URL: "postgresql://ravi:ravi@host.docker.internal:5432/schoolersdb?options=-csearch_path%3Dschoolers"
+      UPLOAD_LOCAL_PATH: /srv/barter-media
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
   activities_service:
     <<: *host_database
   website_service:
