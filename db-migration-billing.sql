@@ -1,0 +1,164 @@
+-- Billing and immutable invoice snapshots. Apply after deploying the
+-- billing-service code; existing school data is preserved.
+ALTER TABLE IF EXISTS schoolers.schools
+    ADD COLUMN IF NOT EXISTS gstin VARCHAR(15),
+    ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='schools_created_by_user_id_fkey'
+      AND conrelid='schoolers.schools'::regclass) THEN
+    ALTER TABLE schoolers.schools ADD CONSTRAINT schools_created_by_user_id_fkey
+      FOREIGN KEY (created_by_user_id) REFERENCES schoolers.users(user_id) ON DELETE SET NULL;
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
+  ON schoolers.schools(created_by_user_id);
+
+CREATE TABLE IF NOT EXISTS schoolers.school_billing_configs (
+    config_id SERIAL PRIMARY KEY,
+    school_id INTEGER NOT NULL UNIQUE REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    billing_cycle VARCHAR(12) NOT NULL DEFAULT 'monthly'
+        CHECK (billing_cycle IN ('monthly','quarterly','yearly')),
+    billing_months INTEGER NOT NULL DEFAULT 1
+        CHECK (billing_months IN (1,3,12)),
+    per_student_monthly_rate NUMERIC(12,2) NOT NULL DEFAULT 10
+        CHECK (per_student_monthly_rate >= 10),
+    minimum_monthly_charge NUMERIC(12,2) NOT NULL DEFAULT 1000
+        CHECK (minimum_monthly_charge >= 1000),
+    gst_rate NUMERIC(6,3) CHECK (gst_rate IS NULL OR gst_rate >= 0),
+    is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    effective_from DATE NOT NULL DEFAULT CURRENT_DATE,
+    created_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    updated_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    updated_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT school_billing_cycle_duration_check CHECK (
+      (billing_cycle='monthly' AND billing_months=1) OR
+      (billing_cycle='quarterly' AND billing_months=3) OR
+      (billing_cycle='yearly' AND billing_months=12)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS schoolers.billing_supplier_config (
+    config_id INTEGER PRIMARY KEY DEFAULT 1 CHECK (config_id=1),
+    supplier_name VARCHAR(180) NOT NULL,
+    supplier_address VARCHAR(500) NOT NULL,
+    supplier_state VARCHAR(80) NOT NULL,
+    supplier_state_code VARCHAR(2),
+    supplier_gstin VARCHAR(15),
+    default_gst_rate NUMERIC(6,3) NOT NULL DEFAULT 18 CHECK (default_gst_rate >= 0),
+    updated_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    updated_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS schoolers.billing_invoice_sequences (
+    financial_year VARCHAR(7) PRIMARY KEY,
+    last_number INTEGER NOT NULL CHECK (last_number > 0),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS schoolers.billing_invoices (
+    invoice_id SERIAL PRIMARY KEY,
+    invoice_number VARCHAR(40) NOT NULL UNIQUE,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE RESTRICT,
+    invoice_date DATE NOT NULL,
+    due_date DATE NOT NULL,
+    period_start DATE NOT NULL,
+    period_end DATE NOT NULL,
+    billing_cycle VARCHAR(12) NOT NULL CHECK (billing_cycle IN ('monthly','quarterly','yearly')),
+    billing_months INTEGER NOT NULL CHECK (billing_months IN (1,3,12)),
+    student_count_snapshot INTEGER NOT NULL CHECK (student_count_snapshot >= 0),
+    per_student_rate_snapshot NUMERIC(12,2) NOT NULL,
+    student_charge_snapshot NUMERIC(12,2) NOT NULL,
+    minimum_monthly_charge_snapshot NUMERIC(12,2) NOT NULL,
+    monthly_charge_snapshot NUMERIC(12,2) NOT NULL,
+    taxable_amount NUMERIC(14,2) NOT NULL,
+    gst_rate_snapshot NUMERIC(6,3) NOT NULL,
+    gst_type VARCHAR(8) NOT NULL CHECK (gst_type IN ('intra','inter')),
+    cgst_rate NUMERIC(6,3) NOT NULL DEFAULT 0,
+    cgst_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+    sgst_rate NUMERIC(6,3) NOT NULL DEFAULT 0,
+    sgst_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+    igst_rate NUMERIC(6,3) NOT NULL DEFAULT 0,
+    igst_amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+    total_gst NUMERIC(14,2) NOT NULL,
+    total_amount NUMERIC(14,2) NOT NULL,
+    school_snapshot JSON NOT NULL,
+    supplier_snapshot JSON NOT NULL,
+    created_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT billing_invoice_period_check CHECK (period_end >= period_start),
+    CONSTRAINT billing_invoice_total_check CHECK (total_amount = taxable_amount + total_gst),
+    CONSTRAINT billing_invoice_exact_period_unique UNIQUE (school_id, period_start, period_end)
+);
+
+CREATE INDEX IF NOT EXISTS idx_billing_invoice_school_due
+    ON schoolers.billing_invoices(school_id, due_date);
+CREATE INDEX IF NOT EXISTS idx_billing_invoice_period
+    ON schoolers.billing_invoices(period_start, period_end);
+
+CREATE TABLE IF NOT EXISTS schoolers.billing_payments (
+    payment_id SERIAL PRIMARY KEY,
+    invoice_id INTEGER NOT NULL REFERENCES schoolers.billing_invoices(invoice_id) ON DELETE RESTRICT,
+    amount NUMERIC(14,2) NOT NULL CHECK (amount > 0),
+    payment_date DATE NOT NULL,
+    payment_reference VARCHAR(120),
+    remarks VARCHAR(500),
+    recorded_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_billing_payment_invoice
+    ON schoolers.billing_payments(invoice_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_billing_payment_fingerprint
+    ON schoolers.billing_payments(invoice_id, payment_date, amount, COALESCE(payment_reference, ''));
+
+CREATE TABLE IF NOT EXISTS schoolers.billing_audit_logs (
+    audit_id SERIAL PRIMARY KEY,
+    school_id INTEGER REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    invoice_id INTEGER REFERENCES schoolers.billing_invoices(invoice_id) ON DELETE SET NULL,
+    action VARCHAR(40) NOT NULL,
+    old_value JSON,
+    new_value JSON,
+    performed_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    performed_role VARCHAR(20) NOT NULL,
+    performed_at TIMESTAMP NOT NULL DEFAULT now(),
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_billing_audit_school_time
+    ON schoolers.billing_audit_logs(school_id, performed_at);
+
+-- A locked school row serializes invoice creation for one school in the API.
+-- This exclusion constraint also prevents overlapping periods if another
+-- writer bypasses the service. It includes both endpoints deliberately.
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+DO $$ BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname='billing_invoice_period_no_overlap'
+      AND conrelid='schoolers.billing_invoices'::regclass
+  ) THEN
+    ALTER TABLE schoolers.billing_invoices
+      ADD CONSTRAINT billing_invoice_period_no_overlap
+      EXCLUDE USING gist (school_id WITH =, daterange(period_start, period_end, '[]') WITH &&);
+  END IF;
+END $$;
+
+-- Issued invoice rows are historical snapshots and cannot be rewritten.
+CREATE OR REPLACE FUNCTION schoolers.reject_billing_invoice_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'Issued billing invoices are immutable';
+END;
+$$;
+DROP TRIGGER IF EXISTS billing_invoice_immutable ON schoolers.billing_invoices;
+CREATE TRIGGER billing_invoice_immutable
+BEFORE UPDATE OR DELETE ON schoolers.billing_invoices
+FOR EACH ROW EXECUTE FUNCTION schoolers.reject_billing_invoice_mutation();

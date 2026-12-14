@@ -1,0 +1,113 @@
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import HTMLResponse, Response
+from sqlalchemy.orm import Session
+
+from common.database import get_db
+from common.dependencies import CurrentUser, require_role
+from repository import (
+    add_payment, config_for, dashboard, generate_invoice, get_invoice, invoice_pdf,
+    invoice_print_html, list_invoices, list_schools, payment_history, preview,
+    save_config, save_supplier, supplier_data,
+)
+from schemas import BillingConfigWrite, InvoiceCreate, InvoiceQuery, PaymentCreate, PreviewRequest, SupplierConfigWrite
+
+router = APIRouter(prefix="/billing", tags=["billing"])
+PRIVILEGED = Depends(require_role("master"))
+
+
+@router.get("/dashboard")
+def get_dashboard(db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return dashboard(db, current_user)
+
+
+@router.get("/schools")
+def get_schools(db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return list_schools(db, current_user)
+
+
+@router.get("/schools/{school_id}/config")
+def get_config(school_id: int, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return config_for(db, current_user, school_id)
+
+
+@router.put("/schools/{school_id}/config")
+def put_config(school_id: int, payload: BillingConfigWrite, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return save_config(db, current_user, school_id, payload)
+
+
+@router.post("/schools/{school_id}/preview")
+def post_preview(school_id: int, period: PreviewRequest, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return preview(db, current_user, school_id, period.period_start, period.model_dump(exclude={"period_start"}, exclude_none=True))
+
+
+@router.get("/supplier")
+def get_supplier(db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return supplier_data(db)
+
+
+@router.put("/supplier")
+def put_supplier(payload: SupplierConfigWrite, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return save_supplier(db, current_user, payload)
+
+
+@router.get("/invoices")
+def get_invoices(
+    school_id: int | None = None,
+    cycle: str | None = None,
+    status: str | None = None,
+    invoice_from: str | None = None,
+    invoice_to: str | None = None,
+    period_from: str | None = None,
+    period_to: str | None = None,
+    due_from: str | None = None,
+    due_to: str | None = None,
+    overdue: bool = False,
+    search: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED,
+):
+    query = InvoiceQuery(school_id=school_id, cycle=cycle, status=status,
+        invoice_from=invoice_from, invoice_to=invoice_to,
+        period_from=period_from, period_to=period_to,
+        due_from=due_from, due_to=due_to, overdue=overdue,
+        search=search, page=page, page_size=page_size)
+    return list_invoices(db, current_user, query)
+
+
+@router.post("/invoices", status_code=201)
+def post_invoice(payload: InvoiceCreate, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return generate_invoice(db, current_user, payload)
+
+
+@router.get("/invoices/{invoice_id}")
+def get_invoice_detail(invoice_id: int, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    from repository import invoice_read
+    invoice = get_invoice(db, current_user, invoice_id)
+    return invoice_read(db, current_user, invoice)
+
+
+@router.get("/invoices/{invoice_id}/pdf")
+def get_invoice_pdf(invoice_id: int, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    invoice = get_invoice(db, current_user, invoice_id)
+    content = invoice_pdf(db, current_user, invoice)
+    return Response(content, media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="{invoice.invoice_number.replace("/", "-")}.pdf"',
+        "Cache-Control": "private, no-store",
+    })
+
+
+@router.get("/invoices/{invoice_id}/print", response_class=HTMLResponse)
+def get_invoice_print(invoice_id: int, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    invoice = get_invoice(db, current_user, invoice_id)
+    return HTMLResponse(invoice_print_html(db, current_user, invoice), headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/invoices/{invoice_id}/payments")
+def get_payments(invoice_id: int, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return payment_history(db, current_user, invoice_id)
+
+
+@router.post("/invoices/{invoice_id}/payments", status_code=201)
+def post_payment(invoice_id: int, payload: PaymentCreate, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+    return add_payment(db, current_user, invoice_id, payload)

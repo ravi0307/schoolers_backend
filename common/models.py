@@ -69,10 +69,12 @@ class School(AuditColumnsMixin, Base):
 
     school_id = Column(Integer, primary_key=True)
     name = Column(String(150), nullable=False)
+    created_by_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     address = Column(String(200), nullable=False)
     pincode = Column(String(12), nullable=False)
     city = Column(String(80), nullable=False)
     state = Column(String(80), nullable=False)
+    gstin = Column(String(15))
     country = Column(String(80), nullable=False, default="India")
     primary_contact = Column(String(30), nullable=False)
     alternative_contact = Column(String(30))
@@ -1431,3 +1433,138 @@ class EmailDelivery(AuditColumnsMixin, Base):
 # Register the audit stamper so every process importing the models configures
 # the modified_by/modified_at listener before the first flush.
 import common.audit  # noqa: E402,F401
+
+
+# ============================================================================
+# BILLING — platform invoices and immutable snapshots
+# ============================================================================
+
+class SchoolBillingConfig(AuditColumnsMixin, Base):
+    __tablename__ = "school_billing_configs"
+
+    config_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False, unique=True)
+    billing_cycle = Column(String(12), nullable=False, default="monthly", server_default="monthly")
+    billing_months = Column(Integer, nullable=False, default=1, server_default="1")
+    per_student_monthly_rate = Column(Numeric(12, 2), nullable=False, default=10, server_default="10")
+    minimum_monthly_charge = Column(Numeric(12, 2), nullable=False, default=1000, server_default="1000")
+    gst_rate = Column(Numeric(6, 3))
+    is_enabled = Column(Boolean, nullable=False, default=True, server_default="true")
+    effective_from = Column(Date, nullable=False, server_default=func.current_date())
+    created_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    updated_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint("billing_cycle IN ('monthly', 'quarterly', 'yearly')", name="school_billing_cycle_check"),
+        CheckConstraint("billing_months IN (1, 3, 12)", name="school_billing_months_check"),
+        CheckConstraint("(billing_cycle = 'monthly' AND billing_months = 1) OR (billing_cycle = 'quarterly' AND billing_months = 3) OR (billing_cycle = 'yearly' AND billing_months = 12)", name="school_billing_cycle_duration_check"),
+        CheckConstraint("per_student_monthly_rate >= 10", name="school_billing_rate_min_check"),
+        CheckConstraint("minimum_monthly_charge >= 1000", name="school_billing_min_charge_check"),
+        CheckConstraint("gst_rate IS NULL OR gst_rate >= 0", name="school_billing_gst_nonnegative_check"),
+    )
+
+
+class BillingSupplierConfig(AuditColumnsMixin, Base):
+    __tablename__ = "billing_supplier_config"
+
+    config_id = Column(Integer, primary_key=True, default=1)
+    supplier_name = Column(String(180), nullable=False)
+    supplier_address = Column(String(500), nullable=False)
+    supplier_state = Column(String(80), nullable=False)
+    supplier_state_code = Column(String(2))
+    supplier_gstin = Column(String(15))
+    default_gst_rate = Column(Numeric(6, 3), nullable=False, default=18, server_default="18")
+    updated_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        CheckConstraint("config_id = 1", name="billing_supplier_singleton_check"),
+        CheckConstraint("default_gst_rate >= 0", name="billing_supplier_gst_nonnegative_check"),
+    )
+
+
+class BillingInvoice(AuditColumnsMixin, Base):
+    __tablename__ = "billing_invoices"
+
+    invoice_id = Column(Integer, primary_key=True)
+    invoice_number = Column(String(40), nullable=False, unique=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="RESTRICT"), nullable=False)
+    invoice_date = Column(Date, nullable=False)
+    due_date = Column(Date, nullable=False)
+    period_start = Column(Date, nullable=False)
+    period_end = Column(Date, nullable=False)
+    billing_cycle = Column(String(12), nullable=False)
+    billing_months = Column(Integer, nullable=False)
+    student_count_snapshot = Column(Integer, nullable=False)
+    per_student_rate_snapshot = Column(Numeric(12, 2), nullable=False)
+    student_charge_snapshot = Column(Numeric(12, 2), nullable=False)
+    minimum_monthly_charge_snapshot = Column(Numeric(12, 2), nullable=False)
+    monthly_charge_snapshot = Column(Numeric(12, 2), nullable=False)
+    taxable_amount = Column(Numeric(14, 2), nullable=False)
+    gst_rate_snapshot = Column(Numeric(6, 3), nullable=False)
+    gst_type = Column(String(8), nullable=False)
+    cgst_rate = Column(Numeric(6, 3), nullable=False, default=0, server_default="0")
+    cgst_amount = Column(Numeric(14, 2), nullable=False, default=0, server_default="0")
+    sgst_rate = Column(Numeric(6, 3), nullable=False, default=0, server_default="0")
+    sgst_amount = Column(Numeric(14, 2), nullable=False, default=0, server_default="0")
+    igst_rate = Column(Numeric(6, 3), nullable=False, default=0, server_default="0")
+    igst_amount = Column(Numeric(14, 2), nullable=False, default=0, server_default="0")
+    total_gst = Column(Numeric(14, 2), nullable=False)
+    total_amount = Column(Numeric(14, 2), nullable=False)
+    school_snapshot = Column(JSON, nullable=False)
+    supplier_snapshot = Column(JSON, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("school_id", "period_start", "period_end", name="billing_invoice_school_period_unique"),
+        CheckConstraint("period_end >= period_start", name="billing_invoice_period_check"),
+        CheckConstraint("student_count_snapshot >= 0", name="billing_invoice_student_count_check"),
+        CheckConstraint("total_amount = taxable_amount + total_gst", name="billing_invoice_total_check"),
+        Index("idx_billing_invoice_school_due", "school_id", "due_date"),
+        Index("idx_billing_invoice_period", "period_start", "period_end"),
+    )
+
+
+class BillingPayment(AuditColumnsMixin, Base):
+    __tablename__ = "billing_payments"
+
+    payment_id = Column(Integer, primary_key=True)
+    invoice_id = Column(Integer, ForeignKey("billing_invoices.invoice_id", ondelete="RESTRICT"), nullable=False)
+    amount = Column(Numeric(14, 2), nullable=False)
+    payment_date = Column(Date, nullable=False)
+    payment_reference = Column(String(120))
+    remarks = Column(String(500))
+    recorded_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="billing_payment_amount_positive_check"),
+        Index("idx_billing_payment_invoice", "invoice_id"),
+        Index("uq_billing_payment_fingerprint", "invoice_id", "payment_date", "amount", func.coalesce(payment_reference, ""), unique=True),
+    )
+
+
+class BillingInvoiceSequence(AuditColumnsMixin, Base):
+    __tablename__ = "billing_invoice_sequences"
+
+    financial_year = Column(String(7), primary_key=True)
+    last_number = Column(Integer, nullable=False, default=0, server_default="0")
+
+
+class BillingAuditLog(AuditColumnsMixin, Base):
+    __tablename__ = "billing_audit_logs"
+
+    audit_id = Column(Integer, primary_key=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"))
+    invoice_id = Column(Integer, ForeignKey("billing_invoices.invoice_id", ondelete="SET NULL"))
+    action = Column(String(40), nullable=False)
+    old_value = Column(JSON)
+    new_value = Column(JSON)
+    performed_by = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    performed_role = Column(String(20), nullable=False)
+    performed_at = Column(DateTime, nullable=False, server_default=func.now())
+
+    __table_args__ = (Index("idx_billing_audit_school_time", "school_id", "performed_at"),)

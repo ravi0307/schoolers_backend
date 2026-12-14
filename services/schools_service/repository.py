@@ -85,8 +85,8 @@ def get_school(db: Session, school_id: int) -> School | None:
     return db.query(School).filter(School.school_id == school_id, School.is_active.is_(True)).first()
 
 
-def create_school(db: Session, data: dict) -> School:
-    school = School(**data)
+def create_school(db: Session, data: dict, created_by_user_id: int | None = None) -> School:
+    school = School(**data, created_by_user_id=created_by_user_id)
     db.add(school)
     db.commit()
     db.refresh(school)

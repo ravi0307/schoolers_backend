@@ -171,7 +171,10 @@ def create_school(
     db: Session = Depends(get_db),
     current_user: CurrentUser = Depends(require_role("master")),
 ):
-    return repo.create_school(db, payload.model_dump())
+    return repo.create_school(
+        db, payload.model_dump(),
+        created_by_user_id=current_user.user_id if current_user.role == "submaster" else None,
+    )
 
 
 @router.get("/{school_id}", response_model=SchoolRead)

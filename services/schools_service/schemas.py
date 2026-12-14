@@ -9,6 +9,7 @@ class SchoolBase(BaseModel):
     pincode: str
     city: str
     state: str
+    gstin: str | None = None
     country: str = "India"
     primary_contact: str
     alternative_contact: str | None = Field(
@@ -35,6 +36,7 @@ class SchoolUpdate(BaseModel):
     pincode: str | None = None
     city: str | None = None
     state: str | None = None
+    gstin: str | None = None
     country: str | None = None
     primary_contact: str | None = None
     alternative_contact: str | None = Field(
