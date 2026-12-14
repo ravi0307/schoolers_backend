@@ -58,6 +58,10 @@ ROUTE_MAP = {
     # Singular /api/v1/teacher/* routes are JWT-scoped self-service endpoints
     # (e.g. teacher/me/students) owned by the people service.
     "teacher": "people",
+    # Class-teacher responsibilities and per-teacher permission grants are
+    # people-service modules whose segments don't match their module name.
+    "teacher-responsibilities": "people",
+    "teacher-permissions": "people",
     "staff": "people",
     "parents": "people",
     "students": "people",

@@ -16,6 +16,7 @@ class TeacherCreate(BaseModel):
     present_address: str | None = None
     permanent_address: str | None = None
     date_of_birth: date | None = None
+    date_of_joining: date | None = None
     emergency_number: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -38,6 +39,7 @@ class TeacherUpdate(BaseModel):
     present_address: str | None = None
     permanent_address: str | None = None
     date_of_birth: date | None = None
+    date_of_joining: date | None = None
     emergency_number: str | None = Field(
         default=None,
         validation_alias=AliasChoices(
@@ -68,6 +70,7 @@ class TeacherRead(BaseModel):
     present_address: str | None
     permanent_address: str | None
     date_of_birth: date | None
+    date_of_joining: date | None
     emergency_number: str | None
     gender: str | None
     is_active: bool
@@ -93,6 +96,8 @@ class StaffCreate(BaseModel):
         validation_alias=AliasChoices("email", "email_id"),
     )
     date_of_birth: date
+    # Employment start date; optional on create so imports can omit it.
+    date_of_joining: date | None = None
     marital_status: str = Field(min_length=1)
     gender: str = Field(min_length=1)
     present_address: str
@@ -131,6 +136,7 @@ class StaffUpdate(BaseModel):
         validation_alias=AliasChoices("email", "email_id"),
     )
     date_of_birth: date | None = None
+    date_of_joining: date | None = None
     marital_status: str | None = Field(default=None, min_length=1)
     gender: str | None = Field(default=None, min_length=1)
     present_address: str | None = None
@@ -165,6 +171,7 @@ class StaffRead(BaseModel):
     phone: str | None
     email: str | None
     date_of_birth: date | None
+    date_of_joining: date | None
     marital_status: str | None
     gender: str | None
     present_address: str | None

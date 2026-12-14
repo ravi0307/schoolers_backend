@@ -1,3 +1,4 @@
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -91,6 +92,35 @@ class GatewayRouteMapTests(unittest.TestCase):
 
     def test_singular_teacher_segment_routes_to_people(self):
         self.assertEqual(ROUTE_MAP.get("teacher"), "people")
+
+    def test_every_people_service_segment_routes_to_people(self):
+        """Every top-level path the people router serves must be mapped.
+
+        The gateway resolves the first path segment through ROUTE_MAP and
+        404s before the request reaches the service, so a people-service
+        module with its own top-level name (teacher-responsibilities,
+        teacher-permissions) needs an explicit entry. Parsing the router
+        source keeps this assertion honest as new modules are added.
+        """
+        source = (
+            ROOT / "services" / "people_service" / "router.py"
+        ).read_text(encoding="utf-8")
+        segments = {
+            match.group(1)
+            for match in re.finditer(
+                r'@router\.(?:get|post|patch|put|delete)\(\s*"/([a-z0-9-]+)',
+                source,
+            )
+        }
+        self.assertGreaterEqual(len(segments), 5)
+        self.assertIn("teacher-responsibilities", segments)
+        for segment in sorted(segments):
+            with self.subTest(segment=segment):
+                self.assertEqual(
+                    ROUTE_MAP.get(segment),
+                    "people",
+                    f"/api/v1/{segment}/* would 404 at the gateway",
+                )
 
     def test_resources_routes_are_mounted_below_media_service_prefix(self):
         self.assertEqual(upstream_path("resources", "resources"), "media/resources")
