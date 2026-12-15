@@ -194,8 +194,34 @@ def save_config(db: Session, actor, school_id: int, payload: BillingConfigWrite)
               .filter_by(school_id=school_id, effective_from=effective_from)
               .with_for_update().first())
     if config is None:
-        config = SchoolBillingConfig(school_id=school_id, effective_from=effective_from,
-                                     gst_rate=None, is_enabled=True, created_by=actor.user_id)
+        # Initialize from the preceding effective configuration (period-pure),
+        # so omitted settings carry forward. If no preceding config exists,
+        # fall back to defaults.
+        prior = config_version_for(db, school_id, effective_from - timedelta(days=1))
+        if prior:
+            config = SchoolBillingConfig(
+                school_id=school_id,
+                effective_from=effective_from,
+                billing_cycle=prior.billing_cycle,
+                billing_months=prior.billing_months,
+                per_student_monthly_rate=prior.per_student_monthly_rate,
+                minimum_monthly_charge=MINIMUM_MONTHLY,
+                gst_rate=prior.gst_rate,
+                is_enabled=prior.is_enabled,
+                created_by=actor.user_id,
+            )
+        else:
+            config = SchoolBillingConfig(
+                school_id=school_id,
+                effective_from=effective_from,
+                billing_cycle="monthly",
+                billing_months=1,
+                per_student_monthly_rate=DEFAULT_RATE,
+                minimum_monthly_charge=MINIMUM_MONTHLY,
+                gst_rate=None,
+                is_enabled=True,
+                created_by=actor.user_id,
+            )
         db.add(config)
     # Only assign what the request actually carried: an omitted gst_rate must not
     # clear an existing override, and an omitted is_enabled must not re-enable
@@ -584,7 +610,11 @@ def add_payment(db: Session, actor, invoice_id: int, payload: PaymentCreate) -> 
     amount = money(payload.amount)
     if amount > remaining:
         raise AppError("Payment cannot exceed the outstanding balance")
+    # Normalize whitespace-only references to None before duplicate detection
+    # and insertion, so "   " behaves like an omitted reference.
     reference = payload.payment_reference.strip() if payload.payment_reference else None
+    if reference == "":
+        reference = None
     # A reference identifies a submission, so only a referenced payment can be a
     # retry. Two separate cash payments of the same amount on the same day are
     # legitimate and must both be recorded.

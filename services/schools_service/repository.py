@@ -423,6 +423,12 @@ def update_school(
         .populate_existing()
         .one()
     )
+    # Re-check ownership under the row lock: a Sub-Master must still be the
+    # current owner at the moment the lock is held. If a Master transferred
+    # ownership between the initial read and this lock, the write fails.
+    if actor_user_id is not None and actor_role == SUBMASTER_ROLE:
+        if school.created_by_user_id != actor_user_id:
+            raise NotFoundError(f"School {school.school_id} not found")
     data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
@@ -536,6 +542,18 @@ def delete_school(
     actor_user_id: int | None = None,
     actor_role: str | None = None,
 ) -> None:
+    # Acquire the row lock and re-check ownership (Sub-Master must still own
+    # the school at lock time) before proceeding with the cascade.
+    school = (
+        db.query(School)
+        .filter(School.school_id == school.school_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    if actor_user_id is not None and actor_role == SUBMASTER_ROLE:
+        if school.created_by_user_id != actor_user_id:
+            raise NotFoundError(f"School {school.school_id} not found")
     # Removing a school must take its whole people tree offline: staff (and the
     # teacher/pilot/login records synced from them), students, teachers and
     # parents, plus every login account that belongs to the school (admin,

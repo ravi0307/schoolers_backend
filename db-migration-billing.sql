@@ -191,11 +191,14 @@ END $$;
 -- The only permitted UPDATE is one that clears the actor columns, which is how
 -- the users FK ON DELETE SET NULL actions detach a deleted user; without this a
 -- user who ever generated an invoice could not be deleted at all.
+-- Each actor column (created_by, modified_by) may independently remain unchanged
+-- or become NULL; PostgreSQL applies ON DELETE SET NULL actions separately.
 CREATE OR REPLACE FUNCTION schoolers.reject_billing_invoice_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'UPDATE'
-     AND NEW.created_by IS NULL AND NEW.modified_by IS NULL
+     AND (NEW.created_by IS NULL OR NEW.created_by = OLD.created_by)
+     AND (NEW.modified_by IS NULL OR NEW.modified_by = OLD.modified_by)
      AND (to_jsonb(NEW) - 'created_by' - 'modified_by' - 'modified_at')
        = (to_jsonb(OLD) - 'created_by' - 'modified_by' - 'modified_at') THEN
     RETURN NEW;
