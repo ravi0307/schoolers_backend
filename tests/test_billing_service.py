@@ -1,7 +1,7 @@
 import importlib.util
 import sys
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -13,12 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+import common.email as billing_helpers
 from common.dependencies import CurrentUser, get_current_user
 from common.exceptions import AppError, ConflictError, NotFoundError
 from common.database import get_db
 from common.exception_handlers import register_exception_handlers
 from common.models import (
-    Base, BillingAuditLog, BillingInvoice, BillingInvoiceSequence, BillingPayment,
+    Base, BillingAuditLog, BillingInvoice, BillingInvoiceSequence, BillingPayment, EmailDelivery,
     BillingSupplierConfig, School, SchoolBillingConfig, Student, User,
 )
 
@@ -62,7 +63,8 @@ finally:
 
 
 TABLES = ["users", "schools", "students", "school_billing_configs", "billing_supplier_config",
-          "billing_invoice_sequences", "billing_invoices", "billing_payments", "billing_audit_logs"]
+          "billing_invoice_sequences", "billing_invoices", "billing_payments", "billing_audit_logs",
+          "email_deliveries"]
 
 
 class BillingServiceTests(unittest.TestCase):
@@ -77,11 +79,6 @@ class BillingServiceTests(unittest.TestCase):
 
     def setUp(self):
         self.db = self.Session()
-        self.invoice_email_dispatch = patch.object(
-            billing, "send_billing_invoice_email", return_value=True
-        )
-        self.mock_invoice_email = self.invoice_email_dispatch.start()
-        self.addCleanup(self.invoice_email_dispatch.stop)
         for name in reversed(TABLES):
             self.db.execute(Base.metadata.tables[name].delete())
         self.db.commit()
@@ -260,29 +257,87 @@ class BillingServiceTests(unittest.TestCase):
 
     def test_invoice_generation_dispatches_email_to_school_primary_contact(self):
         period = billing.today().replace(day=1)
-        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
-            school_id=1, period_start=period, due_date=period + timedelta(days=20)))
+        with patch("common.email.send_email") as send_email:
+            invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+                school_id=1, period_start=period, due_date=period + timedelta(days=20)))
 
-        self.mock_invoice_email.assert_called_once()
-        email = self.mock_invoice_email.call_args.kwargs
-        self.assertEqual(email["invoice_id"], invoice["invoice_id"])
-        self.assertEqual(email["invoice_number"], invoice["invoice_number"])
-        self.assertEqual(email["school_name"], "Blue Horizon")
-        self.assertEqual(email["recipients"], ["school@example.test"])
-        self.assertEqual(email["total_amount"], invoice["total_amount"])
-        self.assertEqual(email["db"], self.db)
+        send_email.assert_not_called()
+        delivery = self.db.query(EmailDelivery).filter_by(
+            idempotency_key=f"billing-invoice:{invoice['invoice_id']}"
+        ).one()
+        self.assertEqual(delivery.state, "Pending")
+        self.assertEqual(delivery.recipients, "school@example.test")
+        self.assertIn(invoice["invoice_number"], delivery.body_text)
+        self.assertIn(str(invoice["total_amount"]), delivery.body_text)
+        self.assertIn("contact your Schoolers billing administrator", delivery.body_text)
 
-    def test_invoice_remains_created_when_email_dispatch_fails(self):
-        self.mock_invoice_email.side_effect = RuntimeError("SMTP unavailable")
+    def test_failed_worker_delivery_keeps_invoice_and_retryable_outbox_row(self):
         period = billing.today().replace(day=1)
-
         invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
             school_id=1, period_start=period, due_date=period + timedelta(days=20)))
 
-        self.assertIsNotNone(
-            self.db.query(BillingInvoice).filter_by(invoice_id=invoice["invoice_id"]).one_or_none()
-        )
-        self.mock_invoice_email.assert_called_once()
+        with patch("common.email.send_email", side_effect=RuntimeError("SMTP unavailable")):
+            self.assertTrue(billing_helpers.deliver_one_billing_email(self.db))
+
+        self.assertIsNotNone(self.db.query(BillingInvoice).filter_by(
+            invoice_id=invoice["invoice_id"]).one_or_none())
+        delivery = self.db.query(EmailDelivery).filter_by(
+            idempotency_key=f"billing-invoice:{invoice['invoice_id']}"
+        ).one()
+        self.assertEqual(delivery.state, "Failed")
+        self.assertEqual(delivery.attempts, 1)
+
+        # The independent sender can recover the same failed row after its
+        # retry delay without generating a second invoice or queue entry.
+        delivery.updated_at = datetime(2026, 12, 15, 8, 0, 0)
+        self.db.commit()
+        with patch("common.email.send_email") as recovered_send:
+            self.assertTrue(billing_helpers.deliver_one_billing_email(
+                self.db, now=datetime(2026, 12, 15, 12, 0, 0)))
+        recovered_send.assert_called_once()
+        self.assertEqual(delivery.state, "Sent")
+        self.assertEqual(self.db.query(EmailDelivery).count(), 1)
+
+    def test_invoice_email_claim_is_exclusive_across_worker_sessions(self):
+        period = billing.today().replace(day=1)
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=period, due_date=period + timedelta(days=20)))
+        delivery_key = f"billing-invoice:{invoice['invoice_id']}"
+        second_db = self.Session()
+        try:
+            first_claim = billing_helpers.claim_next_billing_email(self.db)
+            second_claim = billing_helpers.claim_next_billing_email(second_db)
+        finally:
+            second_db.close()
+
+        self.assertEqual(first_claim["delivery_id"],
+                         self.db.query(EmailDelivery).filter_by(idempotency_key=delivery_key).one().delivery_id)
+        self.assertIsNone(second_claim)
+        delivery = self.db.query(EmailDelivery).filter_by(idempotency_key=delivery_key).one()
+        self.assertEqual(delivery.state, "Sending")
+        self.assertEqual(delivery.attempts, 1)
+
+    def test_invoice_and_email_intent_roll_back_together_if_enqueue_fails(self):
+        period = billing.today().replace(day=1)
+        with patch.object(billing, "enqueue_billing_invoice_email",
+                          side_effect=RuntimeError("outbox unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "outbox unavailable"):
+                billing.generate_invoice(self.db, self.master, InvoiceCreate(
+                    school_id=1, period_start=period,
+                    due_date=period + timedelta(days=20)))
+        self.db.rollback()
+
+        self.assertEqual(self.db.query(BillingInvoice).count(), 0)
+        self.assertEqual(self.db.query(EmailDelivery).count(), 0)
+
+    def test_billing_rollout_migration_installs_the_invoice_email_outbox(self):
+        migration = Path(__file__).resolve().parents[1] / "db-migration-billing.sql"
+        sql = migration.read_text().lower()
+
+        self.assertIn("create table if not exists schoolers.email_deliveries", sql)
+        self.assertIn("email_deliveries_state_check", sql)
+        self.assertIn("'sending'", sql)
+        self.assertIn("email_deliveries_state_updated_idx", sql)
 
     def test_invoice_email_is_skipped_without_school_primary_email(self):
         self.school.primary_email = ""
@@ -293,7 +348,7 @@ class BillingServiceTests(unittest.TestCase):
             school_id=1, period_start=period, due_date=period + timedelta(days=20)))
 
         self.assertIsNotNone(invoice["invoice_id"])
-        self.mock_invoice_email.assert_not_called()
+        self.assertEqual(self.db.query(EmailDelivery).count(), 0)
 
     def test_config_enforces_fixed_floor_and_invalid_cycle_pair(self):
         with self.assertRaises(Exception):
