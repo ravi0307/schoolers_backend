@@ -1,5 +1,11 @@
--- Billing and immutable invoice snapshots. Apply after deploying the
--- billing-service code; existing school data is preserved.
+-- Billing and immutable invoice snapshots. Existing school data is preserved.
+--
+-- Order matters: run this migration BEFORE deploying the updated services.
+-- The shared School model now maps schools.gstin and
+-- schools.created_by_user_id, so every service that queries schools (not only
+-- billing) fails with UndefinedColumn until these columns exist. The script is
+-- idempotent and does not require the new code, so applying it to the running
+-- deployment first is safe.
 ALTER TABLE IF EXISTS schoolers.schools
     ADD COLUMN IF NOT EXISTS gstin VARCHAR(15),
     ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER;
@@ -15,7 +21,7 @@ CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
 
 CREATE TABLE IF NOT EXISTS schoolers.school_billing_configs (
     config_id SERIAL PRIMARY KEY,
-    school_id INTEGER NOT NULL UNIQUE REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
+    school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
     billing_cycle VARCHAR(12) NOT NULL DEFAULT 'monthly'
         CHECK (billing_cycle IN ('monthly','quarterly','yearly')),
     billing_months INTEGER NOT NULL DEFAULT 1
@@ -39,6 +45,22 @@ CREATE TABLE IF NOT EXISTS schoolers.school_billing_configs (
       (billing_cycle='yearly' AND billing_months=12)
     )
 );
+
+-- Billing configuration is versioned by effective_from: the row that applies to
+-- a billing period is the newest one whose effective_from is on or before that
+-- period, so a scheduled change never rewrites the rate used by earlier
+-- invoices. Drop the single-row-per-school constraint from the earlier draft
+-- (if this script already ran) and replace it with one row per school and
+-- effective month.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname='school_billing_configs_school_id_key'
+      AND conrelid='schoolers.school_billing_configs'::regclass) THEN
+    ALTER TABLE schoolers.school_billing_configs
+      DROP CONSTRAINT school_billing_configs_school_id_key;
+  END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_school_billing_configs_school_effective
+  ON schoolers.school_billing_configs(school_id, effective_from);
 
 CREATE TABLE IF NOT EXISTS schoolers.billing_supplier_config (
     config_id INTEGER PRIMARY KEY DEFAULT 1 CHECK (config_id=1),

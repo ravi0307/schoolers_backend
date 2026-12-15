@@ -1,3 +1,5 @@
+from datetime import date
+
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
@@ -9,7 +11,10 @@ from repository import (
     invoice_print_html, list_invoices, list_schools, payment_history, preview,
     save_config, save_supplier, supplier_data,
 )
-from schemas import BillingConfigWrite, InvoiceCreate, InvoiceQuery, PaymentCreate, PreviewRequest, SupplierConfigWrite
+from schemas import (
+    BillingConfigWrite, Cycle, InvoiceCreate, InvoiceQuery, InvoiceStatus, PaymentCreate,
+    PreviewRequest, SupplierConfigWrite,
+)
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 PRIVILEGED = Depends(require_role("master"))
@@ -52,21 +57,24 @@ def put_supplier(payload: SupplierConfigWrite, db: Session = Depends(get_db), cu
 
 @router.get("/invoices")
 def get_invoices(
-    school_id: int | None = None,
-    cycle: str | None = None,
-    status: str | None = None,
-    invoice_from: str | None = None,
-    invoice_to: str | None = None,
-    period_from: str | None = None,
-    period_to: str | None = None,
-    due_from: str | None = None,
-    due_to: str | None = None,
+    school_id: int | None = Query(default=None, gt=0),
+    cycle: Cycle | None = None,
+    status: InvoiceStatus | None = None,
+    invoice_from: date | None = None,
+    invoice_to: date | None = None,
+    period_from: date | None = None,
+    period_to: date | None = None,
+    due_from: date | None = None,
+    due_to: date | None = None,
     overdue: bool = False,
     search: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
     db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED,
 ):
+    # FastAPI validates these typed parameters, so an unsupported cycle/status
+    # or a malformed date is rejected with 422 at the boundary instead of
+    # raising a pydantic ValidationError inside the handler (which would be a 500).
     query = InvoiceQuery(school_id=school_id, cycle=cycle, status=status,
         invoice_from=invoice_from, invoice_to=invoice_to,
         period_from=period_from, period_to=period_to,

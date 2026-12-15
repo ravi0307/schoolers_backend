@@ -379,7 +379,7 @@ def update_school(
         if k in data and data[k] is not None and str(getattr(school, k)) != str(data[k]):
             changes.append((k, getattr(school, k), data[k]))
     # Nullable descriptor fields that can be explicitly set to null
-    nullable_descriptors = {"code", "school_type", "category", "established_year"}
+    nullable_descriptors = {"code", "school_type", "category", "established_year", "gstin"}
     for k, v in data.items():
         if v is not None:
             setattr(school, k, v)

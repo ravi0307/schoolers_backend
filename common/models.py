@@ -2460,7 +2460,7 @@ class SchoolBillingConfig(AuditColumnsMixin, Base):
     __tablename__ = "school_billing_configs"
 
     config_id = Column(Integer, primary_key=True)
-    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False, unique=True)
+    school_id = Column(Integer, ForeignKey("schools.school_id", ondelete="CASCADE"), nullable=False)
     billing_cycle = Column(String(12), nullable=False, default="monthly", server_default="monthly")
     billing_months = Column(Integer, nullable=False, default=1, server_default="1")
     per_student_monthly_rate = Column(Numeric(12, 2), nullable=False, default=10, server_default="10")
@@ -2474,6 +2474,7 @@ class SchoolBillingConfig(AuditColumnsMixin, Base):
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now())
 
     __table_args__ = (
+        UniqueConstraint("school_id", "effective_from", name="uq_school_billing_configs_school_effective"),
         CheckConstraint("billing_cycle IN ('monthly', 'quarterly', 'yearly')", name="school_billing_cycle_check"),
         CheckConstraint("billing_months IN (1, 3, 12)", name="school_billing_months_check"),
         CheckConstraint("(billing_cycle = 'monthly' AND billing_months = 1) OR (billing_cycle = 'quarterly' AND billing_months = 3) OR (billing_cycle = 'yearly' AND billing_months = 12)", name="school_billing_cycle_duration_check"),

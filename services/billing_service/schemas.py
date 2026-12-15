@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 Cycle = Literal["monthly", "quarterly", "yearly"]
+InvoiceStatus = Literal["unpaid", "paid", "overdue"]
 
 
 def months_for_cycle(cycle: str) -> int:
@@ -26,12 +27,19 @@ class BillingConfigWrite(BaseModel):
             raise ValueError("Billing duration must match the selected cycle")
         return self
 
-    @field_validator("school_gstin")
+    @field_validator("school_gstin", mode="before")
     @classmethod
     def gstin_format(cls, value):
-        if value and not gstin_is_valid(value):
-            raise ValueError("Enter a valid GSTIN")
-        return value.upper() if value else value
+        # Strip/upper-case before the length constraint and reject anything
+        # that would later be refused when an invoice is generated.
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                return None
+            value = value.upper()
+            if not gstin_is_valid(value):
+                raise ValueError("Enter a valid GSTIN")
+        return value
 
 
 class SupplierConfigWrite(BaseModel):
@@ -65,7 +73,12 @@ class PreviewRequest(BaseModel):
 
     @model_validator(mode="after")
     def cycle_months_match(self):
-        if self.billing_cycle and self.billing_months and self.billing_months != months_for_cycle(self.billing_cycle):
+        # The stored configuration supplies the cycle when the request omits it,
+        # so a bare `billing_months` would otherwise be paired with whatever
+        # cycle the school happens to have (e.g. monthly with 2 months).
+        if self.billing_months is not None and self.billing_cycle is None:
+            raise ValueError("billing_cycle is required when billing_months is provided")
+        if self.billing_cycle and self.billing_months is not None and self.billing_months != months_for_cycle(self.billing_cycle):
             raise ValueError("Billing duration must match the selected cycle")
         if self.billing_cycle and self.billing_months is None:
             self.billing_months = months_for_cycle(self.billing_cycle)
@@ -88,7 +101,7 @@ class PaymentCreate(BaseModel):
 class InvoiceQuery(BaseModel):
     school_id: int | None = None
     cycle: Cycle | None = None
-    status: Literal["unpaid", "paid", "overdue"] | None = None
+    status: InvoiceStatus | None = None
     invoice_from: date | None = None
     invoice_to: date | None = None
     period_from: date | None = None

@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -44,16 +44,21 @@ def fy_for(value: date) -> str:
     return f"{start_year}-{str(start_year + 1)[-2:]}"
 
 
-def school_for(db: Session, actor, school_id: int, lock: bool = False) -> School:
-    query = db.query(School).filter(School.school_id == school_id, School.is_active.is_(True))
-    if is_master_like(actor.role):
-        if actor.role == "submaster":
-            query = query.filter(School.created_by_user_id == actor.user_id)
-    elif actor.school_id == school_id:
+def school_for(db: Session, actor, school_id: int, lock: bool = False, require_active: bool = True) -> School:
+    """Resolve a school the actor may bill, or raise 404.
+
+    ``require_active`` stays True for configuration, previews and new invoices.
+    Historical billing (invoice detail, PDF, print, payments) passes False so a
+    school that was later deactivated keeps its invoices reachable.
+    """
+    query = db.query(School).filter(School.school_id == school_id)
+    if require_active:
+        query = query.filter(School.is_active.is_(True))
+    if not is_master_like(actor.role):
         # Non-privileged roles are denied by the router before reaching here.
         raise ForbiddenError("Billing is restricted to Master and Submaster users")
-    else:
-        raise ForbiddenError("Billing is restricted to Master and Submaster users")
+    if actor.role == "submaster":
+        query = query.filter(School.created_by_user_id == actor.user_id)
     if lock:
         query = query.with_for_update()
     school = query.first()
@@ -63,11 +68,51 @@ def school_for(db: Session, actor, school_id: int, lock: bool = False) -> School
     return school
 
 
-def scoped_school_ids(db: Session, actor) -> list[int]:
-    query = db.query(School.school_id).filter(School.is_active.is_(True))
+def scoped_school_ids(db: Session, actor, active_only: bool = False) -> list[int]:
+    """School ids the actor may bill.
+
+    ``active_only`` is used for configuration and school counts. Invoice
+    listing and dashboard totals leave it False so retained invoices of
+    deactivated (soft-deleted) schools stay visible and payable.
+    """
+    query = db.query(School.school_id)
+    if active_only:
+        query = query.filter(School.is_active.is_(True))
     if actor.role == "submaster":
         query = query.filter(School.created_by_user_id == actor.user_id)
     return [row[0] for row in query.all()]
+
+
+def _config_versions(db: Session, school_id: int, on_date: date | None = None):
+    query = db.query(SchoolBillingConfig).filter_by(school_id=school_id)
+    if on_date is not None:
+        query = query.filter(SchoolBillingConfig.effective_from <= on_date)
+    return query.order_by(SchoolBillingConfig.effective_from.desc(), SchoolBillingConfig.config_id.desc())
+
+
+def latest_config(db: Session, school_id: int) -> SchoolBillingConfig | None:
+    """Most recently scheduled (or effective) configuration, newest first."""
+    return _config_versions(db, school_id).first()
+
+
+def config_version_for(db: Session, school_id: int, on_date: date) -> SchoolBillingConfig | None:
+    """Configuration in force for ``on_date`` (a scheduled future row is ignored)."""
+    return _config_versions(db, school_id, on_date).first()
+
+
+def _latest_configs(db: Session, school_ids: list[int]) -> dict[int, SchoolBillingConfig]:
+    """Latest configuration per school in one query (several versions may exist)."""
+    if not school_ids:
+        return {}
+    rows = (db.query(SchoolBillingConfig)
+            .filter(SchoolBillingConfig.school_id.in_(school_ids))
+            .order_by(SchoolBillingConfig.school_id, SchoolBillingConfig.effective_from.desc(),
+                      SchoolBillingConfig.config_id.desc())
+            .all())
+    latest: dict[int, SchoolBillingConfig] = {}
+    for row in rows:
+        latest.setdefault(row.school_id, row)
+    return latest
 
 
 def list_schools(db: Session, actor) -> list[dict]:
@@ -75,7 +120,7 @@ def list_schools(db: Session, actor) -> list[dict]:
     if actor.role == "submaster":
         query = query.filter(School.created_by_user_id == actor.user_id)
     rows = query.order_by(School.name, School.school_id).all()
-    configs = {c.school_id: c for c in db.query(SchoolBillingConfig).filter(SchoolBillingConfig.school_id.in_([s.school_id for s in rows])).all()} if rows else {}
+    configs = _latest_configs(db, [s.school_id for s in rows])
     return [{"school_id": s.school_id, "name": s.name, "city": s.city, "state": s.state,
              "status": s.status, "billing_enabled": configs[s.school_id].is_enabled if s.school_id in configs else True,
              "billing_cycle": configs[s.school_id].billing_cycle if s.school_id in configs else "monthly"} for s in rows]
@@ -83,7 +128,7 @@ def list_schools(db: Session, actor) -> list[dict]:
 
 def config_for(db: Session, actor, school_id: int) -> dict:
     school = school_for(db, actor, school_id)
-    config = db.query(SchoolBillingConfig).filter_by(school_id=school_id).first()
+    config = latest_config(db, school_id)
     supplier = db.query(BillingSupplierConfig).filter_by(config_id=1).first()
     return {
         "school_id": school_id,
@@ -120,10 +165,17 @@ def audit(db: Session, actor, action: str, school_id: int | None = None,
 
 def save_config(db: Session, actor, school_id: int, payload: BillingConfigWrite) -> dict:
     school = school_for(db, actor, school_id, lock=True)
-    config = db.query(SchoolBillingConfig).filter_by(school_id=school_id).with_for_update().first()
     old = config_for(db, actor, school_id)
+    now = today()
+    # A change always takes effect on the first day of the next month. The row
+    # for that month is created/updated, so the version in force today (and any
+    # earlier one) is preserved for current and historical billing periods.
+    effective_from = date(now.year + (now.month == 12), now.month % 12 + 1, 1)
+    config = (db.query(SchoolBillingConfig)
+              .filter_by(school_id=school_id, effective_from=effective_from)
+              .with_for_update().first())
     if config is None:
-        config = SchoolBillingConfig(school_id=school_id, created_by=actor.user_id)
+        config = SchoolBillingConfig(school_id=school_id, effective_from=effective_from, created_by=actor.user_id)
         db.add(config)
     config.billing_cycle = payload.billing_cycle
     config.billing_months = payload.billing_months
@@ -131,13 +183,17 @@ def save_config(db: Session, actor, school_id: int, payload: BillingConfigWrite)
     config.minimum_monthly_charge = MINIMUM_MONTHLY
     config.gst_rate = payload.gst_rate
     config.is_enabled = payload.is_enabled
-    now = today()
-    config.effective_from = date(now.year + (now.month == 12), now.month % 12 + 1, 1)
     config.updated_by = actor.user_id
-    school.gstin = payload.school_gstin
-    audit(db, actor, "school_config_updated", school_id, old=old, new={
-        **payload.model_dump(mode="json"), "minimum_monthly_charge": str(MINIMUM_MONTHLY),
-    })
+    changes = payload.model_dump(mode="json", exclude_unset=True)
+    changes["minimum_monthly_charge"] = str(MINIMUM_MONTHLY)
+    changes["effective_from"] = effective_from.isoformat()
+    # Only touch the school GSTIN when the request actually carries the field,
+    # so editing rates does not silently clear it. An explicit null still clears.
+    if "school_gstin" in payload.model_fields_set:
+        school.gstin = payload.school_gstin
+    else:
+        changes.pop("school_gstin", None)
+    audit(db, actor, "school_config_updated", school_id, old=old, new=changes)
     db.commit()
     db.refresh(config)
     return config_for(db, actor, school_id)
@@ -172,8 +228,12 @@ def save_supplier(db: Session, actor, payload: SupplierConfigWrite) -> dict:
     return supplier_data(db)
 
 
-def _configuration(db: Session, school: School, allow_disabled=False):
-    config = db.query(SchoolBillingConfig).filter_by(school_id=school.school_id).first()
+def _configuration(db: Session, school: School, on_date: date, allow_disabled=False):
+    # The version that applies to this billing period; a change scheduled for a
+    # future month therefore does not affect an earlier period. When no version
+    # covers the period, the newest one is used so the effective-date check in
+    # _calculation can reject it explicitly.
+    config = config_version_for(db, school.school_id, on_date) or latest_config(db, school.school_id)
     supplier = db.query(BillingSupplierConfig).filter_by(config_id=1).first()
     cycle = config.billing_cycle if config else "monthly"
     months = config.billing_months if config else 1
@@ -191,7 +251,7 @@ def _configuration(db: Session, school: School, allow_disabled=False):
 
 def _calculation(db: Session, school: School, start: date, require_effective=True, overrides=None) -> dict:
     config, supplier, cycle, months, rate, minimum, gst_rate = _configuration(
-        db, school, allow_disabled=not require_effective
+        db, school, start, allow_disabled=not require_effective
     )
     overrides = overrides or {}
     cycle = overrides.get("billing_cycle") or cycle
@@ -339,8 +399,13 @@ def payment_status(invoice: BillingInvoice, paid: Decimal, on_date: date | None 
 
 
 def invoice_read(db: Session, actor, invoice: BillingInvoice) -> dict:
-    school_for(db, actor, invoice.school_id)
-    paid = paid_amount(db, invoice.invoice_id)
+    # Historical record: a school deactivated after the invoice was issued must
+    # still be able to show, print and download it.
+    school_for(db, actor, invoice.school_id, require_active=False)
+    return _invoice_payload(invoice, paid_amount(db, invoice.invoice_id))
+
+
+def _invoice_payload(invoice: BillingInvoice, paid: Decimal) -> dict:
     return {
         "invoice_id": invoice.invoice_id, "invoice_number": invoice.invoice_number,
         "school_id": invoice.school_id, "school_name": invoice.school_snapshot["name"],
@@ -367,45 +432,81 @@ def get_invoice(db: Session, actor, invoice_id: int) -> BillingInvoice:
     invoice = db.query(BillingInvoice).filter_by(invoice_id=invoice_id).first()
     if invoice is None:
         raise NotFoundError("Invoice not found")
-    school_for(db, actor, invoice.school_id)
+    # Historical billing access: authorization follows the retained school and
+    # its ownership, not whether the school is still active.
+    school_for(db, actor, invoice.school_id, require_active=False)
     return invoice
+
+
+def _paid_totals(db: Session):
+    """Per-invoice paid amount aggregated in SQL (one row per invoice)."""
+    return (db.query(BillingPayment.invoice_id.label("invoice_id"),
+                     func.sum(BillingPayment.amount).label("paid"))
+            .group_by(BillingPayment.invoice_id).subquery())
+
+
+def _invoice_rows(db: Session, school_ids: list[int]):
+    """Invoice rows joined with their paid total, so no per-invoice queries run."""
+    paid = _paid_totals(db)
+    paid_col = func.coalesce(paid.c.paid, 0)
+    query = (db.query(BillingInvoice, paid_col.label("paid"))
+             .outerjoin(paid, paid.c.invoice_id == BillingInvoice.invoice_id)
+             .filter(BillingInvoice.school_id.in_(school_ids)))
+    return query, paid_col
+
+
+def _amount(value) -> Decimal:
+    return money(Decimal(str(value))) if value is not None else Decimal("0.00")
 
 
 def list_invoices(db: Session, actor, query: InvoiceQuery) -> dict:
     ids = scoped_school_ids(db, actor)
-    q = db.query(BillingInvoice).filter(BillingInvoice.school_id.in_(ids))
+    empty = {"items": [], "total": 0, "page": query.page, "page_size": query.page_size}
     if not ids:
-        return {"items": [], "total": 0, "page": query.page, "page_size": query.page_size}
+        return empty
+    rows, paid_col = _invoice_rows(db, ids)
+    total_col = BillingInvoice.total_amount
     if query.school_id is not None:
         if query.school_id not in ids:
             raise NotFoundError("School not found")
-        q = q.filter(BillingInvoice.school_id == query.school_id)
+        rows = rows.filter(BillingInvoice.school_id == query.school_id)
     if query.cycle:
-        q = q.filter(BillingInvoice.billing_cycle == query.cycle)
+        rows = rows.filter(BillingInvoice.billing_cycle == query.cycle)
     if query.invoice_from:
-        q = q.filter(BillingInvoice.invoice_date >= query.invoice_from)
+        rows = rows.filter(BillingInvoice.invoice_date >= query.invoice_from)
     if query.invoice_to:
-        q = q.filter(BillingInvoice.invoice_date <= query.invoice_to)
+        rows = rows.filter(BillingInvoice.invoice_date <= query.invoice_to)
     if query.period_from:
-        q = q.filter(BillingInvoice.period_end >= query.period_from)
+        rows = rows.filter(BillingInvoice.period_end >= query.period_from)
     if query.period_to:
-        q = q.filter(BillingInvoice.period_start <= query.period_to)
+        rows = rows.filter(BillingInvoice.period_start <= query.period_to)
     if query.due_from:
-        q = q.filter(BillingInvoice.due_date >= query.due_from)
+        rows = rows.filter(BillingInvoice.due_date >= query.due_from)
     if query.due_to:
-        q = q.filter(BillingInvoice.due_date <= query.due_to)
+        rows = rows.filter(BillingInvoice.due_date <= query.due_to)
     if query.search:
         term = f"%{query.search.strip()}%"
-        q = q.filter(or_(BillingInvoice.invoice_number.ilike(term), BillingInvoice.school_snapshot["name"].as_string().ilike(term), BillingInvoice.school_snapshot["gstin"].as_string().ilike(term)))
-    rows = q.order_by(BillingInvoice.invoice_date.desc(), BillingInvoice.invoice_id.desc()).all()
-    items = [invoice_read(db, actor, row) for row in rows]
+        rows = rows.filter(or_(BillingInvoice.invoice_number.ilike(term), BillingInvoice.school_snapshot["name"].as_string().ilike(term), BillingInvoice.school_snapshot["gstin"].as_string().ilike(term)))
+    # Derive payment status in SQL instead of loading every invoice and its
+    # payments: paid when the recorded total covers the invoice, overdue when a
+    # balance remains past the due date, unpaid otherwise.
+    is_paid = paid_col >= total_col
+    is_overdue = and_(paid_col < total_col, BillingInvoice.due_date < today())
+    is_unpaid = and_(paid_col < total_col, BillingInvoice.due_date >= today())
     if query.overdue:
-        items = [item for item in items if item["payment_status"] == "overdue"]
-    if query.status:
-        items = [item for item in items if item["payment_status"] == query.status]
-    total = len(items)
+        rows = rows.filter(is_overdue)
+    if query.status == "paid":
+        rows = rows.filter(is_paid)
+    elif query.status == "overdue":
+        rows = rows.filter(is_overdue)
+    elif query.status == "unpaid":
+        rows = rows.filter(is_unpaid)
+    total = rows.order_by(None).count()
     offset = (query.page - 1) * query.page_size
-    return {"items": items[offset:offset + query.page_size], "total": total, "page": query.page, "page_size": query.page_size}
+    page_rows = (rows.order_by(BillingInvoice.invoice_date.desc(), BillingInvoice.invoice_id.desc())
+                 .offset(offset).limit(query.page_size).all())
+    items = [_invoice_payload(invoice, _amount(paid)) for invoice, paid in page_rows]
+    return {"items": items, "total": total, "page": query.page, "page_size": query.page_size}
 
 
 def add_payment(db: Session, actor, invoice_id: int, payload: PaymentCreate) -> dict:
@@ -448,27 +549,52 @@ def payment_history(db: Session, actor, invoice_id: int) -> dict:
 
 
 def dashboard(db: Session, actor) -> dict:
+    active_ids = scoped_school_ids(db, actor, active_only=True)
     ids = scoped_school_ids(db, actor)
-    schools_count = len(ids)
-    configs = db.query(SchoolBillingConfig).filter(SchoolBillingConfig.school_id.in_(ids)).all() if ids else []
-    enabled = schools_count - sum(1 for c in configs if not c.is_enabled)
-    query = db.query(BillingInvoice).filter(BillingInvoice.school_id.in_(ids)) if ids else db.query(BillingInvoice).filter(False)
-    invoices = query.order_by(BillingInvoice.invoice_date.desc(), BillingInvoice.invoice_id.desc()).all()
-    items = [invoice_read(db, actor, item) for item in invoices]
-    billed = sum((Decimal(i["total_amount"]) for i in items), Decimal("0"))
-    collected = sum((Decimal(i["amount_paid"]) for i in items), Decimal("0"))
-    outstanding = sum((Decimal(i["outstanding_amount"]) for i in items), Decimal("0"))
-    overdue = sum((Decimal(i["outstanding_amount"]) for i in items if i["payment_status"] == "overdue"), Decimal("0"))
-    upcoming = [i for i in items if i["payment_status"] == "unpaid" and i["due_date"] >= today()]
-    cycle_summary = {cycle: {"count": sum(1 for i in items if i["billing_cycle"] == cycle),
-                             "amount": sum((Decimal(i["total_amount"]) for i in items if i["billing_cycle"] == cycle), Decimal("0"))}
-                     for cycle in ("monthly", "quarterly", "yearly")}
+    schools_count = len(active_ids)
+    configs = _latest_configs(db, active_ids)
+    enabled = sum(1 for school_id in active_ids if school_id not in configs or configs[school_id].is_enabled)
+    zero = {"total_schools": schools_count, "billing_enabled_schools": enabled,
+            "total_invoices": 0, "total_billed": Decimal("0.00"), "amount_collected": Decimal("0.00"),
+            "outstanding_amount": Decimal("0.00"), "overdue_amount": Decimal("0.00"),
+            "cycle_summary": {cycle: {"count": 0, "amount": Decimal("0.00")} for cycle in ("monthly", "quarterly", "yearly")},
+            "recent_invoices": [], "upcoming_due_invoices": [], "overdue_invoices": []}
+    if not ids:
+        return zero
+    today_value = today()
+    rows, paid_col = _invoice_rows(db, ids)
+    total_col = BillingInvoice.total_amount
+    is_overdue = and_(paid_col < total_col, BillingInvoice.due_date < today_value)
+    # Totals are aggregated in SQL over the authorized invoices instead of
+    # building a response object (and payment query) for every invoice.
+    invoice_count, billed, collected, outstanding, overdue = (
+        rows.with_entities(
+            func.count(BillingInvoice.invoice_id),
+            func.coalesce(func.sum(total_col), 0),
+            func.coalesce(func.sum(paid_col), 0),
+            func.coalesce(func.sum(case((paid_col < total_col, total_col - paid_col), else_=0)), 0),
+            func.coalesce(func.sum(case((is_overdue, total_col - paid_col), else_=0)), 0),
+        ).order_by(None).one()
+    )
+    if not invoice_count:
+        return zero
+    cycle_summary = {cycle: {"count": 0, "amount": Decimal("0.00")} for cycle in ("monthly", "quarterly", "yearly")}
+    for cycle, count, amount in (rows.with_entities(BillingInvoice.billing_cycle, func.count(BillingInvoice.invoice_id),
+                                                    func.coalesce(func.sum(total_col), 0))
+                                 .order_by(None).group_by(BillingInvoice.billing_cycle).all()):
+        cycle_summary[cycle] = {"count": count, "amount": money(amount)}
+    def payloads(query, limit=8):
+        return [_invoice_payload(invoice, _amount(paid)) for invoice, paid in query.limit(limit).all()]
+    recent = payloads(rows.order_by(BillingInvoice.invoice_date.desc(), BillingInvoice.invoice_id.desc()))
+    upcoming = payloads(rows.filter(paid_col < total_col, BillingInvoice.due_date >= today_value)
+                        .order_by(BillingInvoice.due_date, BillingInvoice.invoice_id))
+    overdue_rows = payloads(rows.filter(is_overdue).order_by(BillingInvoice.due_date, BillingInvoice.invoice_id))
     return {"total_schools": schools_count, "billing_enabled_schools": enabled,
-        "total_invoices": len(items), "total_billed": money(billed), "amount_collected": money(collected),
-        "outstanding_amount": money(outstanding), "overdue_amount": money(overdue),
-        "cycle_summary": cycle_summary, "recent_invoices": items[:8],
-        "upcoming_due_invoices": sorted(upcoming, key=lambda x: x["due_date"])[:8],
-        "overdue_invoices": [i for i in items if i["payment_status"] == "overdue"][:8]}
+        "total_invoices": invoice_count, "total_billed": money(Decimal(str(billed))),
+        "amount_collected": money(Decimal(str(collected))), "outstanding_amount": money(Decimal(str(outstanding))),
+        "overdue_amount": money(Decimal(str(overdue))),
+        "cycle_summary": cycle_summary, "recent_invoices": recent,
+        "upcoming_due_invoices": upcoming, "overdue_invoices": overdue_rows}
 
 
 def _html_invoice(invoice: dict) -> str:

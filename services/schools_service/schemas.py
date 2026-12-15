@@ -1,7 +1,24 @@
+import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+# Same format the billing service enforces before a GSTIN is used for GST
+# selection, so a school can never be saved with a value invoicing will reject.
+_GSTIN_PATTERN = re.compile(r"\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]")
+
+
+def normalize_gstin(value: str | None) -> str | None:
+    """Upper-case and validate a school GSTIN; blank values become None."""
+    if value is None:
+        return None
+    cleaned = value.strip().upper()
+    if not cleaned:
+        return None
+    if len(cleaned) != 15 or not _GSTIN_PATTERN.fullmatch(cleaned):
+        raise ValueError("Enter a valid GSTIN")
+    return cleaned
 
 
 class SchoolBase(BaseModel):
@@ -14,7 +31,7 @@ class SchoolBase(BaseModel):
     pincode: str
     city: str
     state: str
-    gstin: str | None = None
+    gstin: str | None = Field(default=None, max_length=15)
     country: str = "India"
     primary_contact: str
     alternative_contact: str | None = Field(
@@ -47,6 +64,15 @@ class SchoolCreate(SchoolBase):
     examinations_enabled: bool = False
     status: Literal["Active", "Inactive"] = "Active"
 
+    @field_validator("gstin", mode="before")
+    @classmethod
+    def gstin_format(cls, value):
+        # Runs before the length constraint so surrounding whitespace is
+        # stripped instead of counting towards the 15-character limit. Kept on
+        # the write models only: a legacy row that predates validation must
+        # still serialise through SchoolRead.
+        return normalize_gstin(value)
+
 
 class SchoolUpdate(BaseModel):
     name: str | None = None
@@ -58,7 +84,7 @@ class SchoolUpdate(BaseModel):
     pincode: str | None = None
     city: str | None = None
     state: str | None = None
-    gstin: str | None = None
+    gstin: str | None = Field(default=None, max_length=15)
     country: str | None = None
     primary_contact: str | None = None
     alternative_contact: str | None = Field(
@@ -73,6 +99,12 @@ class SchoolUpdate(BaseModel):
     first_name: str | None = None
     last_name: str | None = None
     logo_url: str | None = None
+
+    @field_validator("gstin", mode="before")
+    @classmethod
+    def gstin_format(cls, value):
+        # See SchoolCreate.gstin_format: write models only.
+        return normalize_gstin(value)
 
 
 class FeatureFlags(BaseModel):
