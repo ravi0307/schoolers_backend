@@ -6,11 +6,12 @@ closing) and the right signature — rendered as a plain-text/HTML pair.
 
 Delivery modes:
 - `dispatch_email(db, ...)` — outbox-backed: one row per logical message in
-  `email_deliveries` with an explicit Pending/Sent/Failed state, stable identity
-  (payload hash, or an explicit delivery key) so retries never create a
-  duplicate delivery, and bounded opportunistic retry. Use for mail whose body
-  is safe to persist. Parent notifications pass their delivery id and own their
+  `email_deliveries` with an explicit Pending/Sending/Sent/Failed state, stable identity
+  (payload hash, or an explicit delivery key). Use for mail whose body is safe
+  to persist. Parent notifications pass their delivery id and own their
   retries; the generic sweep never touches those rows.
+- `enqueue_email(db, ...)` — persist a pending message in the caller's current
+  transaction. A separate sender process delivers queued messages.
 - Direct send (`db=None` helpers / `try_send_email`) — best-effort, never
   raises. Use for mail whose body carries live secrets (password-reset OTPs,
   temporary credentials) that must not be stored at rest.
@@ -20,6 +21,8 @@ import logging
 import smtplib
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+
+from sqlalchemy import and_, or_
 
 from common.config import settings
 from common.email_templates import (
@@ -37,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 MAX_DELIVERY_ATTEMPTS = 5
 RETRY_MIN_AGE = timedelta(seconds=120)
+DELIVERY_LEASE = timedelta(minutes=5)
 IDEMPOTENCY_WINDOW = timedelta(minutes=10)
 
 # Parent notifications own their retry loop, so their outbox rows are excluded
@@ -191,6 +195,124 @@ def send_parent_notification_email(
     )
 
 
+def enqueue_billing_invoice_email(
+    invoice_id: int,
+    invoice_number: str,
+    school_name: str,
+    recipients: list[str],
+    invoice_date,
+    period_start,
+    period_end,
+    due_date,
+    total_amount,
+    *,
+    db,
+) -> bool:
+    """Enqueue a school's invoice notice in the invoice transaction.
+
+    The stable key makes the persisted invoice id the message identity. SMTP
+    delivery is left to the background sender, so the API never waits on mail.
+    """
+    subject = platform_subject(f"Invoice {collapse(invoice_number)}")
+    text, html = render_email(
+        greeting="Hello,",
+        paragraphs=[
+            f"A new invoice has been generated for {collapse(school_name)}.",
+        ],
+        details=[
+            f"Invoice number: {collapse(invoice_number)}",
+            f"Invoice date: {invoice_date}",
+            f"Billing period: {period_start} to {period_end}",
+            f"Due date: {due_date}",
+            f"Total payable: INR {total_amount}",
+        ],
+        closing="For a copy of this invoice, contact your Schoolers billing administrator.",
+        signature=platform_signature(),
+    )
+    return enqueue_email(
+        db,
+        recipients,
+        subject,
+        text,
+        html,
+        idempotency_key=f"billing-invoice:{invoice_id}",
+    )
+
+
+def claim_next_billing_email(db, now: datetime | None = None) -> dict | None:
+    """Atomically claim one due invoice email for the background sender.
+
+    PostgreSQL's row lock with SKIP LOCKED ensures another worker cannot claim
+    the same delivery. A stale Sending row is reclaimed after its lease expires
+    if a worker crashed; attempts are bounded to avoid an endless retry loop.
+    """
+    moment = now or _now()
+    retry_cutoff = moment - RETRY_MIN_AGE
+    lease_cutoff = moment - DELIVERY_LEASE
+    row = (
+        db.query(EmailDelivery)
+        .filter(EmailDelivery.idempotency_key.like("billing-invoice:%"))
+        .filter(or_(
+            EmailDelivery.state == "Pending",
+            and_(EmailDelivery.state == "Failed",
+                 EmailDelivery.updated_at < retry_cutoff),
+            and_(EmailDelivery.state == "Sending",
+                 EmailDelivery.updated_at < lease_cutoff),
+        ))
+        .order_by(EmailDelivery.updated_at, EmailDelivery.delivery_id)
+        .with_for_update(skip_locked=True)
+        .first()
+    )
+    if row is None:
+        return None
+    if row.attempts >= MAX_DELIVERY_ATTEMPTS:
+        row.state = "Failed"
+        row.last_error = "MaximumDeliveryAttemptsExceeded"
+        row.updated_at = moment
+        db.commit()
+        return {"terminal": True}
+
+    row.state = "Sending"
+    row.attempts += 1
+    row.updated_at = moment
+    claim = {
+        "delivery_id": row.delivery_id,
+        "recipients": [addr.strip() for addr in row.recipients.split(",") if addr.strip()],
+        "subject": row.subject,
+        "body_text": row.body_text,
+        "body_html": row.body_html,
+    }
+    # Release the row lock only after the Sending state is durable.
+    db.commit()
+    return claim
+
+
+def deliver_one_billing_email(db, now: datetime | None = None) -> bool:
+    """Send one claimed invoice email; return whether a row was processed."""
+    claim = claim_next_billing_email(db, now=now)
+    if claim is None:
+        return False
+    if claim.get("terminal"):
+        return True
+
+    row = db.query(EmailDelivery).filter_by(delivery_id=claim["delivery_id"]).one()
+    try:
+        send_email(claim["recipients"], claim["subject"], claim["body_text"],
+                   html=claim["body_html"])
+    except Exception as exc:  # noqa: BLE001 - worker records delivery state
+        row.state = "Failed"
+        row.last_error = _safe_error(exc)
+        row.updated_at = _now()
+        logger.exception("Invoice email delivery %s failed: %s", row.delivery_id, row.subject)
+    else:
+        row.state = "Sent"
+        row.sent_at = _now()
+        row.last_error = None
+        row.updated_at = _now()
+    db.commit()
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Account-lifecycle notifications (best-effort)
 # ---------------------------------------------------------------------------
@@ -222,6 +344,42 @@ def _payload_key(to_addrs: list[str], subject: str, body: str, now: datetime | N
     moment = now or _now()
     bucket = int(moment.timestamp() // IDEMPOTENCY_WINDOW.total_seconds())
     return hashlib.sha256(f"{payload}\x00{bucket}".encode("utf-8")).hexdigest()[:64]
+
+
+def enqueue_email(
+    db,
+    to_addrs: list[str],
+    subject: str,
+    body: str,
+    html: str | None = None,
+    *,
+    idempotency_key: str | None = None,
+) -> bool:
+    """Persist an email intent without committing or contacting SMTP.
+
+    Callers can add this row to a business transaction so the event and its
+    notification intent either both commit or both roll back.
+    """
+    recipients = _dedupe_recipients(to_addrs)
+    if not recipients:
+        logger.warning("Skipping email %r: no recipients", subject)
+        return False
+    key = idempotency_key or _payload_key(recipients, subject, body)
+    row = db.query(EmailDelivery).filter(EmailDelivery.idempotency_key == key).first()
+    if row is not None:
+        return True
+    db.add(EmailDelivery(
+        idempotency_key=key,
+        recipients=", ".join(recipients),
+        subject=subject,
+        body_text=body,
+        body_html=html,
+        state="Pending",
+        attempts=0,
+        updated_at=_now(),
+    ))
+    db.flush()
+    return True
 
 
 def _attempt_delivery(db, row) -> bool:
@@ -262,6 +420,7 @@ def _retry_stale_deliveries(db, limit: int = 2) -> None:
         .filter(EmailDelivery.attempts < MAX_DELIVERY_ATTEMPTS)
         .filter(EmailDelivery.updated_at < cutoff)
         .filter(EmailDelivery.idempotency_key.notlike(f"{PARENT_DELIVERY_KEY_PREFIX}%"))
+        .filter(EmailDelivery.idempotency_key.notlike("billing-invoice:%"))
         .order_by(EmailDelivery.updated_at)
         .limit(limit)
         .all()
@@ -280,11 +439,12 @@ def dispatch_email(
     idempotency_key: str | None = None,
     retry_stale: bool = True,
 ) -> bool:
-    """Outbox-backed delivery with stable identity and bounded retry.
+    """Outbox-backed immediate delivery with stable identity.
 
     `idempotency_key` is for messages with a durable business identity (parent
     notification deliveries); omit it for ordinary payload dedupe. Callers that
-    own their own retry loop pass `retry_stale=False`.
+    own their own retry loop pass `retry_stale=False`. New asynchronous flows
+    should use `enqueue_email` and the background worker instead.
     """
     if not to_addrs:
         logger.warning("Skipping email %r: no recipients", subject)

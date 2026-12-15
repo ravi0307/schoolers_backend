@@ -27,6 +27,35 @@ CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
 CREATE INDEX IF NOT EXISTS ix_schools_billing_owner_user_id
   ON schoolers.schools(billing_owner_user_id);
 
+-- Invoice notices are transactionally queued with their invoice and sent by
+-- the billing email worker. Install the shared outbox here so a billing-only
+-- rollout cannot silently omit the table required for invoice notifications.
+CREATE TABLE IF NOT EXISTS schoolers.email_deliveries (
+    delivery_id SERIAL PRIMARY KEY,
+    idempotency_key VARCHAR(64) NOT NULL UNIQUE,
+    recipients VARCHAR(512) NOT NULL,
+    subject VARCHAR(512) NOT NULL,
+    body_text TEXT NOT NULL,
+    body_html TEXT,
+    state VARCHAR(16) NOT NULL DEFAULT 'Pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error VARCHAR(256),
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP NOT NULL DEFAULT now(),
+    sent_at TIMESTAMP,
+    modified_by INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
+    modified_at TIMESTAMP DEFAULT now(),
+    CONSTRAINT email_deliveries_state_check
+        CHECK (state IN ('Pending', 'Sending', 'Sent', 'Failed'))
+);
+ALTER TABLE schoolers.email_deliveries
+    DROP CONSTRAINT IF EXISTS email_deliveries_state_check;
+ALTER TABLE schoolers.email_deliveries
+    ADD CONSTRAINT email_deliveries_state_check
+        CHECK (state IN ('Pending', 'Sending', 'Sent', 'Failed'));
+CREATE INDEX IF NOT EXISTS email_deliveries_state_updated_idx
+    ON schoolers.email_deliveries(state, updated_at);
+
 -- No automatic backfill on purpose. Ownership cannot be inferred from the old
 -- schema: a school may have been created by Master or by a Sub-Master whose
 -- account has since been renamed or removed. Guessing would hand a school's

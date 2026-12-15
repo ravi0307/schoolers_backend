@@ -10,6 +10,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from common.authz import is_master_like
+from common.email import enqueue_billing_invoice_email
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 from common.models import (
     BillingAuditLog, BillingInvoice, BillingInvoiceSequence, BillingPayment,
@@ -462,6 +463,19 @@ def generate_invoice(db: Session, actor, payload: InvoiceCreate) -> dict:
     )
     db.add(invoice)
     db.flush()
+    if school.primary_email:
+        enqueue_billing_invoice_email(
+            invoice_id=invoice.invoice_id,
+            invoice_number=invoice.invoice_number,
+            school_name=school.name,
+            recipients=[school.primary_email],
+            invoice_date=invoice.invoice_date,
+            period_start=invoice.period_start,
+            period_end=invoice.period_end,
+            due_date=invoice.due_date,
+            total_amount=invoice.total_amount,
+            db=db,
+        )
     audit(db, actor, "invoice_generated", school.school_id, invoice.invoice_id,
           new={"invoice_number": number, "period_start": values["period_start"].isoformat(), "period_end": values["period_end"].isoformat(), "total_amount": str(values["total_amount"])})
     db.commit()

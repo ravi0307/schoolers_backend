@@ -2420,7 +2420,8 @@ class EmailDelivery(AuditColumnsMixin, Base):
     instead of creating a duplicate, and every send ends in an explicit state
     the platform is allowed to report:
 
-    - ``Pending``: recorded, not yet known to have reached the SMTP server.
+    - ``Pending``: recorded and waiting for an SMTP attempt.
+    - ``Sending``: claimed by one sender; a stale claim can be recovered.
     - ``Sent``: accepted by the SMTP server; never re-sent automatically.
     - ``Failed``: rejected; kept for bounded opportunistic retry and audit.
 
@@ -2446,7 +2447,7 @@ class EmailDelivery(AuditColumnsMixin, Base):
 
     __table_args__ = (
         CheckConstraint(
-            "state IN ('Pending', 'Sent', 'Failed')",
+            "state IN ('Pending', 'Sending', 'Sent', 'Failed')",
             name="email_deliveries_state_check",
         ),
     )

@@ -31,8 +31,15 @@ CREATE TABLE IF NOT EXISTS schoolers.email_deliveries (
     modified_by   INTEGER REFERENCES schoolers.users(user_id) ON DELETE SET NULL,
     modified_at   TIMESTAMP DEFAULT now(),
     CONSTRAINT email_deliveries_state_check
-        CHECK (state IN ('Pending', 'Sent', 'Failed'))
+        CHECK (state IN ('Pending', 'Sending', 'Sent', 'Failed'))
 );
+
+-- Upgrade an already-installed outbox to support exclusive background claims.
+ALTER TABLE schoolers.email_deliveries
+    DROP CONSTRAINT IF EXISTS email_deliveries_state_check;
+ALTER TABLE schoolers.email_deliveries
+    ADD CONSTRAINT email_deliveries_state_check
+        CHECK (state IN ('Pending', 'Sending', 'Sent', 'Failed'));
 
 -- The opportunistic retry sweep reads failed/pending rows by state and age.
 CREATE INDEX IF NOT EXISTS email_deliveries_state_updated_idx

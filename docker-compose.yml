@@ -130,6 +130,11 @@ services:
     <<: *service_defaults
     build: { context: ., dockerfile: services/billing_service/Dockerfile }
 
+  billing_email_worker:
+    <<: *service_defaults
+    build: { context: ., dockerfile: services/billing_service/Dockerfile }
+    command: ["python", "-m", "common.email_worker"]
+
 volumes:
   barter_media:
   auth_media:
