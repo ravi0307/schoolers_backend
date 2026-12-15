@@ -151,10 +151,28 @@ def list_schools(db: Session, actor) -> list[dict]:
     if actor.role == "submaster":
         query = query.filter(School.billing_owner_user_id == actor.user_id)
     rows = query.order_by(School.name, School.school_id).all()
-    configs = _effective_configs(db, [s.school_id for s in rows])
-    return [{"school_id": s.school_id, "name": s.name, "city": s.city, "state": s.state,
-             "status": s.status, "billing_enabled": configs[s.school_id].is_enabled if s.school_id in configs else True,
-             "billing_cycle": configs[s.school_id].billing_cycle if s.school_id in configs else "monthly"} for s in rows]
+    school_ids = [s.school_id for s in rows]
+    configs = _effective_configs(db, school_ids)
+    student_counts = dict(db.query(Student.school_id, func.count(Student.student_id))
+                          .filter(Student.school_id.in_(school_ids), Student.is_active.is_(True))
+                          .group_by(Student.school_id).all()) if school_ids else {}
+    result = []
+    for school in rows:
+        config = configs.get(school.school_id)
+        count = student_counts.get(school.school_id, 0)
+        rate = Decimal(config.per_student_monthly_rate) if config else DEFAULT_RATE
+        minimum = Decimal(config.minimum_monthly_charge) if config else MINIMUM_MONTHLY
+        result.append({
+            "school_id": school.school_id, "name": school.name, "city": school.city,
+            "state": school.state, "status": school.status,
+            "student_count": count,
+            "per_student_monthly_rate": rate,
+            "estimated_monthly_charge": money(max(minimum, Decimal(count) * rate)),
+            "minimum_monthly_charge": minimum,
+            "billing_enabled": config.is_enabled if config else True,
+            "billing_cycle": config.billing_cycle if config else "monthly",
+        })
+    return result
 
 
 def config_for(db: Session, actor, school_id: int) -> dict:
@@ -686,6 +704,26 @@ def payment_history(db: Session, actor, invoice_id: int) -> dict:
     return {"invoice_id": invoice_id, "items": [{"payment_id": p.payment_id, "amount": p.amount,
         "payment_date": p.payment_date, "payment_reference": p.payment_reference, "remarks": p.remarks,
         "recorded_by": p.recorded_by, "created_at": p.created_at} for p in payments]}
+
+
+def school_payment_history(db: Session, actor, school_id: int, page: int = 1, page_size: int = 25) -> dict:
+    """Payment ledger for one authorized school, newest receipts first."""
+    school_for(db, actor, school_id, require_active=False)
+    query = (db.query(BillingPayment, BillingInvoice.invoice_number)
+             .join(BillingInvoice, BillingInvoice.invoice_id == BillingPayment.invoice_id)
+             .filter(BillingInvoice.school_id == school_id))
+    total = query.count()
+    rows = (query
+            .order_by(BillingPayment.payment_date.desc(), BillingPayment.payment_id.desc())
+            .offset((page - 1) * page_size).limit(page_size)
+            .all())
+    return {"school_id": school_id, "items": [{
+        "payment_id": payment.payment_id, "invoice_id": payment.invoice_id,
+        "invoice_number": invoice_number, "amount": payment.amount,
+        "payment_date": payment.payment_date, "payment_reference": payment.payment_reference,
+        "remarks": payment.remarks, "recorded_by": payment.recorded_by,
+        "created_at": payment.created_at,
+    } for payment, invoice_number in rows], "total": total, "page": page, "page_size": page_size}
 
 
 def dashboard(db: Session, actor) -> dict:

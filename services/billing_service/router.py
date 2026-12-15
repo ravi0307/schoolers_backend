@@ -11,7 +11,7 @@ from common.dependencies import (
 from repository import (
     add_payment, config_for, dashboard, generate_invoice, get_invoice, invoice_pdf,
     invoice_print_html, invoice_read, list_invoices, list_schools, payment_history,
-    preview, save_config, save_supplier, supplier_data,
+    preview, save_config, save_supplier, school_payment_history, supplier_data,
 )
 from schemas import (
     BillingConfigWrite, Cycle, InvoiceCreate, InvoiceQuery, InvoiceStatus, PaymentCreate,
@@ -50,6 +50,16 @@ def put_config(school_id: int, payload: BillingConfigWrite, db: Session = Depend
 @router.post("/schools/{school_id}/preview")
 def post_preview(school_id: int, period: PreviewRequest, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
     return preview(db, current_user, school_id, period.period_start, period.model_dump(exclude={"period_start"}, exclude_none=True))
+
+
+@router.get("/schools/{school_id}/payments")
+def get_school_payments(
+    school_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+    db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED,
+):
+    return school_payment_history(db, current_user, school_id, page, page_size)
 
 
 @router.get("/supplier")

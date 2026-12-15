@@ -216,6 +216,32 @@ class BillingServiceTests(unittest.TestCase):
         with self.assertRaises(Exception):
             billing.config_for(self.db, self.submaster, 2)
 
+    def test_school_billing_list_includes_active_student_and_monthly_estimate(self):
+        self.add_students(100)
+        self.add_students(3, active=False)
+        self.add_config(1, billing.today().replace(day=1), "15.00")
+
+        school = next(row for row in billing.list_schools(self.db, self.master)
+                      if row["school_id"] == 1)
+
+        self.assertEqual(school["student_count"], 100)
+        self.assertEqual(school["per_student_monthly_rate"], Decimal("15.00"))
+        self.assertEqual(school["estimated_monthly_charge"], Decimal("1500.00"))
+        self.assertEqual(school["minimum_monthly_charge"], Decimal("1000.00"))
+
+    def test_school_payment_history_is_scoped_to_the_authorized_school(self):
+        invoice = self.seed_invoices(count=1)[0]
+
+        client = self.client_for(self.submaster)
+        response = client.get("/api/v1/billing/schools/1/payments")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["school_id"], 1)
+        self.assertEqual(len(response.json()["items"]), 1)
+        self.assertEqual(response.json()["items"][0]["invoice_id"], invoice.invoice_id)
+        self.assertEqual(response.json()["items"][0]["invoice_number"], invoice.invoice_number)
+        self.assertEqual(client.get("/api/v1/billing/schools/2/payments").status_code, 404)
+
     def test_invoice_snapshots_numbering_duplicate_period_and_payments(self):
         self.add_students(100)
         billing.save_config(self.db, self.master, 1, BillingConfigWrite(
