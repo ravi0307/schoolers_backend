@@ -9,9 +9,9 @@ from common.email import (
     send_school_registered_email,
 )
 from common.models import School, Staff, Student, Parent, User, Mark, SchoolAuditLog
-from common.exceptions import AppError, ConflictError
+from common.exceptions import AppError, ConflictError, NotFoundError
 from common.security import generate_temp_password, hash_password, verify_password
-from common.authz import ADMIN_ROLE
+from common.authz import ADMIN_ROLE, SUBMASTER_ROLE
 from services.people_service import repository as people_repo
 
 
@@ -205,13 +205,64 @@ def list_schools(db: Session, created_by_user_id: int | None = None) -> list[Sch
     return query.order_by(School.school_id).all()
 
 
+def assign_owner(
+    db: Session,
+    school: School,
+    owner_user_id: int | None,
+    actor_user_id: int,
+    actor_role: str,
+) -> School:
+    """Assign (or clear) the Sub-Master whose billing scope contains a school.
+
+    ``schools.billing_owner_user_id`` is the dedicated field for billing
+    authorization. It is separate from ``created_by_user_id`` (operational
+    ownership for the Schools portal, notifications, etc.) so a billing handoff
+    does not grant portal access. NULL means Master-only billing. This is the
+    supported, audited way to bring a school into a Sub-Master's billing scope:
+    the target must be an existing, active Sub-Master account. Passing ``None``
+    returns the school to Master-only billing.
+    """
+    owner_username = None
+    if owner_user_id is not None:
+        owner = db.query(User).filter(User.user_id == owner_user_id).first()
+        if owner is None or owner.role != SUBMASTER_ROLE:
+            raise AppError("The billing owner must be an existing Sub-Master account")
+        if not owner.is_active:
+            raise AppError("The selected Sub-Master account is inactive")
+        owner_username = owner.username
+    school = (
+        db.query(School)
+        .filter(School.school_id == school.school_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    previous = school.billing_owner_user_id
+    school.billing_owner_user_id = owner_user_id
+    record_audit(
+        db,
+        school_id=school.school_id,
+        action="school.owner_assigned",
+        actor_user_id=actor_user_id,
+        actor_role=actor_role,
+        details={
+            "previous_owner_user_id": previous,
+            "owner_user_id": owner_user_id,
+            "owner_username": owner_username,
+        },
+    )
+    db.commit()
+    db.refresh(school)
+    return school
+
+
 def get_school(db: Session, school_id: int) -> School | None:
     return db.query(School).filter(School.school_id == school_id, School.is_active.is_(True)).first()
 
 
 def get_school_for_audit(db: Session, school_id: int) -> School | None:
     """Lookup school for audit read operations, including soft-deleted schools.
-    
+
     Keeps active/inactive schools blocked on operational routes; audit history
     remains accessible for Master and Sub-Master ownership verification.
     Sub-Master ownership is verified in the router.
@@ -297,7 +348,11 @@ def create_school(
     actor_role: str | None = None,
 ) -> School:
     data = _clean_school_data(dict(data))
-    if actor_user_id is not None:
+    # Ownership is only meaningful relative to a Sub-Master: it is the scope
+    # filter for their school list, dashboard, and school-scoped endpoints.
+    # A Master-created school has no Sub-Master owner, so it stays Master-only
+    # until a Master explicitly assigns one (PATCH /schools/{id}/owner).
+    if actor_user_id is not None and actor_role == SUBMASTER_ROLE:
         data["created_by_user_id"] = actor_user_id
     school = School(**data)
     db.add(school)
@@ -370,6 +425,12 @@ def update_school(
         .populate_existing()
         .one()
     )
+    # Re-check ownership under the row lock: a Sub-Master must still be the
+    # current owner at the moment the lock is held. If a Master transferred
+    # ownership between the initial read and this lock, the write fails.
+    if actor_user_id is not None and actor_role == SUBMASTER_ROLE:
+        if school.created_by_user_id != actor_user_id:
+            raise NotFoundError(f"School {school.school_id} not found")
     data = _clean_school_data(dict(data))
     first_name = data.get("first_name")
     last_name = data.get("last_name")
@@ -379,7 +440,7 @@ def update_school(
         if k in data and data[k] is not None and str(getattr(school, k)) != str(data[k]):
             changes.append((k, getattr(school, k), data[k]))
     # Nullable descriptor fields that can be explicitly set to null
-    nullable_descriptors = {"code", "school_type", "category", "established_year"}
+    nullable_descriptors = {"code", "school_type", "category", "established_year", "gstin"}
     for k, v in data.items():
         if v is not None:
             setattr(school, k, v)
@@ -483,6 +544,18 @@ def delete_school(
     actor_user_id: int | None = None,
     actor_role: str | None = None,
 ) -> None:
+    # Acquire the row lock and re-check ownership (Sub-Master must still own
+    # the school at lock time) before proceeding with the cascade.
+    school = (
+        db.query(School)
+        .filter(School.school_id == school.school_id)
+        .with_for_update()
+        .populate_existing()
+        .one()
+    )
+    if actor_user_id is not None and actor_role == SUBMASTER_ROLE:
+        if school.created_by_user_id != actor_user_id:
+            raise NotFoundError(f"School {school.school_id} not found")
     # Removing a school must take its whole people tree offline: staff (and the
     # teacher/pilot/login records synced from them), students, teachers and
     # parents, plus every login account that belongs to the school (admin,

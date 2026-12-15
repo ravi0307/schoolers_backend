@@ -94,6 +94,7 @@ ROUTE_MAP = {
     "reports": "reports",
     "accounts": "accounts",
     "support": "support",
+    "billing": "billing",
 }
 
 # Service-to-service calls must use the Compose network directly, not host

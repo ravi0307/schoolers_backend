@@ -15,6 +15,7 @@ EXPECTED_SERVICES = {
     "attendance_service",
     "auth_service",
     "barter_service",
+    "billing_service",
     "communication_service",
     "leave_service",
     "marks_service",

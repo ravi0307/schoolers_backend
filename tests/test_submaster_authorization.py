@@ -45,7 +45,7 @@ from common.dependencies import (
 )
 from common.exception_handlers import register_exception_handlers
 from common.exceptions import ForbiddenError
-from common.models import CheckConstraint, School, Staff, User
+from common.models import CheckConstraint, School, SchoolAuditLog, Staff, User
 from common.permissions import PERMISSIONS, check_permission
 from common.enums import Role
 from common.security import create_access_token, hash_password
@@ -580,6 +580,53 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         admin = self.client.patch(
             "/notifications/999999/read", headers=self.admin1_headers)
         self.assertEqual(admin.status_code, 404)
+
+    # -- 4b. billing ownership assignment ---------------------------------
+
+    def test_master_assigns_a_preexisting_school_to_a_submaster_and_audits_it(self):
+        # Schools created before the billing rollout start unowned (Master-only).
+        self.assertIsNone(
+            self.db.query(School).filter_by(school_id=1).one().billing_owner_user_id)
+
+        response = self.client.patch("/schools/1/owner", json={"owner_user_id": 2},
+                                     headers=self.master_headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["billing_owner_user_id"], 2)
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.query(School).filter_by(school_id=1).one().billing_owner_user_id, 2)
+        # created_by_user_id should remain unchanged (separate operational ownership)
+        self.assertIsNone(
+            self.db.query(School).filter_by(school_id=1).one().created_by_user_id)
+        audit_row = (self.db.query(SchoolAuditLog)
+                     .filter_by(action="school.owner_assigned")
+                     .order_by(SchoolAuditLog.audit_id.desc()).first())
+        self.assertEqual(audit_row.details["owner_user_id"], 2)
+        self.assertIsNone(audit_row.details["previous_owner_user_id"])
+        self.assertEqual(audit_row.actor_user_id, 1)
+
+        # An explicit null returns the school to Master-only.
+        cleared = self.client.patch("/schools/1/owner", json={"owner_user_id": None},
+                                    headers=self.master_headers)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertIsNone(cleared.json()["billing_owner_user_id"])
+
+    def test_owner_assignment_is_master_only_and_validates_the_target(self):
+        # A Sub-Master must not be able to grant ownership, not even to self.
+        self.assertEqual(self.client.patch(
+            "/schools/1/owner", json={"owner_user_id": 2},
+            headers=self.sub_headers).status_code, 403)
+        # An Admin is not a Sub-Master and cannot own a billing scope.
+        self.assertEqual(self.client.patch(
+            "/schools/1/owner", json={"owner_user_id": 101},
+            headers=self.master_headers).status_code, 400)
+        # A deactivated Sub-Master cannot take a school over.
+        user = self.db.query(User).filter_by(user_id=2).one()
+        user.is_active = False
+        self.db.commit()
+        self.assertEqual(self.client.patch(
+            "/schools/1/owner", json={"owner_user_id": 2},
+            headers=self.master_headers).status_code, 400)
 
     # -- 5. model-level parity --------------------------------------------
 

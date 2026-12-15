@@ -1,7 +1,31 @@
+import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+# Same format the billing service enforces before a GSTIN is used for GST
+# selection, so a school can never be saved with a value invoicing will reject.
+_GSTIN_PATTERN = re.compile(r"\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]")
+
+
+def normalize_gstin(value: str | None) -> str | None:
+    """Upper-case and validate a school GSTIN; blank values become None.
+
+    Runs as a ``mode="before"`` validator, so the raw request value can be any
+    JSON type. Non-strings are rejected here (a bare ``123`` would otherwise
+    raise ``AttributeError`` on ``.strip()`` and surface as a 500).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid GSTIN")
+    cleaned = value.strip().upper()
+    if not cleaned:
+        return None
+    if len(cleaned) != 15 or not _GSTIN_PATTERN.fullmatch(cleaned):
+        raise ValueError("Enter a valid GSTIN")
+    return cleaned
 
 
 class SchoolBase(BaseModel):
@@ -14,6 +38,7 @@ class SchoolBase(BaseModel):
     pincode: str
     city: str
     state: str
+    gstin: str | None = Field(default=None, max_length=15)
     country: str = "India"
     primary_contact: str
     alternative_contact: str | None = Field(
@@ -46,6 +71,15 @@ class SchoolCreate(SchoolBase):
     examinations_enabled: bool = False
     status: Literal["Active", "Inactive"] = "Active"
 
+    @field_validator("gstin", mode="before")
+    @classmethod
+    def gstin_format(cls, value):
+        # Runs before the length constraint so surrounding whitespace is
+        # stripped instead of counting towards the 15-character limit. Kept on
+        # the write models only: a legacy row that predates validation must
+        # still serialise through SchoolRead.
+        return normalize_gstin(value)
+
 
 class SchoolUpdate(BaseModel):
     name: str | None = None
@@ -57,6 +91,7 @@ class SchoolUpdate(BaseModel):
     pincode: str | None = None
     city: str | None = None
     state: str | None = None
+    gstin: str | None = Field(default=None, max_length=15)
     country: str | None = None
     primary_contact: str | None = None
     alternative_contact: str | None = Field(
@@ -71,6 +106,12 @@ class SchoolUpdate(BaseModel):
     first_name: str | None = None
     last_name: str | None = None
     logo_url: str | None = None
+
+    @field_validator("gstin", mode="before")
+    @classmethod
+    def gstin_format(cls, value):
+        # See SchoolCreate.gstin_format: write models only.
+        return normalize_gstin(value)
 
 
 class FeatureFlags(BaseModel):
@@ -124,9 +165,27 @@ class SchoolRead(SchoolBase):
     library_enabled: bool
     fees_enabled: bool
     salary_enabled: bool
+    # The Sub-Master whose billing scope contains this school. NULL means
+    # Master-only: pre-existing schools keep NULL until a Master assigns them.
+    # This is the dedicated billing ownership field, separate from created_by_user_id
+    # (which tracks operational/portal ownership).
+    billing_owner_user_id: int | None = None
+    created_by_user_id: int | None = None
 
     class Config:
         from_attributes = True
+
+
+class SchoolOwnerUpdate(BaseModel):
+    """Master-only reassignment of a school's Sub-Master billing owner.
+
+    ``null`` clears ownership, returning the school to Master-only, which is
+    also where schools created before the billing rollout start.
+    The field is required so an empty/misspelled request is rejected rather
+    than silently clearing the owner; an explicit ``null`` still clears.
+    """
+
+    owner_user_id: int | None = Field(..., ge=1)
 
 
 class SchoolStats(BaseModel):

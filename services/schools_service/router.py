@@ -5,7 +5,9 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.authz import SUBMASTER_ROLE
 from common.authz import is_school_admin
-from common.dependencies import require_role, require_examinations_enabled, CurrentUser
+from common.dependencies import (
+    require_active_master_only, require_role, require_examinations_enabled, CurrentUser,
+)
 from common.exceptions import NotFoundError, ForbiddenError, AppError
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
@@ -21,7 +23,7 @@ import repository as repo
 from common.models import School
 from schemas import (
     SchoolCreate, SchoolUpdate, SchoolRead, FeatureFlags, SchoolStatusUpdate, SchoolStats,
-    MarkingSystemUpdate, SchoolFeatures, SchoolAuditRead,
+    MarkingSystemUpdate, SchoolFeatures, SchoolAuditRead, SchoolOwnerUpdate,
 )
 
 router = APIRouter(prefix="/schools", tags=["schools"])
@@ -65,6 +67,22 @@ def _require_school(db: Session, school_id: int, current_user: CurrentUser) -> S
         raise NotFoundError(f"School {school_id} not found")
     if is_school_admin(current_user.role) and current_user.school_id != school_id:
         raise ForbiddenError("Not allowed to access this school")
+    return school
+
+
+def _require_school_for_owner_assignment(db: Session, school_id: int, current_user: CurrentUser) -> School:
+    """Resolve a school for Master-only owner reassignment.
+
+    Unlike _require_school, this includes soft-deleted schools so a Master
+    can hand off billing for a school whose operational life has ended but
+    whose invoices are still payable and scoped. Only Master is allowed here
+    (the dependency enforces require_active_master_only).
+    """
+    school = repo.get_school_for_audit(db, school_id)
+    if not school:
+        raise NotFoundError(f"School {school_id} not found")
+    # Master can manage any school including soft-deleted; Sub-Master cannot
+    # reach this endpoint at all due to require_active_master_only.
     return school
 
 
@@ -230,6 +248,32 @@ def update_school(
     return updated
 
 
+@router.patch("/{school_id}/owner", response_model=SchoolRead)
+def assign_school_owner(
+    school_id: int,
+    payload: SchoolOwnerUpdate,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_active_master_only),
+):
+    """Master-only: put a school into (or out of) a Sub-Master's billing scope.
+
+    Schools that predate the billing rollout have no owner and are Master-only;
+    this audited assignment is how one is handed to a Sub-Master without
+    direct database access. A deactivated caller is rejected even if their
+    token is still valid, because this changes who can see a school.
+    Soft-deleted schools are included so their retained invoices can be
+    reassigned to another delegate.
+    """
+    school = _require_school_for_owner_assignment(db, school_id, current_user)
+    return repo.assign_owner(
+        db,
+        school,
+        payload.owner_user_id,
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+    )
+
+
 @router.patch("/{school_id}/marking-system", response_model=SchoolRead)
 def update_marking_system(
     school_id: int,
@@ -360,7 +404,7 @@ def get_audit(
     current_user: CurrentUser = Depends(require_role("master")),
 ):
     """Recent sensitive operations on one school, newest first (scoped).
-    
+
     Allows reading audit history for soft-deleted schools (deactivation is
     label-only, never blocks login/API access).
     """
