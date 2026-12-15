@@ -1,33 +1,42 @@
 -- Billing and immutable invoice snapshots. Existing school data is preserved.
 --
 -- Order matters: run this migration BEFORE deploying the updated services.
--- The shared School model now maps schools.gstin and
--- schools.created_by_user_id, so every service that queries schools (not only
--- billing) fails with UndefinedColumn until these columns exist. The script is
--- idempotent and does not require the new code, so applying it to the running
--- deployment first is safe.
+-- The shared School model now maps schools.gstin, schools.created_by_user_id,
+-- and schools.billing_owner_user_id, so every service that queries schools
+-- (not only billing) fails with UndefinedColumn until these columns exist. The
+-- script is idempotent and does not require the new code, so applying it to
+-- the running deployment first is safe.
 ALTER TABLE IF EXISTS schoolers.schools
     ADD COLUMN IF NOT EXISTS gstin VARCHAR(15),
-    ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER;
+    ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER,
+    ADD COLUMN IF NOT EXISTS billing_owner_user_id INTEGER;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='schools_created_by_user_id_fkey'
       AND conrelid='schoolers.schools'::regclass) THEN
     ALTER TABLE schoolers.schools ADD CONSTRAINT schools_created_by_user_id_fkey
       FOREIGN KEY (created_by_user_id) REFERENCES schoolers.users(user_id) ON DELETE SET NULL;
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='schools_billing_owner_user_id_fkey'
+      AND conrelid='schoolers.schools'::regclass) THEN
+    ALTER TABLE schoolers.schools ADD CONSTRAINT schools_billing_owner_user_id_fkey
+      FOREIGN KEY (billing_owner_user_id) REFERENCES schoolers.users(user_id) ON DELETE SET NULL;
+  END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
   ON schoolers.schools(created_by_user_id);
+CREATE INDEX IF NOT EXISTS ix_schools_billing_owner_user_id
+  ON schoolers.schools(billing_owner_user_id);
 
 -- No automatic backfill on purpose. Ownership cannot be inferred from the old
 -- schema: a school may have been created by Master or by a Sub-Master whose
 -- account has since been renamed or removed. Guessing would hand a school's
--- invoices to the wrong Sub-Master. Pre-existing rows therefore keep
--- created_by_user_id NULL, which leaves them Master-only (a Sub-Master's
--- list/dashboard/endpoints never match a NULL owner). Assign them explicitly
--- through the audited Master action PATCH /schools/{school_id}/owner once
--- ownership is verified. For a bulk rollout, run that call per school from a
--- verified list -- never a blanket UPDATE here.
+-- invoices to the wrong Sub-Master. Pre-existing rows therefore keep both
+-- created_by_user_id and billing_owner_user_id NULL, which leaves them
+-- Master-only for both operational and billing purposes. Assign billing
+-- ownership explicitly through the audited Master action
+-- PATCH /schools/{school_id}/owner once ownership is verified. For a bulk
+-- rollout, run that call per school from a verified list -- never a blanket
+-- UPDATE here.
 
 CREATE TABLE IF NOT EXISTS schoolers.school_billing_configs (
     config_id SERIAL PRIMARY KEY,

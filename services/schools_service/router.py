@@ -70,6 +70,22 @@ def _require_school(db: Session, school_id: int, current_user: CurrentUser) -> S
     return school
 
 
+def _require_school_for_owner_assignment(db: Session, school_id: int, current_user: CurrentUser) -> School:
+    """Resolve a school for Master-only owner reassignment.
+
+    Unlike _require_school, this includes soft-deleted schools so a Master
+    can hand off billing for a school whose operational life has ended but
+    whose invoices are still payable and scoped. Only Master is allowed here
+    (the dependency enforces require_active_master_only).
+    """
+    school = repo.get_school_for_audit(db, school_id)
+    if not school:
+        raise NotFoundError(f"School {school_id} not found")
+    # Master can manage any school including soft-deleted; Sub-Master cannot
+    # reach this endpoint at all due to require_active_master_only.
+    return school
+
+
 async def _save_school_logo(
     school_id: int,
     file: UploadFile,
@@ -245,8 +261,10 @@ def assign_school_owner(
     this audited assignment is how one is handed to a Sub-Master without
     direct database access. A deactivated caller is rejected even if their
     token is still valid, because this changes who can see a school.
+    Soft-deleted schools are included so their retained invoices can be
+    reassigned to another delegate.
     """
-    school = _require_school(db, school_id, current_user)
+    school = _require_school_for_owner_assignment(db, school_id, current_user)
     return repo.assign_owner(
         db,
         school,

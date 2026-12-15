@@ -58,6 +58,9 @@ def school_for(db: Session, actor, school_id: int, lock: bool = False, require_a
     ``require_active`` stays True for configuration, previews and new invoices.
     Historical billing (invoice detail, PDF, print, payments) passes False so a
     school that was later deactivated keeps its invoices reachable.
+
+    Billing scope uses ``billing_owner_user_id`` (separate from operational
+    ``created_by_user_id``) so a billing handoff does not grant portal access.
     """
     query = db.query(School).filter(School.school_id == school_id)
     if require_active:
@@ -66,7 +69,7 @@ def school_for(db: Session, actor, school_id: int, lock: bool = False, require_a
         # Non-privileged roles are denied by the router before reaching here.
         raise ForbiddenError("Billing is restricted to Master and Submaster users")
     if actor.role == "submaster":
-        query = query.filter(School.created_by_user_id == actor.user_id)
+        query = query.filter(School.billing_owner_user_id == actor.user_id)
     if lock:
         query = query.with_for_update()
     school = query.first()
@@ -82,12 +85,15 @@ def scoped_school_ids(db: Session, actor, active_only: bool = False) -> list[int
     ``active_only`` is used for configuration and school counts. Invoice
     listing and dashboard totals leave it False so retained invoices of
     deactivated (soft-deleted) schools stay visible and payable.
+
+    Billing scope uses ``billing_owner_user_id`` (separate from operational
+    ``created_by_user_id``) so a billing handoff does not grant portal access.
     """
     query = db.query(School.school_id)
     if active_only:
         query = query.filter(School.is_active.is_(True))
     if actor.role == "submaster":
-        query = query.filter(School.created_by_user_id == actor.user_id)
+        query = query.filter(School.billing_owner_user_id == actor.user_id)
     return [row[0] for row in query.all()]
 
 
@@ -599,7 +605,25 @@ def list_invoices(db: Session, actor, query: InvoiceQuery) -> dict:
 
 
 def add_payment(db: Session, actor, invoice_id: int, payload: PaymentCreate) -> dict:
-    invoice = get_invoice(db, actor, invoice_id)
+    # Lock the school first (consistent order: school then invoice) so this
+    # serializes with assign_owner which also locks the school row.
+    invoice = db.query(BillingInvoice).filter_by(invoice_id=invoice_id).first()
+    if invoice is None:
+        raise NotFoundError("Invoice not found")
+    # Authorization: check the actor's scope while holding the school lock.
+    # This prevents a race where assign_owner transfers ownership between the
+    # check and the payment commit.
+    school = (
+        db.query(School)
+        .filter(School.school_id == invoice.school_id)
+        .with_for_update()
+        .first()
+    )
+    if school is None:
+        raise NotFoundError("Invoice not found")
+    if actor.role == "submaster" and school.billing_owner_user_id != actor.user_id:
+        raise NotFoundError("Invoice not found")
+    # Now lock the invoice for the payment update.
     invoice = db.query(BillingInvoice).filter_by(invoice_id=invoice_id).with_for_update().one()
     if payload.payment_date > today():
         raise AppError("Payment date cannot be in the future")

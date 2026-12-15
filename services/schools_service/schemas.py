@@ -167,6 +167,9 @@ class SchoolRead(SchoolBase):
     salary_enabled: bool
     # The Sub-Master whose billing scope contains this school. NULL means
     # Master-only: pre-existing schools keep NULL until a Master assigns them.
+    # This is the dedicated billing ownership field, separate from created_by_user_id
+    # (which tracks operational/portal ownership).
+    billing_owner_user_id: int | None = None
     created_by_user_id: int | None = None
 
     class Config:
@@ -178,9 +181,11 @@ class SchoolOwnerUpdate(BaseModel):
 
     ``null`` clears ownership, returning the school to Master-only, which is
     also where schools created before the billing rollout start.
+    The field is required so an empty/misspelled request is rejected rather
+    than silently clearing the owner; an explicit ``null`` still clears.
     """
 
-    owner_user_id: int | None = Field(default=None, ge=1)
+    owner_user_id: int | None = Field(..., ge=1)
 
 
 class SchoolStats(BaseModel):

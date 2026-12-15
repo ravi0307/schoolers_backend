@@ -586,15 +586,18 @@ class SubMasterAuthorizationTests(unittest.TestCase):
     def test_master_assigns_a_preexisting_school_to_a_submaster_and_audits_it(self):
         # Schools created before the billing rollout start unowned (Master-only).
         self.assertIsNone(
-            self.db.query(School).filter_by(school_id=1).one().created_by_user_id)
+            self.db.query(School).filter_by(school_id=1).one().billing_owner_user_id)
 
         response = self.client.patch("/schools/1/owner", json={"owner_user_id": 2},
                                      headers=self.master_headers)
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["created_by_user_id"], 2)
+        self.assertEqual(response.json()["billing_owner_user_id"], 2)
         self.db.expire_all()
         self.assertEqual(
-            self.db.query(School).filter_by(school_id=1).one().created_by_user_id, 2)
+            self.db.query(School).filter_by(school_id=1).one().billing_owner_user_id, 2)
+        # created_by_user_id should remain unchanged (separate operational ownership)
+        self.assertIsNone(
+            self.db.query(School).filter_by(school_id=1).one().created_by_user_id)
         audit_row = (self.db.query(SchoolAuditLog)
                      .filter_by(action="school.owner_assigned")
                      .order_by(SchoolAuditLog.audit_id.desc()).first())
@@ -606,7 +609,7 @@ class SubMasterAuthorizationTests(unittest.TestCase):
         cleared = self.client.patch("/schools/1/owner", json={"owner_user_id": None},
                                     headers=self.master_headers)
         self.assertEqual(cleared.status_code, 200, cleared.text)
-        self.assertIsNone(cleared.json()["created_by_user_id"])
+        self.assertIsNone(cleared.json()["billing_owner_user_id"])
 
     def test_owner_assignment_is_master_only_and_validates_the_target(self):
         # A Sub-Master must not be able to grant ownership, not even to self.

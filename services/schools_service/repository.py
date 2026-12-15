@@ -214,11 +214,13 @@ def assign_owner(
 ) -> School:
     """Assign (or clear) the Sub-Master whose billing scope contains a school.
 
-    ``schools.created_by_user_id`` only became meaningful for Sub-Master scoping
-    with the billing rollout, so schools that existed before it have a NULL
-    owner and stay Master-only. This is the supported, audited way to bring one
-    of those into a Sub-Master's scope: the target must be an existing, active
-    Sub-Master account. Passing ``None`` returns the school to Master-only.
+    ``schools.billing_owner_user_id`` is the dedicated field for billing
+    authorization. It is separate from ``created_by_user_id`` (operational
+    ownership for the Schools portal, notifications, etc.) so a billing handoff
+    does not grant portal access. NULL means Master-only billing. This is the
+    supported, audited way to bring a school into a Sub-Master's billing scope:
+    the target must be an existing, active Sub-Master account. Passing ``None``
+    returns the school to Master-only billing.
     """
     owner_username = None
     if owner_user_id is not None:
@@ -235,8 +237,8 @@ def assign_owner(
         .populate_existing()
         .one()
     )
-    previous = school.created_by_user_id
-    school.created_by_user_id = owner_user_id
+    previous = school.billing_owner_user_id
+    school.billing_owner_user_id = owner_user_id
     record_audit(
         db,
         school_id=school.school_id,

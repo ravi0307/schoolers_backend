@@ -108,6 +108,11 @@ class School(AuditColumnsMixin, Base):
     # Master created), so a Sub-Master cannot see it. SET NULL on user removal
     # means deleting a privileged account never deletes a school.
     created_by_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    # Billing ownership: a separate field so a billing handoff does not grant
+    # operational access (edit, delete, notifications). A Sub-Master whose
+    # billing_owner_user_id matches can bill the school but not manage it.
+    # NULL means Master-only billing. SET NULL on user removal.
+    billing_owner_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
     # Tracks whether any feature flag has been explicitly set by a Master.
     # Used by the one-time backfill to distinguish untouched schools from
     # explicitly disabled ones. Default false, set to true on first feature change.

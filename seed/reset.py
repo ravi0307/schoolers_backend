@@ -91,12 +91,14 @@ KEEP_MASTER_USERS = "role IN ('master', 'submaster')"
 # reject row-level DELETE through the immutability trigger, and
 # billing_invoices.school_id references schools with ON DELETE RESTRICT, so the
 # school delete below would otherwise fail once an invoice exists.
+# billing_supplier_config is a platform-wide singleton (config_id=1) and is
+# deliberately excluded from the tenant reset — removing it would erase the
+# issuing identity and tax defaults needed for invoice previews/creation.
 BILLING_TABLES: list[str] = [
     "billing_audit_logs",
     "billing_payments",
     "billing_invoices",
     "billing_invoice_sequences",
-    "billing_supplier_config",
     "school_billing_configs",
 ]
 
@@ -121,6 +123,13 @@ def _full(table: str) -> str:
     return f"{SCHEMA}.{table}"
 
 
+def _table_exists(conn, table: str) -> bool:
+    """Check if a table exists in the current schema."""
+    return conn.execute(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = :schema AND table_name = :table)"
+    ), {"schema": SCHEMA, "table": table}).scalar_one()
+
+
 def count_rows(conn, table: str) -> int:
     if table == "users":
         return conn.execute(text(
@@ -132,7 +141,10 @@ def count_rows(conn, table: str) -> int:
 def counts(conn) -> list[TableCount]:
     out = []
     for table in BILLING_TABLES + TENANT_TABLES:
-        out.append(TableCount(table, count_rows(conn, table)))
+        if _table_exists(conn, table):
+            out.append(TableCount(table, count_rows(conn, table)))
+        else:
+            out.append(TableCount(table, 0))
     out.append(TableCount("users(master, kept)", conn.execute(text(
         f"SELECT count(*) FROM {_full('users')} WHERE {KEEP_MASTER_USERS}"
     )).scalar_one()))
@@ -175,13 +187,20 @@ def clear_billing(conn) -> dict[str, int]:
     TRUNCATE is used deliberately: it is the guarded maintenance path that the
     invoice immutability trigger does not block (it only fires for row-level
     DELETE), and it drops the ON DELETE RESTRICT reference from invoices so the
-    schools delete can proceed.
+    schools delete can proceed. Tables that don't exist (pre-billing schema)
+    are skipped.
     """
     cleared: dict[str, int] = {}
+    existing_tables = []
     for table in BILLING_TABLES:
-        cleared[table] = count_rows(conn, table)
-    tables = ", ".join(_full(table) for table in BILLING_TABLES)
-    conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY"))
+        if _table_exists(conn, table):
+            cleared[table] = count_rows(conn, table)
+            existing_tables.append(table)
+        else:
+            cleared[table] = 0
+    if existing_tables:
+        tables = ", ".join(_full(table) for table in existing_tables)
+        conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY"))
     return cleared
 
 
