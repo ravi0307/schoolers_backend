@@ -9,7 +9,7 @@ from common.email import (
     send_school_registered_email,
 )
 from common.models import School, Staff, Student, Parent, User, Mark, SchoolAuditLog
-from common.exceptions import AppError, ConflictError
+from common.exceptions import AppError, ConflictError, NotFoundError
 from common.security import generate_temp_password, hash_password, verify_password
 from common.authz import ADMIN_ROLE, SUBMASTER_ROLE
 from services.people_service import repository as people_repo
