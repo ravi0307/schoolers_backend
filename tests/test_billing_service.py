@@ -4,6 +4,7 @@ import unittest
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
@@ -76,6 +77,11 @@ class BillingServiceTests(unittest.TestCase):
 
     def setUp(self):
         self.db = self.Session()
+        self.invoice_email_dispatch = patch.object(
+            billing, "send_billing_invoice_email", return_value=True
+        )
+        self.mock_invoice_email = self.invoice_email_dispatch.start()
+        self.addCleanup(self.invoice_email_dispatch.stop)
         for name in reversed(TABLES):
             self.db.execute(Base.metadata.tables[name].delete())
         self.db.commit()
@@ -251,6 +257,43 @@ class BillingServiceTests(unittest.TestCase):
             amount="1270.00", payment_date=billing.today(), payment_reference="TX-2"))
         self.assertEqual(len(full["items"]), 2)
         self.assertEqual(billing.invoice_read(self.db, self.master, stored)["payment_status"], "paid")
+
+    def test_invoice_generation_dispatches_email_to_school_primary_contact(self):
+        period = billing.today().replace(day=1)
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=period, due_date=period + timedelta(days=20)))
+
+        self.mock_invoice_email.assert_called_once()
+        email = self.mock_invoice_email.call_args.kwargs
+        self.assertEqual(email["invoice_id"], invoice["invoice_id"])
+        self.assertEqual(email["invoice_number"], invoice["invoice_number"])
+        self.assertEqual(email["school_name"], "Blue Horizon")
+        self.assertEqual(email["recipients"], ["school@example.test"])
+        self.assertEqual(email["total_amount"], invoice["total_amount"])
+        self.assertEqual(email["db"], self.db)
+
+    def test_invoice_remains_created_when_email_dispatch_fails(self):
+        self.mock_invoice_email.side_effect = RuntimeError("SMTP unavailable")
+        period = billing.today().replace(day=1)
+
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=period, due_date=period + timedelta(days=20)))
+
+        self.assertIsNotNone(
+            self.db.query(BillingInvoice).filter_by(invoice_id=invoice["invoice_id"]).one_or_none()
+        )
+        self.mock_invoice_email.assert_called_once()
+
+    def test_invoice_email_is_skipped_without_school_primary_email(self):
+        self.school.primary_email = ""
+        self.db.commit()
+        period = billing.today().replace(day=1)
+
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=period, due_date=period + timedelta(days=20)))
+
+        self.assertIsNotNone(invoice["invoice_id"])
+        self.mock_invoice_email.assert_not_called()
 
     def test_config_enforces_fixed_floor_and_invalid_cycle_pair(self):
         with self.assertRaises(Exception):
