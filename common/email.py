@@ -191,6 +191,51 @@ def send_parent_notification_email(
     )
 
 
+def send_billing_invoice_email(
+    invoice_id: int,
+    invoice_number: str,
+    school_name: str,
+    recipients: list[str],
+    invoice_date,
+    period_start,
+    period_end,
+    due_date,
+    total_amount,
+    *,
+    db,
+) -> bool:
+    """Notify a school's billing contact after an invoice is generated.
+
+    Invoice mail is outbox-backed and keyed to the persisted invoice id, so a
+    request retry cannot create duplicate mail and failed deliveries remain
+    visible/retryable without rolling back the invoice.
+    """
+    subject = platform_subject(f"Invoice {collapse(invoice_number)}")
+    text, html = render_email(
+        greeting="Hello,",
+        paragraphs=[
+            f"A new invoice has been generated for {collapse(school_name)}.",
+        ],
+        details=[
+            f"Invoice number: {collapse(invoice_number)}",
+            f"Invoice date: {invoice_date}",
+            f"Billing period: {period_start} to {period_end}",
+            f"Due date: {due_date}",
+            f"Total payable: INR {total_amount}",
+        ],
+        closing="Please sign in to the Schoolers portal to review and download the invoice.",
+        signature=platform_signature(),
+    )
+    return _deliver(
+        db,
+        recipients,
+        subject,
+        text,
+        html,
+        idempotency_key=f"billing-invoice:{invoice_id}",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Account-lifecycle notifications (best-effort)
 # ---------------------------------------------------------------------------

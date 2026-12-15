@@ -2,6 +2,7 @@ from calendar import monthrange
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from html import escape
+import logging
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, case, func, or_
@@ -10,6 +11,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from common.authz import is_master_like
+from common.email import send_billing_invoice_email
 from common.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
 from common.models import (
     BillingAuditLog, BillingInvoice, BillingInvoiceSequence, BillingPayment,
@@ -30,6 +32,7 @@ DEFAULT_GST = Decimal("18.00")
 # accepted at request time but the multiplied amount must still fit.
 MAX_SNAPSHOT_AMOUNT = Decimal("9999999999.99")
 MAX_TOTAL_AMOUNT = Decimal("999999999999.99")
+logger = logging.getLogger(__name__)
 
 
 def today() -> date:
@@ -466,7 +469,24 @@ def generate_invoice(db: Session, actor, payload: InvoiceCreate) -> dict:
           new={"invoice_number": number, "period_start": values["period_start"].isoformat(), "period_end": values["period_end"].isoformat(), "total_amount": str(values["total_amount"])})
     db.commit()
     db.refresh(invoice)
-    return invoice_read(db, actor, invoice)
+    result = invoice_read(db, actor, invoice)
+    if school.primary_email:
+        try:
+            send_billing_invoice_email(
+                invoice_id=invoice.invoice_id,
+                invoice_number=invoice.invoice_number,
+                school_name=school.name,
+                recipients=[school.primary_email],
+                invoice_date=invoice.invoice_date,
+                period_start=invoice.period_start,
+                period_end=invoice.period_end,
+                due_date=invoice.due_date,
+                total_amount=invoice.total_amount,
+                db=db,
+            )
+        except Exception:  # noqa: BLE001 - email must not undo a committed invoice
+            logger.exception("Invoice %s was generated but its email dispatch failed", invoice.invoice_id)
+    return result
 
 
 def _valid_gstin(value: str) -> bool:
