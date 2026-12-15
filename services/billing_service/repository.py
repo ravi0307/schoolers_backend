@@ -141,9 +141,14 @@ def _effective_configs(db: Session, school_ids: list[int],
 
 
 def list_schools(db: Session, actor) -> list[dict]:
+    """Active schools the actor may bill.
+
+    Uses ``billing_owner_user_id`` (not ``created_by_user_id``) so a billing
+    handoff from Sub-Master A to B is reflected immediately in the list.
+    """
     query = db.query(School).filter(School.is_active.is_(True))
     if actor.role == "submaster":
-        query = query.filter(School.created_by_user_id == actor.user_id)
+        query = query.filter(School.billing_owner_user_id == actor.user_id)
     rows = query.order_by(School.name, School.school_id).all()
     configs = _effective_configs(db, [s.school_id for s in rows])
     return [{"school_id": s.school_id, "name": s.name, "city": s.city, "state": s.state,

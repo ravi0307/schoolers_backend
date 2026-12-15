@@ -88,10 +88,12 @@ class BillingServiceTests(unittest.TestCase):
         ])
         self.school = School(school_id=1, name="Blue Horizon", address="12 School Road", pincode="560001",
             city="Bengaluru", state="Karnataka", country="India", primary_contact="9999999999",
-            primary_email="school@example.test", status="Active", is_active=True, created_by_user_id=8)
+            primary_email="school@example.test", status="Active", is_active=True,
+            created_by_user_id=8, billing_owner_user_id=8)
         self.other_school = School(school_id=2, name="Other School", address="Other Road", pincode="110001",
             city="Delhi", state="Delhi", country="India", primary_contact="8888888888",
-            primary_email="other@example.test", status="Active", is_active=True, created_by_user_id=9)
+            primary_email="other@example.test", status="Active", is_active=True,
+            created_by_user_id=9, billing_owner_user_id=9)
         self.db.add_all([self.school, self.other_school])
         self.db.add(BillingSupplierConfig(config_id=1, supplier_name="Schoolers Pvt Ltd", supplier_address="Registered Office",
             supplier_state="Karnataka", supplier_state_code="29", default_gst_rate=Decimal("18.00")))
