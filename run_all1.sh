@@ -41,6 +41,7 @@ services=(
     media_service
     accounts_service
     support_service
+    billing_service
 )
 ports=(
     8001
@@ -61,10 +62,11 @@ ports=(
     8016
     8017
     8018
+    8019
 )
 
 stop_services() {
-    echo "Stopping Schoolers gateway and microservices on their ports (8000-8018)..."
+    echo "Stopping Schoolers gateway and microservices on their ports (8000-8019)..."
     # Kill only processes actually listening on this stack's ports so unrelated
     # uvicorn apps started by the user in other projects are left alone.
     for port in 8000 "${ports[@]}"; do

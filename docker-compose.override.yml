@@ -58,3 +58,5 @@ services:
     <<: *host_database
   reports_service:
     <<: *host_database
+  billing_service:
+    <<: *host_database

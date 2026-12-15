@@ -10,9 +10,16 @@ _GSTIN_PATTERN = re.compile(r"\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]")
 
 
 def normalize_gstin(value: str | None) -> str | None:
-    """Upper-case and validate a school GSTIN; blank values become None."""
+    """Upper-case and validate a school GSTIN; blank values become None.
+
+    Runs as a ``mode="before"`` validator, so the raw request value can be any
+    JSON type. Non-strings are rejected here (a bare ``123`` would otherwise
+    raise ``AttributeError`` on ``.strip()`` and surface as a 500).
+    """
     if value is None:
         return None
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid GSTIN")
     cleaned = value.strip().upper()
     if not cleaned:
         return None
@@ -158,9 +165,22 @@ class SchoolRead(SchoolBase):
     library_enabled: bool
     fees_enabled: bool
     salary_enabled: bool
+    # The Sub-Master whose billing scope contains this school. NULL means
+    # Master-only: pre-existing schools keep NULL until a Master assigns them.
+    created_by_user_id: int | None = None
 
     class Config:
         from_attributes = True
+
+
+class SchoolOwnerUpdate(BaseModel):
+    """Master-only reassignment of a school's Sub-Master billing owner.
+
+    ``null`` clears ownership, returning the school to Master-only, which is
+    also where schools created before the billing rollout start.
+    """
+
+    owner_user_id: int | None = Field(default=None, ge=1)
 
 
 class SchoolStats(BaseModel):

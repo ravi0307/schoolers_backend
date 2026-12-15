@@ -2561,7 +2561,15 @@ class BillingPayment(AuditColumnsMixin, Base):
     __table_args__ = (
         CheckConstraint("amount > 0", name="billing_payment_amount_positive_check"),
         Index("idx_billing_payment_invoice", "invoice_id"),
-        Index("uq_billing_payment_fingerprint", "invoice_id", "payment_date", "amount", func.coalesce(payment_reference, ""), unique=True),
+        # A payment reference identifies a submission, so only referenced
+        # payments can be duplicates: two unreferenced cash payments of the same
+        # amount on the same day are separate receipts and must both persist.
+        Index(
+            "uq_billing_payment_reference", "invoice_id", "payment_date", "amount", "payment_reference",
+            unique=True,
+            postgresql_where=text("payment_reference IS NOT NULL"),
+            sqlite_where=text("payment_reference IS NOT NULL"),
+        ),
     )
 
 

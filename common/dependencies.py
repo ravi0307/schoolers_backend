@@ -79,6 +79,46 @@ def require_master_only(current_user: CurrentUser = Depends(get_current_user)) -
     return current_user
 
 
+def require_active_account(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CurrentUser:
+    """Dependency: reject a token whose account was deactivated after it was issued.
+
+    Access tokens stay valid until they expire (eight hours by default), so a
+    state-changing endpoint cannot rely on the role claim alone: the account is
+    re-checked against the database before the write is allowed.
+    """
+    from common.models import User
+
+    user = db.query(User).filter(User.user_id == current_user.user_id).first()
+    if user is None or not user.is_active:
+        raise UnauthorizedError("This account is no longer active")
+    return current_user
+
+
+def require_active_role(*allowed_roles: str):
+    """Dependency factory: require_role plus a live account check.
+
+    Use on mutations that must stop working as soon as the account is
+    deactivated, rather than when its access token expires.
+    """
+    def _checker(
+        current_user: CurrentUser = Depends(require_role(*allowed_roles)),
+        _active: CurrentUser = Depends(require_active_account),
+    ) -> CurrentUser:
+        return current_user
+    return _checker
+
+
+def require_active_master_only(
+    current_user: CurrentUser = Depends(require_master_only),
+    _active: CurrentUser = Depends(require_active_account),
+) -> CurrentUser:
+    """Dependency: exactly the Master role, on a currently active account."""
+    return current_user
+
+
 def require_school_scope(current_user: CurrentUser = Depends(get_current_user)) -> int:
     """For endpoints scoped to the caller's own school (everyone except master-like)."""
     if is_master_like(current_user.role):

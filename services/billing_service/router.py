@@ -5,11 +5,13 @@ from fastapi.responses import HTMLResponse, Response
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.dependencies import CurrentUser, require_role
+from common.dependencies import (
+    CurrentUser, require_active_master_only, require_active_role,
+)
 from repository import (
     add_payment, config_for, dashboard, generate_invoice, get_invoice, invoice_pdf,
-    invoice_print_html, list_invoices, list_schools, payment_history, preview,
-    save_config, save_supplier, supplier_data,
+    invoice_print_html, invoice_read, list_invoices, list_schools, payment_history,
+    preview, save_config, save_supplier, supplier_data,
 )
 from schemas import (
     BillingConfigWrite, Cycle, InvoiceCreate, InvoiceQuery, InvoiceStatus, PaymentCreate,
@@ -17,7 +19,12 @@ from schemas import (
 )
 
 router = APIRouter(prefix="/billing", tags=["billing"])
-PRIVILEGED = Depends(require_role("master"))
+# Reads and school-scoped billing work: Master or Sub-Master, active account.
+PRIVILEGED = Depends(require_active_role("master"))
+# Platform-wide invoicing identity (supplier name, address, state, GSTIN and
+# default GST rate) is Master-only: a Sub-Master must not be able to change the
+# terms every school's invoices are issued under.
+MASTER_ONLY = Depends(require_active_master_only)
 
 
 @router.get("/dashboard")
@@ -46,12 +53,12 @@ def post_preview(school_id: int, period: PreviewRequest, db: Session = Depends(g
 
 
 @router.get("/supplier")
-def get_supplier(db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+def get_supplier(db: Session = Depends(get_db), current_user: CurrentUser = MASTER_ONLY):
     return supplier_data(db)
 
 
 @router.put("/supplier")
-def put_supplier(payload: SupplierConfigWrite, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
+def put_supplier(payload: SupplierConfigWrite, db: Session = Depends(get_db), current_user: CurrentUser = MASTER_ONLY):
     return save_supplier(db, current_user, payload)
 
 
@@ -90,7 +97,6 @@ def post_invoice(payload: InvoiceCreate, db: Session = Depends(get_db), current_
 
 @router.get("/invoices/{invoice_id}")
 def get_invoice_detail(invoice_id: int, db: Session = Depends(get_db), current_user: CurrentUser = PRIVILEGED):
-    from repository import invoice_read
     invoice = get_invoice(db, current_user, invoice_id)
     return invoice_read(db, current_user, invoice)
 

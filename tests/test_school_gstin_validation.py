@@ -46,6 +46,16 @@ class SchoolGstinValidationTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     schools_schemas.SchoolUpdate(gstin=value)
 
+    def test_non_string_gstin_is_rejected_on_create_and_update(self):
+        # The mode="before" validator runs ahead of type validation, so a bare
+        # number must be rejected there instead of crashing on .strip() (500).
+        for value in (123, 29.5, ["29ABCDE1234F1Z5"], {"gstin": GSTIN}, True):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    schools_schemas.SchoolCreate(**SCHOOL_PAYLOAD, gstin=value)
+                with self.assertRaises(ValidationError):
+                    schools_schemas.SchoolUpdate(gstin=value)
+
     def test_blank_gstin_becomes_null(self):
         self.assertIsNone(schools_schemas.SchoolCreate(**SCHOOL_PAYLOAD, gstin=None).gstin)
         self.assertIsNone(schools_schemas.SchoolCreate(**SCHOOL_PAYLOAD, gstin="").gstin)

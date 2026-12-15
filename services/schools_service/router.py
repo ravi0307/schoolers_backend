@@ -5,7 +5,9 @@ from sqlalchemy.orm import Session
 from common.database import get_db
 from common.authz import SUBMASTER_ROLE
 from common.authz import is_school_admin
-from common.dependencies import require_role, require_examinations_enabled, CurrentUser
+from common.dependencies import (
+    require_active_master_only, require_role, require_examinations_enabled, CurrentUser,
+)
 from common.exceptions import NotFoundError, ForbiddenError, AppError
 from common.storage import (
     ALLOWED_IMAGE_TYPES,
@@ -21,7 +23,7 @@ import repository as repo
 from common.models import School
 from schemas import (
     SchoolCreate, SchoolUpdate, SchoolRead, FeatureFlags, SchoolStatusUpdate, SchoolStats,
-    MarkingSystemUpdate, SchoolFeatures, SchoolAuditRead,
+    MarkingSystemUpdate, SchoolFeatures, SchoolAuditRead, SchoolOwnerUpdate,
 )
 
 router = APIRouter(prefix="/schools", tags=["schools"])
@@ -228,6 +230,30 @@ def update_school(
         actor_role=current_user.role,
     )
     return updated
+
+
+@router.patch("/{school_id}/owner", response_model=SchoolRead)
+def assign_school_owner(
+    school_id: int,
+    payload: SchoolOwnerUpdate,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(require_active_master_only),
+):
+    """Master-only: put a school into (or out of) a Sub-Master's billing scope.
+
+    Schools that predate the billing rollout have no owner and are Master-only;
+    this audited assignment is how one is handed to a Sub-Master without
+    direct database access. A deactivated caller is rejected even if their
+    token is still valid, because this changes who can see a school.
+    """
+    school = _require_school(db, school_id, current_user)
+    return repo.assign_owner(
+        db,
+        school,
+        payload.owner_user_id,
+        actor_user_id=current_user.user_id,
+        actor_role=current_user.role,
+    )
 
 
 @router.patch("/{school_id}/marking-system", response_model=SchoolRead)

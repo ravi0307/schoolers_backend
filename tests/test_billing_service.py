@@ -13,12 +13,12 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from common.dependencies import CurrentUser, get_current_user
-from common.exceptions import ConflictError, NotFoundError
+from common.exceptions import AppError, ConflictError, NotFoundError
 from common.database import get_db
 from common.exception_handlers import register_exception_handlers
 from common.models import (
     Base, BillingAuditLog, BillingInvoice, BillingInvoiceSequence, BillingPayment,
-    BillingSupplierConfig, School, SchoolBillingConfig, Student,
+    BillingSupplierConfig, School, SchoolBillingConfig, Student, User,
 )
 
 SERVICE_DIR = Path(__file__).resolve().parents[1] / "services" / "billing_service"
@@ -51,6 +51,7 @@ try:
     InvoiceQuery = _loaded["schemas"].InvoiceQuery
     PaymentCreate = _loaded["schemas"].PaymentCreate
     PreviewRequest = _loaded["schemas"].PreviewRequest
+    SupplierConfigWrite = _loaded["schemas"].SupplierConfigWrite
 finally:
     sys.path.remove(str(SERVICE_DIR))
     for _name in _LOAD_ORDER:
@@ -59,7 +60,7 @@ finally:
             sys.modules[_name] = _saved_service_modules[_name]
 
 
-TABLES = ["schools", "students", "school_billing_configs", "billing_supplier_config",
+TABLES = ["users", "schools", "students", "school_billing_configs", "billing_supplier_config",
           "billing_invoice_sequences", "billing_invoices", "billing_payments", "billing_audit_logs"]
 
 
@@ -80,6 +81,11 @@ class BillingServiceTests(unittest.TestCase):
         self.db.commit()
         self.master = CurrentUser(user_id=7, role="master", school_id=None)
         self.submaster = CurrentUser(user_id=8, role="submaster", school_id=None)
+        self.db.add_all([
+            User(user_id=7, role="master", username="master", password_hash="x", is_active=True),
+            User(user_id=8, role="submaster", username="submaster", password_hash="x", is_active=True),
+            User(user_id=9, role="submaster", username="other.submaster", password_hash="x", is_active=True),
+        ])
         self.school = School(school_id=1, name="Blue Horizon", address="12 School Road", pincode="560001",
             city="Bengaluru", state="Karnataka", country="India", primary_contact="9999999999",
             primary_email="school@example.test", status="Active", is_active=True, created_by_user_id=8)
@@ -154,13 +160,13 @@ class BillingServiceTests(unittest.TestCase):
         self.db.commit()
         return [invoice for invoice, _ in invoices]
 
-    def privileged_client(self):
+    def client_for(self, user):
         app = FastAPI()
         register_exception_handlers(app)
         app.include_router(billing_router, prefix="/api/v1")
 
         def current_user():
-            return self.master
+            return user
 
         def session():
             yield self.db
@@ -168,6 +174,9 @@ class BillingServiceTests(unittest.TestCase):
         app.dependency_overrides[get_current_user] = current_user
         app.dependency_overrides[get_db] = session
         return TestClient(app)
+
+    def privileged_client(self):
+        return self.client_for(self.master)
 
     def test_student_charge_minimum_and_rates(self):
         zero = billing._calculation(self.db, self.school, date(2027, 1, 1), require_effective=False)
@@ -277,10 +286,13 @@ class BillingServiceTests(unittest.TestCase):
         self.assertEqual(
             billing._calculation(self.db, self.school, next_month, require_effective=True)["rate"],
             Decimal("25.00"))
-        # A period that predates every stored version remains unbillable.
-        with self.assertRaises(ConflictError):
-            billing._calculation(self.db, self.school, billing.add_months(current, -2),
-                                 require_effective=True)
+        # A period that predates every stored version uses the documented
+        # defaults rather than leaking a later version's terms backwards.
+        historical = billing._calculation(self.db, self.school, billing.add_months(current, -2),
+                                          require_effective=True)
+        self.assertEqual(historical["rate"], billing.DEFAULT_RATE)
+        self.assertEqual(historical["billing_cycle"], "monthly")
+        self.assertEqual(historical["billing_months"], 1)
 
     def test_config_change_preserves_gstin_unless_it_is_explicitly_cleared(self):
         self.school.gstin = "29ABCDE1234F1Z5"
@@ -444,6 +456,167 @@ class BillingServiceTests(unittest.TestCase):
         app.dependency_overrides[get_db] = session
         response = TestClient(app).get("/api/v1/billing/schools")
         self.assertEqual(response.status_code, 403)
+
+    def test_first_scheduled_config_leaves_the_current_period_alone(self):
+        self.add_students(100)
+        current = billing.today().replace(day=1)
+        next_month = date(current.year + (current.month == 12), current.month % 12 + 1, 1)
+
+        # No configuration is in force yet, so both schools count as enabled.
+        self.assertEqual(billing.dashboard(self.db, self.master)["billing_enabled_schools"], 2)
+        self.assertTrue(all(row["billing_enabled"] for row in
+                            billing.list_schools(self.db, self.master)))
+
+        # A school's FIRST configuration is scheduled for next month.
+        billing.save_config(self.db, self.master, 1, BillingConfigWrite(
+            billing_cycle="quarterly", billing_months=3,
+            per_student_monthly_rate="50.00", is_enabled=False))
+        self.assertIsNone(billing.config_version_for(self.db, 1, current))
+
+        # This month still uses the defaults and stays billable.
+        preview = billing.preview(self.db, self.master, 1, current)
+        self.assertEqual(preview["rate"], billing.DEFAULT_RATE)
+        self.assertEqual(preview["billing_cycle"], "monthly")
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=current, due_date=current + timedelta(days=20)))
+        self.assertEqual(invoice["billing_cycle"], "monthly")
+
+        # The scheduled disable does not change today's enabled count either.
+        self.assertEqual(billing.dashboard(self.db, self.master)["billing_enabled_schools"], 2)
+        listed = {row["school_id"]: row for row in billing.list_schools(self.db, self.master)}
+        self.assertTrue(listed[1]["billing_enabled"])
+        self.assertEqual(listed[1]["billing_cycle"], "monthly")
+
+        # From the scheduled month on, the new terms (including the disable) apply.
+        self.assertEqual(
+            billing.config_version_for(self.db, 1, next_month).billing_cycle, "quarterly")
+        with self.assertRaises(ConflictError):
+            billing.generate_invoice(self.db, self.master, InvoiceCreate(
+                school_id=1, period_start=next_month,
+                due_date=next_month + timedelta(days=20)))
+        # The dashboard counts what is enabled now, so it still reads 2.
+        self.assertEqual(billing.dashboard(self.db, self.master)["billing_enabled_schools"], 2)
+
+    def test_config_save_only_writes_supplied_fields_and_audits_the_write(self):
+        self.add_students(10)
+        billing.save_config(self.db, self.master, 1, BillingConfigWrite(
+            billing_cycle="monthly", billing_months=1, per_student_monthly_rate="15.00",
+            gst_rate="12.00", is_enabled=False))
+
+        # gst_rate and is_enabled are omitted here; they must keep their stored
+        # values instead of being reset to None/True.
+        billing.save_config(self.db, self.master, 1, BillingConfigWrite(
+            billing_cycle="monthly", billing_months=1, per_student_monthly_rate="20.00"))
+
+        row = (self.db.query(SchoolBillingConfig).filter_by(school_id=1).one())
+        self.assertEqual(row.per_student_monthly_rate, Decimal("20.00"))
+        self.assertEqual(row.gst_rate, Decimal("12.00"))
+        self.assertFalse(row.is_enabled)
+
+        # The audit entry describes what was actually written.
+        entry = (self.db.query(BillingAuditLog)
+                 .filter_by(action="school_config_updated")
+                 .order_by(BillingAuditLog.audit_id.desc()).first())
+        self.assertEqual(entry.new_value["per_student_monthly_rate"], "20.00")
+        self.assertEqual(Decimal(entry.new_value["gst_rate"]), Decimal("12.00"))
+        self.assertIs(entry.new_value["is_enabled"], False)
+        self.assertEqual(Decimal(entry.new_value["minimum_monthly_charge"]), Decimal("1000.00"))
+
+    def test_non_string_gstin_is_rejected_on_both_write_models(self):
+        with self.assertRaises(ValidationError):
+            BillingConfigWrite(billing_cycle="monthly", billing_months=1,
+                               per_student_monthly_rate="15.00", school_gstin=123)
+        with self.assertRaises(ValidationError):
+            SupplierConfigWrite(
+                supplier_name="Schoolers", supplier_address="Office",
+                supplier_state="Karnataka", default_gst_rate="18.00",
+                supplier_gstin=123)
+
+    def test_page_far_beyond_the_result_set_does_not_overflow(self):
+        self.seed_invoices(3)
+        result = billing.list_invoices(self.db, self.master,
+                                       InvoiceQuery(page=10**15, page_size=100))
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["total"], 3)
+
+    def test_supplier_config_is_master_only(self):
+        submaster = self.client_for(self.submaster)
+        self.assertEqual(submaster.get("/api/v1/billing/supplier").status_code, 403)
+        self.assertEqual(submaster.put("/api/v1/billing/supplier", json={
+            "supplier_name": "Hijack", "supplier_address": "Anywhere",
+            "supplier_state": "Delhi", "default_gst_rate": "18.00",
+        }).status_code, 403)
+        self.assertEqual(self.privileged_client().get("/api/v1/billing/supplier").status_code, 200)
+
+    def test_deactivated_account_token_cannot_bill(self):
+        User_ = User
+        user = self.db.query(User).filter_by(user_id=7).one()
+        user.is_active = False
+        self.db.commit()
+        client = self.client_for(self.master)
+        self.assertEqual(client.get("/api/v1/billing/schools").status_code, 401)
+        self.assertEqual(client.put("/api/v1/billing/supplier", json={
+            "supplier_name": "Schoolers", "supplier_address": "Office",
+            "supplier_state": "Karnataka", "default_gst_rate": "18.00",
+        }).status_code, 401)
+
+    def test_equal_unreferenced_cash_payments_are_both_recorded(self):
+        current = billing.today().replace(day=1)
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=current, due_date=current + timedelta(days=20)))
+        for _ in range(2):
+            billing.add_payment(self.db, self.master, invoice["invoice_id"], PaymentCreate(
+                amount="100.00", payment_date=billing.today()))
+        history = billing.payment_history(self.db, self.master, invoice["invoice_id"])
+        self.assertEqual(len(history["items"]), 2)
+        # A reference still identifies a retry, so a repeated one is rejected.
+        billing.add_payment(self.db, self.master, invoice["invoice_id"], PaymentCreate(
+            amount="100.00", payment_date=billing.today(), payment_reference="UPI-1"))
+        with self.assertRaises(ConflictError):
+            billing.add_payment(self.db, self.master, invoice["invoice_id"], PaymentCreate(
+                amount="100.00", payment_date=billing.today(), payment_reference="UPI-1"))
+
+    def test_supplier_gstin_prefix_decides_the_tax_split(self):
+        supplier = self.db.query(BillingSupplierConfig).filter_by(config_id=1).one()
+        supplier.supplier_state_code = None
+        supplier.supplier_gstin = "29ABCDE1234F1Z5"
+        self.school.state = "Delhi"
+        self.school.gstin = "29ABCDE1234F1Z5"
+        self.db.commit()
+        intra = billing._calculation(self.db, self.school, date(2027, 1, 1), False)
+        self.assertEqual(intra["gst_type"], "intra")
+        self.school.gstin = "07ABCDE1234F1Z5"
+        self.db.commit()
+        inter = billing._calculation(self.db, self.school, date(2027, 1, 1), False)
+        self.assertEqual(inter["gst_type"], "inter")
+
+    def test_calculated_amount_beyond_column_range_is_rejected(self):
+        self.add_students(2)
+        with self.assertRaises(AppError):
+            billing._calculation(self.db, self.school, date(2027, 1, 1), False,
+                                 {"per_student_monthly_rate": Decimal("9999999999.99")})
+
+    def test_far_future_period_is_rejected_instead_of_crashing(self):
+        self.add_students(1)
+        with self.assertRaises(AppError):
+            billing._calculation(self.db, self.school, date(9999, 12, 1), False)
+        with self.assertRaises(AppError):
+            billing._calculation(self.db, self.school, date(9999, 12, 1), False,
+                                 {"billing_cycle": "yearly", "billing_months": 12})
+
+    def test_invoice_with_gstin_and_detail_endpoint_work_after_loader_restore(self):
+        self.add_students(100)
+        self.school.gstin = "29ABCDE1234F1Z5"
+        self.db.commit()
+        current = billing.today().replace(day=1)
+        invoice = billing.generate_invoice(self.db, self.master, InvoiceCreate(
+            school_id=1, period_start=current, due_date=current + timedelta(days=20)))
+        self.assertEqual(invoice["gst_type"], "intra")
+        self.assertEqual(invoice["total_gst"], Decimal("180.00"))
+        response = self.privileged_client().get(
+            f"/api/v1/billing/invoices/{invoice['invoice_id']}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["invoice_number"], invoice["invoice_number"])
 
 
 if __name__ == "__main__":

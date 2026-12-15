@@ -19,6 +19,16 @@ END $$;
 CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
   ON schoolers.schools(created_by_user_id);
 
+-- No automatic backfill on purpose. Ownership cannot be inferred from the old
+-- schema: a school may have been created by Master or by a Sub-Master whose
+-- account has since been renamed or removed. Guessing would hand a school's
+-- invoices to the wrong Sub-Master. Pre-existing rows therefore keep
+-- created_by_user_id NULL, which leaves them Master-only (a Sub-Master's
+-- list/dashboard/endpoints never match a NULL owner). Assign them explicitly
+-- through the audited Master action PATCH /schools/{school_id}/owner once
+-- ownership is verified. For a bulk rollout, run that call per school from a
+-- verified list -- never a blanket UPDATE here.
+
 CREATE TABLE IF NOT EXISTS schoolers.school_billing_configs (
     config_id SERIAL PRIMARY KEY,
     school_id INTEGER NOT NULL REFERENCES schoolers.schools(school_id) ON DELETE CASCADE,
@@ -139,8 +149,12 @@ CREATE TABLE IF NOT EXISTS schoolers.billing_payments (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_payment_invoice
     ON schoolers.billing_payments(invoice_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_billing_payment_fingerprint
-    ON schoolers.billing_payments(invoice_id, payment_date, amount, COALESCE(payment_reference, ''));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_billing_payment_reference
+    ON schoolers.billing_payments(invoice_id, payment_date, amount, payment_reference)
+    WHERE payment_reference IS NOT NULL;
+-- Replacement for the earlier draft index, which treated every unreferenced
+-- payment with the same amount and date as a retry.
+DROP INDEX IF EXISTS schoolers.uq_billing_payment_fingerprint;
 
 CREATE TABLE IF NOT EXISTS schoolers.billing_audit_logs (
     audit_id SERIAL PRIMARY KEY,
@@ -174,9 +188,18 @@ DO $$ BEGIN
 END $$;
 
 -- Issued invoice rows are historical snapshots and cannot be rewritten.
+-- The only permitted UPDATE is one that clears the actor columns, which is how
+-- the users FK ON DELETE SET NULL actions detach a deleted user; without this a
+-- user who ever generated an invoice could not be deleted at all.
 CREATE OR REPLACE FUNCTION schoolers.reject_billing_invoice_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  IF TG_OP = 'UPDATE'
+     AND NEW.created_by IS NULL AND NEW.modified_by IS NULL
+     AND (to_jsonb(NEW) - 'created_by' - 'modified_by' - 'modified_at')
+       = (to_jsonb(OLD) - 'created_by' - 'modified_by' - 'modified_at') THEN
+    RETURN NEW;
+  END IF;
   RAISE EXCEPTION 'Issued billing invoices are immutable';
 END;
 $$;

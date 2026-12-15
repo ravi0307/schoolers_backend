@@ -8,6 +8,10 @@ a fresh seed produces deterministic ids.
 Per the user's Phase-0 decision, `periods` is treated as seed-managed timetable
 data (shared by both schools) and is normalised by the seeder to 8 periods +
 1 break, so it is emptied here too.
+
+Billing rows are cleared first with a single TRUNCATE (see ``BILLING_TABLES``):
+issued invoices reject row-level DELETE through the immutability trigger, and
+they reference schools with ON DELETE RESTRICT.
 """
 from __future__ import annotations
 
@@ -83,6 +87,19 @@ TENANT_TABLES: list[str] = [
 # Tables whose rows are NOT all removed (master and sub-master rows survive).
 KEEP_MASTER_USERS = "role IN ('master', 'submaster')"
 
+# Billing rows are removed with TRUNCATE rather than DELETE: issued invoices
+# reject row-level DELETE through the immutability trigger, and
+# billing_invoices.school_id references schools with ON DELETE RESTRICT, so the
+# school delete below would otherwise fail once an invoice exists.
+BILLING_TABLES: list[str] = [
+    "billing_audit_logs",
+    "billing_payments",
+    "billing_invoices",
+    "billing_invoice_sequences",
+    "billing_supplier_config",
+    "school_billing_configs",
+]
+
 
 def make_engine(database_url: str | None = None):
     url = database_url or os.environ.get("DATABASE_URL") or _default_url()
@@ -114,7 +131,7 @@ def count_rows(conn, table: str) -> int:
 
 def counts(conn) -> list[TableCount]:
     out = []
-    for table in TENANT_TABLES:
+    for table in BILLING_TABLES + TENANT_TABLES:
         out.append(TableCount(table, count_rows(conn, table)))
     out.append(TableCount("users(master, kept)", conn.execute(text(
         f"SELECT count(*) FROM {_full('users')} WHERE {KEEP_MASTER_USERS}"
@@ -152,6 +169,22 @@ def delete_tenant(conn) -> dict[str, int]:
     return deleted
 
 
+def clear_billing(conn) -> dict[str, int]:
+    """Remove every billing row before the school delete.
+
+    TRUNCATE is used deliberately: it is the guarded maintenance path that the
+    invoice immutability trigger does not block (it only fires for row-level
+    DELETE), and it drops the ON DELETE RESTRICT reference from invoices so the
+    schools delete can proceed.
+    """
+    cleared: dict[str, int] = {}
+    for table in BILLING_TABLES:
+        cleared[table] = count_rows(conn, table)
+    tables = ", ".join(_full(table) for table in BILLING_TABLES)
+    conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY"))
+    return cleared
+
+
 def reset_sequences(conn) -> dict[str, int]:
     """Restart each sequence just after the max surviving value in its column."""
     reset: dict[str, int] = {}
@@ -169,7 +202,8 @@ def reset(engine, dry_run: bool = False) -> dict:
         before = counts(conn)
         if dry_run:
             return {"dry_run": True, "before": before}
-        deleted = delete_tenant(conn)
+        billing = clear_billing(conn)
+        deleted = {**billing, **delete_tenant(conn)}
         seqs = reset_sequences(conn)
         after = counts(conn)
         return {"dry_run": False, "before": before, "deleted": deleted,

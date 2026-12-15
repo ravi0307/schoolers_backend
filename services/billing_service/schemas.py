@@ -31,14 +31,18 @@ class BillingConfigWrite(BaseModel):
     @classmethod
     def gstin_format(cls, value):
         # Strip/upper-case before the length constraint and reject anything
-        # that would later be refused when an invoice is generated.
-        if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                return None
-            value = value.upper()
-            if not gstin_is_valid(value):
-                raise ValueError("Enter a valid GSTIN")
+        # that would later be refused when an invoice is generated. Non-strings
+        # are rejected explicitly: this runs before type validation.
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("Enter a valid GSTIN")
+        value = value.strip()
+        if not value:
+            return None
+        value = value.upper()
+        if not gstin_is_valid(value):
+            raise ValueError("Enter a valid GSTIN")
         return value
 
 
