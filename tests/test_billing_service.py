@@ -228,18 +228,33 @@ class BillingServiceTests(unittest.TestCase):
         self.assertEqual(school["per_student_monthly_rate"], Decimal("15.00"))
         self.assertEqual(school["estimated_monthly_charge"], Decimal("1500.00"))
         self.assertEqual(school["minimum_monthly_charge"], Decimal("1000.00"))
+        default_school = next(row for row in billing.list_schools(self.db, self.master)
+                             if row["school_id"] == 2)
+        self.assertEqual(default_school["student_count"], 0)
+        self.assertEqual(default_school["per_student_monthly_rate"], Decimal("10.00"))
+        self.assertEqual(default_school["estimated_monthly_charge"], Decimal("1000.00"))
 
     def test_school_payment_history_is_scoped_to_the_authorized_school(self):
-        invoice = self.seed_invoices(count=1)[0]
+        invoices = self.seed_invoices(count=5)
 
         client = self.client_for(self.submaster)
-        response = client.get("/api/v1/billing/schools/1/payments")
+        response = client.get("/api/v1/billing/schools/1/payments?page=1&page_size=1")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["school_id"], 1)
         self.assertEqual(len(response.json()["items"]), 1)
-        self.assertEqual(response.json()["items"][0]["invoice_id"], invoice.invoice_id)
-        self.assertEqual(response.json()["items"][0]["invoice_number"], invoice.invoice_number)
+        self.assertEqual(response.json()["total"], 2)
+        self.assertEqual(response.json()["page"], 1)
+        self.assertEqual(response.json()["page_size"], 1)
+        # The newest receipt is from the latest paid invoice; the next page
+        # returns the remaining receipt in deterministic reverse chronology.
+        self.assertEqual(response.json()["items"][0]["invoice_id"], invoices[4].invoice_id)
+        self.assertEqual(response.json()["items"][0]["invoice_number"], invoices[4].invoice_number)
+        page_two = client.get("/api/v1/billing/schools/1/payments?page=2&page_size=1")
+        self.assertEqual(page_two.status_code, 200)
+        self.assertEqual(page_two.json()["items"][0]["invoice_id"], invoices[0].invoice_id)
+        self.assertEqual(client.get("/api/v1/billing/schools/1/payments?page=0").status_code, 422)
+        self.assertEqual(client.get("/api/v1/billing/schools/1/payments?page_size=101").status_code, 422)
         self.assertEqual(client.get("/api/v1/billing/schools/2/payments").status_code, 404)
 
     def test_invoice_snapshots_numbering_duplicate_period_and_payments(self):
@@ -582,6 +597,7 @@ class BillingServiceTests(unittest.TestCase):
         app.dependency_overrides[get_db] = session
         response = TestClient(app).get("/api/v1/billing/schools")
         self.assertEqual(response.status_code, 403)
+        self.assertEqual(TestClient(app).get("/api/v1/billing/schools/1/payments").status_code, 403)
 
     def test_first_scheduled_config_leaves_the_current_period_alone(self):
         self.add_students(100)
