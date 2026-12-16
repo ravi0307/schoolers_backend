@@ -600,6 +600,7 @@ def class_attendance_range(
                 "student_name": student.name,
                 "roll_number": student.roll_number,
                 "admission_no": student.admission_no,
+                "photo_url": student.photo_url,
                 "present": present,
                 "absent": absent,
                 "unmarked_days": max(0, day_count - marked_days),
