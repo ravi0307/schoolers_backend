@@ -4,7 +4,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from html import escape
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -147,30 +147,58 @@ def list_schools(db: Session, actor) -> list[dict]:
     Uses ``billing_owner_user_id`` (not ``created_by_user_id``) so a billing
     handoff from Sub-Master A to B is reflected immediately in the list.
     """
-    query = db.query(School).filter(School.is_active.is_(True))
+    # Read the authorized school, active student count, and effective pricing
+    # in one statement. This keeps a billing-owner handoff from authorizing a
+    # school in one query and then loading its protected billing data later.
+    config_filter = SchoolBillingConfig.school_id == School.school_id
+    config_filter &= SchoolBillingConfig.effective_from <= current_month_start(today())
+
+    def effective_config_value(column):
+        return (select(column).where(config_filter)
+                .order_by(SchoolBillingConfig.effective_from.desc(),
+                          SchoolBillingConfig.config_id.desc())
+                .limit(1).correlate(School).scalar_subquery())
+
+    active_student_count = (select(func.count(Student.student_id))
+                            .where(Student.school_id == School.school_id,
+                                   Student.is_active.is_(True))
+                            .correlate(School).scalar_subquery())
+    query = db.query(
+        School,
+        active_student_count.label("active_student_count"),
+        effective_config_value(SchoolBillingConfig.per_student_monthly_rate).label("effective_rate"),
+        effective_config_value(SchoolBillingConfig.is_enabled).label("effective_enabled"),
+        effective_config_value(SchoolBillingConfig.billing_cycle).label("effective_cycle"),
+    ).filter(School.is_active.is_(True))
     if actor.role == "submaster":
         query = query.filter(School.billing_owner_user_id == actor.user_id)
     rows = query.order_by(School.name, School.school_id).all()
-    school_ids = [s.school_id for s in rows]
-    configs = _effective_configs(db, school_ids)
-    student_counts = dict(db.query(Student.school_id, func.count(Student.student_id))
-                          .filter(Student.school_id.in_(school_ids), Student.is_active.is_(True))
-                          .group_by(Student.school_id).all()) if school_ids else {}
     result = []
-    for school in rows:
-        config = configs.get(school.school_id)
-        count = student_counts.get(school.school_id, 0)
-        rate = Decimal(config.per_student_monthly_rate) if config else DEFAULT_RATE
-        minimum = Decimal(config.minimum_monthly_charge) if config else MINIMUM_MONTHLY
+    for school, count, configured_rate, billing_enabled, billing_cycle in rows:
+        rate = Decimal(configured_rate) if configured_rate is not None else DEFAULT_RATE
+        # Invoice calculation always applies the fixed minimum, regardless of
+        # older configuration rows that may contain a different stored value.
+        minimum = MINIMUM_MONTHLY
+        try:
+            monthly_estimate = money(max(minimum, Decimal(count) * rate))
+            estimate_available = monthly_estimate <= MAX_SNAPSHOT_AMOUNT
+        except ArithmeticError:
+            estimate_available = False
+            monthly_estimate = None
+        if not estimate_available:
+            monthly_estimate = None
         result.append({
             "school_id": school.school_id, "name": school.name, "city": school.city,
             "state": school.state, "status": school.status,
             "student_count": count,
             "per_student_monthly_rate": rate,
-            "estimated_monthly_charge": money(max(minimum, Decimal(count) * rate)),
+            "estimated_monthly_charge": monthly_estimate,
+            "estimate_unavailable_reason": (
+                None if estimate_available else "Calculated monthly charge exceeds the supported invoice amount range"
+            ),
             "minimum_monthly_charge": minimum,
-            "billing_enabled": config.is_enabled if config else True,
-            "billing_cycle": config.billing_cycle if config else "monthly",
+            "billing_enabled": billing_enabled if billing_enabled is not None else True,
+            "billing_cycle": billing_cycle or "monthly",
         })
     return result
 
@@ -708,15 +736,24 @@ def payment_history(db: Session, actor, invoice_id: int) -> dict:
 
 def school_payment_history(db: Session, actor, school_id: int, page: int = 1, page_size: int = 25) -> dict:
     """Payment ledger for one authorized school, newest receipts first."""
-    school_for(db, actor, school_id, require_active=False)
+    school_query = db.query(School.school_id).filter(School.school_id == school_id)
+    if actor.role == "submaster":
+        school_query = school_query.filter(School.billing_owner_user_id == actor.user_id)
+    # Keep a handoff from committing between the ownership check and the
+    # ledger reads. PostgreSQL holds this row lock until the request transaction
+    # ends; all subsequent count/page statements remain owner-scoped as well.
+    authorized_school = school_query.with_for_update().first()
+    if authorized_school is None:
+        raise NotFoundError("School not found")
     query = (db.query(BillingPayment, BillingInvoice.invoice_number)
              .join(BillingInvoice, BillingInvoice.invoice_id == BillingPayment.invoice_id)
-             .filter(BillingInvoice.school_id == school_id))
+             .filter(BillingInvoice.school_id == school_query.scalar_subquery()))
     total = query.count()
-    rows = (query
-            .order_by(BillingPayment.payment_date.desc(), BillingPayment.payment_id.desc())
-            .offset((page - 1) * page_size).limit(page_size)
-            .all())
+    offset = (page - 1) * page_size
+    rows = [] if offset >= total else (
+        query.order_by(BillingPayment.payment_date.desc(), BillingPayment.payment_id.desc())
+        .offset(offset).limit(page_size).all()
+    )
     return {"school_id": school_id, "items": [{
         "payment_id": payment.payment_id, "invoice_id": payment.invoice_id,
         "invoice_number": invoice_number, "amount": payment.amount,

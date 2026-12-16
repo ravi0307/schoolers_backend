@@ -233,6 +233,32 @@ class BillingServiceTests(unittest.TestCase):
         self.assertEqual(default_school["student_count"], 0)
         self.assertEqual(default_school["per_student_monthly_rate"], Decimal("10.00"))
         self.assertEqual(default_school["estimated_monthly_charge"], Decimal("1000.00"))
+        self.assertIsNone(school["estimate_unavailable_reason"])
+
+    def test_school_estimate_uses_invoice_floor_not_legacy_configured_minimum(self):
+        self.add_students(1)
+        config = self.add_config(1, billing.today().replace(day=1), "10.00")
+        config.minimum_monthly_charge = Decimal("5000.00")
+        self.db.commit()
+
+        school = next(row for row in billing.list_schools(self.db, self.master)
+                      if row["school_id"] == 1)
+        preview = billing._calculation(
+            self.db, self.school, billing.today().replace(day=1), require_effective=False
+        )
+
+        self.assertEqual(school["minimum_monthly_charge"], preview["minimum"])
+        self.assertEqual(school["estimated_monthly_charge"], preview["monthly_charge"])
+
+    def test_school_estimate_is_unavailable_when_amount_exceeds_invoice_snapshot_limit(self):
+        self.add_students(2)
+        self.add_config(1, billing.today().replace(day=1), "9999999999.99")
+
+        school = next(row for row in billing.list_schools(self.db, self.master)
+                      if row["school_id"] == 1)
+
+        self.assertIsNone(school["estimated_monthly_charge"])
+        self.assertIn("supported invoice amount range", school["estimate_unavailable_reason"])
 
     def test_school_payment_history_is_scoped_to_the_authorized_school(self):
         invoices = self.seed_invoices(count=5)
@@ -256,6 +282,17 @@ class BillingServiceTests(unittest.TestCase):
         self.assertEqual(client.get("/api/v1/billing/schools/1/payments?page=0").status_code, 422)
         self.assertEqual(client.get("/api/v1/billing/schools/1/payments?page_size=101").status_code, 422)
         self.assertEqual(client.get("/api/v1/billing/schools/2/payments").status_code, 404)
+
+        ordinary_out_of_range = client.get("/api/v1/billing/schools/1/payments?page=3&page_size=1")
+        self.assertEqual(ordinary_out_of_range.status_code, 200)
+        self.assertEqual(ordinary_out_of_range.json()["items"], [])
+        self.assertEqual(ordinary_out_of_range.json()["total"], 2)
+
+        empty_ledger = client.get("/api/v1/billing/schools/1/payments?page=999999999999999999999&page_size=100")
+        self.assertEqual(empty_ledger.status_code, 200)
+        self.assertEqual(empty_ledger.json()["items"], [])
+        self.assertEqual(empty_ledger.json()["total"], 2)
+        self.assertEqual(empty_ledger.json()["page"], 999999999999999999999)
 
     def test_invoice_snapshots_numbering_duplicate_period_and_payments(self):
         self.add_students(100)
