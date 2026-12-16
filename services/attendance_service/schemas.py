@@ -76,6 +76,7 @@ class AttendanceRangeStudent(BaseModel):
     student_name: str
     roll_number: str | None = None
     admission_no: str | None = None
+    photo_url: str | None = None
     present: int
     absent: int
     unmarked_days: int
