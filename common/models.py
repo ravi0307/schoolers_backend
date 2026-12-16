@@ -625,6 +625,12 @@ class Student(AuditColumnsMixin, Base):
     created_at = Column(DateTime, server_default=func.now())
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
+    __table_args__ = (
+        # Billing school lists correlate active-student counts by school;
+        # indexing this FK prevents a full students-table scan per school.
+        Index("idx_students_school", "school_id"),
+    )
+
 
 # ============================================================================
 # 3b. ENROLLMENT AND PROMOTION (Phase 5, marks_feature)

@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect as sqlalchemy_inspect
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from fastapi import FastAPI
@@ -215,6 +215,89 @@ class BillingServiceTests(unittest.TestCase):
         self.assertEqual([s["school_id"] for s in billing.list_schools(self.db, self.submaster)], [1])
         with self.assertRaises(Exception):
             billing.config_for(self.db, self.submaster, 2)
+
+    def test_school_billing_list_includes_active_student_and_monthly_estimate(self):
+        self.add_students(100)
+        self.add_students(3, active=False)
+        self.add_config(1, billing.today().replace(day=1), "15.00")
+
+        school = next(row for row in billing.list_schools(self.db, self.master)
+                      if row["school_id"] == 1)
+
+        self.assertEqual(school["student_count"], 100)
+        self.assertEqual(school["per_student_monthly_rate"], Decimal("15.00"))
+        self.assertEqual(school["estimated_monthly_charge"], Decimal("1500.00"))
+        self.assertEqual(school["minimum_monthly_charge"], Decimal("1000.00"))
+        default_school = next(row for row in billing.list_schools(self.db, self.master)
+                             if row["school_id"] == 2)
+        self.assertEqual(default_school["student_count"], 0)
+        self.assertEqual(default_school["per_student_monthly_rate"], Decimal("10.00"))
+        self.assertEqual(default_school["estimated_monthly_charge"], Decimal("1000.00"))
+        self.assertIsNone(school["estimate_unavailable_reason"])
+
+    def test_school_estimate_uses_invoice_floor_not_legacy_configured_minimum(self):
+        self.add_students(1)
+        config = self.add_config(1, billing.today().replace(day=1), "10.00")
+        config.minimum_monthly_charge = Decimal("5000.00")
+        self.db.commit()
+
+        school = next(row for row in billing.list_schools(self.db, self.master)
+                      if row["school_id"] == 1)
+        preview = billing._calculation(
+            self.db, self.school, billing.today().replace(day=1), require_effective=False
+        )
+
+        self.assertEqual(school["minimum_monthly_charge"], preview["minimum"])
+        self.assertEqual(school["estimated_monthly_charge"], preview["monthly_charge"])
+
+    def test_school_estimate_is_unavailable_when_amount_exceeds_invoice_snapshot_limit(self):
+        self.add_students(2)
+        self.add_config(1, billing.today().replace(day=1), "9999999999.99")
+
+        school = next(row for row in billing.list_schools(self.db, self.master)
+                      if row["school_id"] == 1)
+
+        self.assertIsNone(school["estimated_monthly_charge"])
+        self.assertIn("supported invoice amount range", school["estimate_unavailable_reason"])
+
+    def test_student_school_index_exists_for_correlated_billing_counts(self):
+        index_names = {index["name"] for index in sqlalchemy_inspect(self.engine).get_indexes("students")}
+
+        self.assertIn("idx_students_school", index_names)
+
+    def test_school_payment_history_is_scoped_to_the_authorized_school(self):
+        invoices = self.seed_invoices(count=5)
+
+        client = self.client_for(self.submaster)
+        response = client.get("/api/v1/billing/schools/1/payments?page=1&page_size=1")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["school_id"], 1)
+        self.assertEqual(len(response.json()["items"]), 1)
+        self.assertEqual(response.json()["total"], 2)
+        self.assertEqual(response.json()["page"], 1)
+        self.assertEqual(response.json()["page_size"], 1)
+        # The newest receipt is from the latest paid invoice; the next page
+        # returns the remaining receipt in deterministic reverse chronology.
+        self.assertEqual(response.json()["items"][0]["invoice_id"], invoices[4].invoice_id)
+        self.assertEqual(response.json()["items"][0]["invoice_number"], invoices[4].invoice_number)
+        page_two = client.get("/api/v1/billing/schools/1/payments?page=2&page_size=1")
+        self.assertEqual(page_two.status_code, 200)
+        self.assertEqual(page_two.json()["items"][0]["invoice_id"], invoices[0].invoice_id)
+        self.assertEqual(client.get("/api/v1/billing/schools/1/payments?page=0").status_code, 422)
+        self.assertEqual(client.get("/api/v1/billing/schools/1/payments?page_size=101").status_code, 422)
+        self.assertEqual(client.get("/api/v1/billing/schools/2/payments").status_code, 404)
+
+        ordinary_out_of_range = client.get("/api/v1/billing/schools/1/payments?page=3&page_size=1")
+        self.assertEqual(ordinary_out_of_range.status_code, 200)
+        self.assertEqual(ordinary_out_of_range.json()["items"], [])
+        self.assertEqual(ordinary_out_of_range.json()["total"], 2)
+
+        empty_ledger = client.get("/api/v1/billing/schools/1/payments?page=999999999999999999999&page_size=100")
+        self.assertEqual(empty_ledger.status_code, 200)
+        self.assertEqual(empty_ledger.json()["items"], [])
+        self.assertEqual(empty_ledger.json()["total"], 2)
+        self.assertEqual(empty_ledger.json()["page"], 999999999999999999999)
 
     def test_invoice_snapshots_numbering_duplicate_period_and_payments(self):
         self.add_students(100)
@@ -556,6 +639,7 @@ class BillingServiceTests(unittest.TestCase):
         app.dependency_overrides[get_db] = session
         response = TestClient(app).get("/api/v1/billing/schools")
         self.assertEqual(response.status_code, 403)
+        self.assertEqual(TestClient(app).get("/api/v1/billing/schools/1/payments").status_code, 403)
 
     def test_first_scheduled_config_leaves_the_current_period_alone(self):
         self.add_students(100)

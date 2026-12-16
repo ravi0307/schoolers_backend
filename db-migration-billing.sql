@@ -26,6 +26,11 @@ CREATE INDEX IF NOT EXISTS ix_schools_created_by_user_id
   ON schoolers.schools(created_by_user_id);
 CREATE INDEX IF NOT EXISTS ix_schools_billing_owner_user_id
   ON schoolers.schools(billing_owner_user_id);
+-- Supports school-correlated active-student counts in the billing list.
+-- Keep this idempotent for existing deployments; create_all only handles
+-- fresh schemas and does not add indexes to existing tables.
+CREATE INDEX IF NOT EXISTS idx_students_school
+  ON schoolers.students(school_id);
 
 -- Invoice notices are transactionally queued with their invoice and sent by
 -- the billing email worker. Install the shared outbox here so a billing-only
