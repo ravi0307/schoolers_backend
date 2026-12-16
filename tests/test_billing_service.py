@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect as sqlalchemy_inspect
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 from fastapi import FastAPI
@@ -259,6 +259,11 @@ class BillingServiceTests(unittest.TestCase):
 
         self.assertIsNone(school["estimated_monthly_charge"])
         self.assertIn("supported invoice amount range", school["estimate_unavailable_reason"])
+
+    def test_student_school_index_exists_for_correlated_billing_counts(self):
+        index_names = {index["name"] for index in sqlalchemy_inspect(self.engine).get_indexes("students")}
+
+        self.assertIn("idx_students_school", index_names)
 
     def test_school_payment_history_is_scoped_to_the_authorized_school(self):
         invoices = self.seed_invoices(count=5)
