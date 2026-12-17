@@ -26,6 +26,7 @@ def list_vehicles(db: Session, school_id: int) -> list[Vehicle]:
 
 
 def get_vehicle(db: Session, school_id: int, vehicle_id: int) -> Vehicle | None:
+    """Get an active vehicle for read operations."""
     return (
         db.query(Vehicle)
         .filter(
@@ -37,7 +38,55 @@ def get_vehicle(db: Session, school_id: int, vehicle_id: int) -> Vehicle | None:
     )
 
 
+def get_vehicle_for_update(db: Session, school_id: int, vehicle_id: int) -> Vehicle | None:
+    """Get a vehicle (including inactive) for update operations.
+    
+    This allows reactivating a previously deactivated vehicle.
+    """
+    return (
+        db.query(Vehicle)
+        .filter(
+            Vehicle.school_id == school_id,
+            Vehicle.vehicle_id == vehicle_id,
+        )
+        .first()
+    )
+
+
+def _vehicle_assigned_to_active_route(db: Session, school_id: int, vehicle_number: str) -> bool:
+    """Check if a vehicle is currently assigned to any active route."""
+    return (
+        db.query(Route)
+        .filter(
+            Route.school_id == school_id,
+            Route.vehicle == vehicle_number,
+            Route.is_active.is_(True),
+        )
+        .first()
+    ) is not None
+
+
 def create_vehicle(db: Session, school_id: int, data: dict) -> Vehicle:
+    # Check if an inactive vehicle with the same number exists
+    existing_inactive = (
+        db.query(Vehicle)
+        .filter(
+            Vehicle.school_id == school_id,
+            Vehicle.vehicle_number == data["vehicle_number"],
+            Vehicle.is_active.is_(False),
+        )
+        .first()
+    )
+    if existing_inactive:
+        # Reactivate the existing vehicle instead of creating a duplicate
+        for key, value in data.items():
+            if value is not None:
+                setattr(existing_inactive, key, value)
+        existing_inactive.is_active = True
+        db.commit()
+        db.refresh(existing_inactive)
+        return existing_inactive
+
     vehicle = Vehicle(school_id=school_id, **data)
     db.add(vehicle)
     db.commit()
@@ -46,6 +95,16 @@ def create_vehicle(db: Session, school_id: int, data: dict) -> Vehicle:
 
 
 def update_vehicle(db: Session, vehicle: Vehicle, data: dict) -> Vehicle:
+    # Handle is_active change with validation
+    if "is_active" in data and data["is_active"] is not None:
+        new_active = data["is_active"]
+        if not new_active and vehicle.is_active:
+            # Deactivating: check if vehicle is assigned to an active route
+            if _vehicle_assigned_to_active_route(db, vehicle.school_id, vehicle.vehicle_number):
+                raise ConflictError(
+                    f"Vehicle '{vehicle.vehicle_number}' is assigned to an active route. "
+                    "Reassign the route to another vehicle before deactivating."
+                )
     for key, value in data.items():
         if value is not None:
             setattr(vehicle, key, value)

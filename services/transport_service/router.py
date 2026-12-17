@@ -4,7 +4,10 @@ from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.orm import Session
 
 from common.database import get_db
-from common.dependencies import require_feature, require_role, require_school_scope, CurrentUser
+from common.dependencies import (
+    require_feature, require_role, require_school_scope, require_active_role,
+    CurrentUser,
+)
 from common.enums import TripDirection, TripStatus
 from common.exceptions import AppError, ForbiddenError, NotFoundError
 from common.models import RouteStop, Student, Trip, TripStudent
@@ -42,7 +45,7 @@ def create_vehicle(
     payload: VehicleCreate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_feature("route_enabled")),
-    current_user: CurrentUser = Depends(require_role("admin")),
+    current_user: CurrentUser = Depends(require_active_role("admin")),
 ):
     return repo.create_vehicle(db, school_id, payload.model_dump())
 
@@ -54,9 +57,13 @@ def update_vehicle(
     payload: VehicleUpdate,
     db: Session = Depends(get_db),
     school_id: int = Depends(require_feature("route_enabled")),
-    current_user: CurrentUser = Depends(require_role("admin")),
+    # require_active_role: vehicle removal is persistent inventory mutation, so
+    # a token issued before the account was demoted must not keep working.
+    current_user: CurrentUser = Depends(require_active_role("admin")),
 ):
-    vehicle = repo.get_vehicle(db, school_id, vehicle_id)
+    # get_vehicle_for_update (not get_vehicle): the endpoint must be able to
+    # reach an inactive vehicle to reactivate it.
+    vehicle = repo.get_vehicle_for_update(db, school_id, vehicle_id)
     if not vehicle:
         raise NotFoundError("Vehicle not found")
     return repo.update_vehicle(db, vehicle, payload.model_dump(exclude_unset=True))

@@ -98,15 +98,28 @@ def require_active_account(
 
 
 def require_active_role(*allowed_roles: str):
-    """Dependency factory: require_role plus a live account check.
+    """Dependency factory: require_role plus a live account and live role check.
 
-    Use on mutations that must stop working as soon as the account is
-    deactivated, rather than when its access token expires.
+    Access tokens are hours-long snapshots: an account deactivated *or demoted*
+    after its token was issued must lose write access immediately, not when the
+    token expires. ``require_active_account`` covers the deactivated case; this
+    checker additionally re-reads the account's current role from the database
+    and re-applies the admission rule to it, so a token still carrying an old
+    privileged role cannot act under it.
     """
     def _checker(
         current_user: CurrentUser = Depends(require_role(*allowed_roles)),
         _active: CurrentUser = Depends(require_active_account),
+        db: Session = Depends(get_db),
     ) -> CurrentUser:
+        from common.models import User
+
+        user = db.query(User).filter(User.user_id == current_user.user_id).first()
+        # The DB row is authoritative; the token role claim is not re-consulted.
+        if user is None or not role_allowed(user.role, allowed_roles):
+            raise ForbiddenError(
+                f"Role '{current_user.role}' cannot access this endpoint"
+            )
         return current_user
     return _checker
 
