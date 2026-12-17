@@ -21,6 +21,7 @@ class VehicleUpdate(BaseModel):
     vehicle_number: str | None = None
     vehicle_type: str | None = None
     registration_number: str | None = None
+    is_active: bool | None = None
 
 
 class VehicleRead(BaseModel):
