@@ -240,9 +240,13 @@ def school_overview(db: Session, school_id: int) -> dict:
         LeaveRequest.status == "Pending",
         LeaveRequest.is_active.is_(True),
     ).scalar()
+    # "Active" means configured for the school, not a journey state.
+    # Route.status moves through Scheduled / Running / At Stop / Completed and
+    # the legacy "On route" value is no longer written by the transport
+    # service, so filtering on it reported zero active routes for every school
+    # whose routes were not mid-journey.
     active_routes = db.query(func.count(Route.route_id)).filter(
         Route.school_id == school_id,
-        Route.status == "On route",
         Route.is_active.is_(True),
     ).scalar()
     return {
