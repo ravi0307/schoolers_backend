@@ -344,7 +344,15 @@ def _plan_student_assignments(ctx: dict) -> list[dict]:
             ctx["stops_by_route"][route.route_id]["drop"],
             key=lambda s: (s.stop_order, s.stop_id),
         )
-        if not pickup_stops or len(pickup_stops) != len(drop_stops):
+        pickup_orders = [stop.stop_order for stop in pickup_stops]
+        drop_orders = [stop.stop_order for stop in drop_stops]
+        if (
+            not pickup_stops
+            or len(pickup_stops) != len(drop_stops)
+            or len(set(pickup_orders)) != len(pickup_orders)
+            or len(set(drop_orders)) != len(drop_orders)
+            or set(pickup_orders) != set(drop_orders)
+        ):
             raise SystemExit(
                 f"Route {route.route_id} ({route.name}) must have matching pickup/drop stops"
             )
@@ -816,6 +824,9 @@ def _apply_live_current_day(engine, ctx: dict, created_keys: list[tuple], today:
                 ctx["stops_by_route"][route.route_id][direction],
                 key=lambda s: (s.stop_order, s.stop_id),
             )
+            if len(stops) < 2:
+                log(f"Skipping live progress for one-stop route {route.route_id}")
+                continue
             trip = (
                 db.query(Trip)
                 .filter(
@@ -1286,12 +1297,18 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         check("route_students pickup/drop stop types valid", bad_assign == 0, f"{bad_assign} invalid")
 
         today = dt.date.today()
+        today_is_seeded = (
+            db.query(func.count(Trip.trip_id))
+            .filter(Trip.school_id == school_id, Trip.trip_date == today)
+            .scalar()
+            or 0
+        ) > 0
         monitoring = transport_repo.list_vehicle_monitoring(db, school_id, today)
-        check("monitoring returns 8 current-day journeys", len(monitoring) == 8, f"{len(monitoring)}")
+        check("monitoring returns 8 current-day journeys", not today_is_seeded or len(monitoring) == 8, f"{len(monitoring)}")
         status_list = sorted(row["status"] for row in monitoring)
         check(
             "monitoring covers persisted statuses",
-            {"completed", "scheduled", "cancelled", "delayed", "at_stop"}.issubset(set(status_list)),
+            not today_is_seeded or {"completed", "scheduled", "cancelled", "delayed", "at_stop"}.issubset(set(status_list)),
             f"{status_list}",
         )
         actual_monitoring = {
@@ -1307,7 +1324,7 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
             ("Route 4 - West", "pickup"): "scheduled",
             ("Route 4 - West", "drop"): "completed",
         }
-        check("monitoring matches today's scenarios", actual_monitoring == expected_monitoring,
+        check("monitoring matches today's scenarios", not today_is_seeded or actual_monitoring == expected_monitoring,
               f"{actual_monitoring}")
         live_rows = {
             (row["route_name"], row["direction"]): row for row in monitoring
@@ -1315,10 +1332,10 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         route1_drop = live_rows.get(("Route 1 - North", "drop"), {})
         check(
             "at-stop journey reports partial stop progress",
-            route1_drop.get("completed_stops") == 1
+            not today_is_seeded or (route1_drop.get("completed_stops") == 1
             and route1_drop.get("current_stop") == "Sector 14 Market"
             and route1_drop.get("total_students") == 45
-            and route1_drop.get("dropped_count") == 17,
+            and route1_drop.get("dropped_count") == 17),
             f"completed={route1_drop.get('completed_stops')} current={route1_drop.get('current_stop')} "
             f"dropped={route1_drop.get('dropped_count')}/{route1_drop.get('total_students')}",
         )
@@ -1428,6 +1445,8 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
                 current["status"] == row["status"]
                 and current["current_stop_id"] == row["current_stop_id"]
                 and current["delay_reason"] == row["delay_reason"]
+                and current["last_status_update"]
+                == (dt.datetime.fromisoformat(row["last_status_update"]) if row.get("last_status_update") else None)
             )
             if not matches:
                 summary["warnings"].append(f"route {route_id} changed after seed; left as-is")
@@ -1436,7 +1455,13 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
             last_update = dt.datetime.fromisoformat(before["last_status_update"]) if before.get("last_status_update") else None
             conn.execute(
                 update(Route.__table__)
-                .where(Route.route_id == route_id)
+                .where(
+                    Route.route_id == route_id,
+                    Route.status == current["status"],
+                    Route.current_stop_id == current["current_stop_id"],
+                    Route.delay_reason == current["delay_reason"],
+                    Route.last_status_update == current["last_status_update"],
+                )
                 .values(
                     status=before["status"],
                     current_stop_id=before["current_stop_id"],

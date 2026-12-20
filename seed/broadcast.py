@@ -595,7 +595,7 @@ def build_plan(ctx: dict) -> list[dict]:
             "slot_id": f"hist-{h:04d}",
             "period": "historical",
             "creator": creator,
-            "scope": scope,
+            "scope": audience["scope"],
             "class_id": audience.get("class_id"),
             "route_id": audience.get("route_id"),
             "category": category,
@@ -625,7 +625,7 @@ def build_plan(ctx: dict) -> list[dict]:
             "slot_id": f"adv-{h:04d}",
             "period": "advance",
             "creator": creator,
-            "scope": scope,
+            "scope": audience["scope"],
             "class_id": audience.get("class_id"),
             "route_id": audience.get("route_id"),
             "category": category,
@@ -764,8 +764,6 @@ def _create_one(db, ctx: dict, item: dict) -> tuple[int, list[int], list[int]]:
         },
     )
     broadcast_id = result.scalar_one()
-    db.commit()
-
     broadcast = db.query(Broadcast).filter(Broadcast.broadcast_id == broadcast_id).first()
 
     notification_ids: list[int] = []
@@ -776,13 +774,11 @@ def _create_one(db, ctx: dict, item: dict) -> tuple[int, list[int], list[int]]:
         notes = notify_announcement_published(db, broadcast)
         for note in notes:
             notification_ids.append(note.notification_id)
-            deliveries = (
-                db.query(ParentNotificationDelivery)
-                .filter(ParentNotificationDelivery.notification_id == note.notification_id)
-                .all()
-            )
-            delivery_ids.extend(d.delivery_id for d in deliveries)
-        db.commit()
+            # Seed notifications are examples for the in-app UI only. Never
+            # enqueue fixture notices for delivery to real parent email addresses.
+            db.query(ParentNotificationDelivery).filter(
+                ParentNotificationDelivery.notification_id == note.notification_id
+            ).delete(synchronize_session=False)
 
     return broadcast.broadcast_id, notification_ids, delivery_ids
 
@@ -943,6 +939,7 @@ def run(
                     delivery_ids_all.extend(delivery_ids)
                     _sync_created_arrays()
                     _write_manifest(path, manifest)
+                    db.commit()
                     log(
                         f"  created broadcast_id={created_broadcast_id} "
                         f"{item['period']} {item['creator']['user_role']} "
@@ -1057,6 +1054,7 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
         from common.config import settings
 
         url = settings.DATABASE_URL
+    _require_seed_gate(url)
     engine = _make_engine(url)
     SessionLocal = sessionmaker(bind=engine)
 
@@ -1233,25 +1231,22 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         check("sender_user_id matches creator for all rows", not bad_sender, f"{len(bad_sender)} invalid")
 
         # Check notifications match _notifiable_broadcast for published rows.
-        expected_notifiable = sum(
-            1 for row in rows
-            if row.publication_status == "published"
-            and row.priority in ("important", "urgent")
-            and (row.expires_at is None or row.expires_at >= _now())
-        )
+        expected_notification_ids = [
+            int(notification_id)
+            for notification_id in manifest.get("created", {}).get("notification_ids", [])
+        ]
         actual_notes = (
             db.query(func.count(ParentNotification.notification_id))
             .filter(
-                ParentNotification.school_id == school_id,
-                ParentNotification.source_type == "broadcast",
+                ParentNotification.notification_id.in_(expected_notification_ids)
             )
             .scalar()
             or 0
         )
         check(
-            f"parent notifications exist for notifiable broadcasts (expected >= {expected_notifiable})",
-            actual_notes >= expected_notifiable,
-            f"actual={actual_notes} expected>={expected_notifiable}",
+            "fixture parent notifications exist",
+            actual_notes == len(expected_notification_ids),
+            f"actual={actual_notes} expected={len(expected_notification_ids)}",
         )
 
         # Check no pilot-scope broadcasts exist in the seed (pilot scope is allowed

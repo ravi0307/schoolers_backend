@@ -24,7 +24,7 @@ from common.models import AcademicYear, School, SchoolClass, Staff, TeacherClass
 
 SCHOOL_NAME = "Teresa convent School"
 YEAR_NAME = "2026-27"
-SECONDARY_CLASS_IDS = [39, 40, 41, 42]  # Class 7A-10A
+SECONDARY_CLASS_NAMES = [f"Class {n}A" for n in range(7, 11)]
 
 # One new teacher per core subject; each teaches that subject across 7A-10A
 # (4 classes x 5 periods/week = 20 slots, well within the 40-slot capacity).
@@ -41,6 +41,9 @@ NEW_TEACHERS = [
 
 
 def main() -> None:
+    from seed.run import guard_local
+
+    guard_local(settings.DATABASE_URL)
     engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True)
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -58,16 +61,23 @@ def main() -> None:
         if year is None:
             raise SystemExit(f"Academic year {YEAR_NAME!r} not found in {SCHOOL_NAME}")
 
-        # 1. Clean up stale assignment rows for classes 7A-10A.
-        stale = (
-            db.query(TeacherClassSubject)
-            .filter(TeacherClassSubject.class_id.in_(SECONDARY_CLASS_IDS))
+        classes = (
+            db.query(SchoolClass)
+            .filter(
+                SchoolClass.school_id == school_id,
+                SchoolClass.name.in_(SECONDARY_CLASS_NAMES),
+            )
             .all()
         )
-        for row in stale:
-            db.delete(row)
-        db.commit()
-        print(f"Removed {len(stale)} stale TeacherClassSubject rows for Class 7A-10A.")
+        classes_by_name = {school_class.name: school_class for school_class in classes}
+        missing = sorted(set(SECONDARY_CLASS_NAMES) - set(classes_by_name))
+        if missing:
+            raise SystemExit(f"Missing classes in {SCHOOL_NAME}: {', '.join(missing)}")
+        secondary_class_ids = [classes_by_name[name].class_id for name in SECONDARY_CLASS_NAMES]
+
+        # 1. Clean up stale assignment rows for classes 7A-10A.
+        # Existing assignments may already be valid timetable data. Preserve them
+        # on reruns; this preparation script only creates the teacher identities.
 
         # 2. Create the 8 dedicated secondary-band teachers (matched by name).
         for name, role_title in NEW_TEACHERS:
@@ -97,14 +107,8 @@ def main() -> None:
         db.commit()
 
         # 3. Sanity report: assignment coverage for classes 7A-10A.
-        classes = (
-            db.query(SchoolClass)
-            .filter(SchoolClass.class_id.in_(SECONDARY_CLASS_IDS))
-            .order_by(SchoolClass.class_id)
-            .all()
-        )
         print("\nClass 7A-10A current state:")
-        for c in classes:
+        for c in sorted(classes, key=lambda item: item.class_id):
             tcs = (
                 db.query(TeacherClassSubject)
                 .filter(TeacherClassSubject.class_id == c.class_id)

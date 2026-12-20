@@ -45,6 +45,7 @@ import random
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from sqlalchemy import delete, func
@@ -362,7 +363,8 @@ def manifest_path(run_id: str) -> Path:
 
 def _write_manifest(path: Path, manifest: dict) -> None:
     MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2, default=str))
+    with path.open("x") as handle:
+        handle.write(json.dumps(manifest, indent=2, default=str))
 
 
 def _load_manifest(run_id: str) -> dict:
@@ -854,10 +856,9 @@ def run(
                 )
                 raise
 
-        session.commit()
         after = _counts(session)
 
-        run_id = f"{RUN_PREFIX}{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        run_id = f"{RUN_PREFIX}{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:10]}"
         manifest = {
             "run_id": run_id,
             "school_id": SCHOOL_ID,
@@ -883,6 +884,7 @@ def run(
         }
         path = manifest_path(run_id)
         _write_manifest(path, manifest)
+        session.commit()
         log(
             f"Run {run_id}: created={len(created)}, reused={len(reused)}, "
             f"failed={len(failed)}, school4_tickets_after={after['school4_tickets']}"

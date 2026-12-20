@@ -130,7 +130,8 @@ def cmd_timetable(args) -> None:
     url_str = database_url()
     guard_local(url_str)
     if args.verify:
-        timetable_mod.verify(database_url=url_str)
+        if not timetable_mod.verify(database_url=url_str):
+            raise SystemExit(1)
     else:
         timetable_mod.run(dry_run=args.dry_run, database_url=url_str)
 
@@ -141,7 +142,8 @@ def cmd_timetable_teresa(args) -> None:
     url_str = database_url()
     guard_local(url_str)
     if args.verify:
-        timetable_teresa_mod.verify(database_url=url_str)
+        if not timetable_teresa_mod.verify(database_url=url_str):
+            raise SystemExit(1)
     else:
         timetable_teresa_mod.run(dry_run=args.dry_run, database_url=url_str)
 
@@ -153,7 +155,8 @@ def cmd_exam_teresa(args) -> None:
     url_str = database_url()
     guard_local(url_str)
     if args.verify:
-        exams_teresa_mod.verify(database_url=url_str)
+        if not exams_teresa_mod.verify(database_url=url_str):
+            raise SystemExit(1)
     else:
         exams_teresa_mod.run(dry_run=args.dry_run, database_url=url_str)
 

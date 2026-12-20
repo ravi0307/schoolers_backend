@@ -4799,4 +4799,6 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
+    from seed.run import guard_local, database_url
+    guard_local(database_url())
     main()

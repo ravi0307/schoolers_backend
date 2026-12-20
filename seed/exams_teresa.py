@@ -80,8 +80,8 @@ EXAM_TYPE_TE = "Terminal"       # End-of-year exam
 # Session timing
 SESSION_START_MORNING = time(9, 0)
 SESSION_END_MORNING = time(12, 0)
-SESSION_START_AFTERNOON = time(1, 0)
-SESSION_END_AFTERNOON = time(4, 0)
+SESSION_START_AFTERNOON = time(13, 0)
+SESSION_END_AFTERNOON = time(16, 0)
 SESSION_VENUE_MAIN = "Main Hall"
 SESSION_VENUE_HALL_B = "Hall B"
 SESSION_VENUE_HALL_C = "Hall C"
@@ -178,25 +178,27 @@ def _get_or_create_school_world(db: Session, summary: Summary):
     from common import models as common_models
     for class_name in TERESA_CLASSES:
         cls = classes[class_name]
-        # Check if ClassSubject exists for this class
-        existing_cs = db.query(ClassSubjectModel).filter(ClassSubjectModel.class_id == cls.class_id).first()
-        if existing_cs:
-            continue
-        
-        # Build offerings from TeacherClassSubject
+        existing_subject_ids = {
+            subject_id for (subject_id,) in db.query(ClassSubjectModel.subject_id)
+            .filter(ClassSubjectModel.class_id == cls.class_id).all()
+        }
         tcs = db.query(TeacherClassSubject).filter(
             TeacherClassSubject.class_id == cls.class_id,
             TeacherClassSubject.is_active.is_(True),
         ).all()
+        added_subject_ids = set()
         for tc in tcs:
+            if tc.subject_id in existing_subject_ids or tc.subject_id in added_subject_ids:
+                continue
             cs = ClassSubjectModel(
                 class_id=cls.class_id,
                 subject_id=tc.subject_id,
                 is_required=True,
             )
             db.add(cs)
+            added_subject_ids.add(tc.subject_id)
             summary.note_created(f"ClassSubject class={class_name} subject_id={tc.subject_id}")
-    db.commit()
+    db.flush()
 
     # Get subjects per class from ClassSubject table
     tcs_by_class = {}
@@ -400,7 +402,7 @@ def _seed_exam_sessions_for_class(db: Session, exam, exam_type_name, classes, su
                 subject = offering_subjects[subject_name]
                 session_date = session_dates.get((exam.name, subject_name))
                 if not session_date:
-                    session_date = date(2026, 10, 20)  # Default
+                    session_date = date(2026, 10, 21)  # Avoid the Dussehra closure on 20 Oct.
 
                 # Morning session for core subjects
                 venue = SESSION_VENUE_MAIN if subject_name in CORE_SUBJECTS else SESSION_VENUE_HALL_B
@@ -430,7 +432,10 @@ def _seed_exam_sessions_for_class(db: Session, exam, exam_type_name, classes, su
                 if subject_name not in offering_subjects:
                     continue
                 subject = offering_subjects[subject_name]
-                session_date = date(2027, 3, 15)  # Terminal exam date
+                default_terminal_date = date(2027, 3, 15) + dt.timedelta(
+                    days=TERESA_SUBJECTS.index(subject_name)
+                )
+                session_date = session_dates.get((exam.name, subject_name), default_terminal_date)
 
                 venue = SESSION_VENUE_MAIN if subject_name in CORE_SUBJECTS else SESSION_VENUE_HALL_C
                 _ensure_session(
@@ -463,11 +468,8 @@ def run(dry_run: bool = False, database_url: str | None = None) -> dict:
             return {"dry_run": True, "created": [], "existing": summary.existing,
                     "actions": summary.actions}
 
-        # Enable examinations flag if needed
         if not school.examinations_enabled:
-            school.examinations_enabled = True
-            db.commit()
-            summary.note_created("school.examinations_enabled = True")
+            raise SystemExit("Examinations are disabled for this school; enable the feature before seeding.")
 
         # Create academic year and periods
         year = _ensure_year(db, school, summary)
@@ -624,7 +626,7 @@ def run(dry_run: bool = False, database_url: str | None = None) -> dict:
 
         db.commit()
 
-    summary.print()
+    log(f"created={len(summary.created)} existing={len(summary.existing)}")
     log("done")
     return {
         "dry_run": False,
@@ -654,9 +656,13 @@ def verify(database_url: str | None = None) -> None:
         # Count examinations by type
         exams = db.query(Examination).filter(Examination.school_id == school.school_id).all()
         print(f"\nTotal examinations in {SCHOOL_NAME}: {len(exams)}")
+        exam_types = {item.type_id: item for item in db.query(ExaminationType).all()}
+        all_ok = bool(exams)
         for exam in exams:
             sessions = db.query(ExaminationSession).filter(ExaminationSession.exam_id == exam.exam_id).count()
-            print(f"  {exam.name} ({exam.status}): {sessions} sessions, type={exam.type.name if exam.type else 'N/A'}")
+            exam_type = exam_types.get(exam.type_id)
+            print(f"  {exam.name} ({exam.status}): {sessions} sessions, type={exam_type.name if exam_type else 'N/A'}")
+            all_ok = all_ok and sessions > 0 and exam_type is not None
 
         # Verify academic year exists
         year = db.query(AcademicYear).filter(
@@ -668,9 +674,12 @@ def verify(database_url: str | None = None) -> None:
         # Verify examination types
         types = db.query(ExaminationType).filter(ExaminationType.school_id == school.school_id).all()
         print(f"Examination types: {[t.name for t in types]}")
+        return all_ok and year is not None and bool(types)
 
 
 if __name__ == "__main__":
+    from seed.run import guard_local, database_url
+    guard_local(database_url())
     import argparse
     parser = argparse.ArgumentParser(description="Seed Teresa Convent examination fixtures")
     parser.add_argument("--dry-run", action="store_true", help="Roll back changes")
@@ -678,6 +687,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if args.verify:
-        verify()
+        if not verify():
+            raise SystemExit(1)
     else:
         run(dry_run=args.dry_run)

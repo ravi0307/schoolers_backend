@@ -44,6 +44,7 @@ import random
 import re
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from sqlalchemy import delete, func
@@ -168,7 +169,8 @@ def manifest_path(run_id: str) -> Path:
 
 def _write_manifest(path: Path, manifest: dict) -> None:
     MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2, default=str))
+    with path.open("x") as handle:
+        handle.write(json.dumps(manifest, indent=2, default=str))
 
 
 def _load_manifest(run_id: str) -> dict:
@@ -555,7 +557,6 @@ def run(
             session.flush()
             created_salary_ids = [row.salary_id for row in new_salaries]
             created_fee_ids = [row.fee_id for row in new_fees]
-            session.commit()
         except Exception as error:  # noqa: BLE001 - surface and roll back cleanly
             session.rollback()
             log(f"FAILED: {type(error).__name__}: {error}")
@@ -563,7 +564,7 @@ def run(
 
         after = _counts(session)
 
-        run_id = f"{RUN_PREFIX}{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        run_id = f"{RUN_PREFIX}{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:10]}"
         manifest = {
             "run_id": run_id,
             "school_id": SCHOOL_ID,
@@ -598,6 +599,7 @@ def run(
         }
         path = manifest_path(run_id)
         _write_manifest(path, manifest)
+        session.commit()
         log(
             f"Run {run_id}: created salaries={len(created_salary_ids)}, "
             f"fees={len(created_fee_ids)}; reused salaries={reused_salaries}, "
@@ -664,11 +666,11 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         )
 
         # Other schools must remain exactly as they were.
-        other_ok = (
-            counts["salaries"].get(1, 0) == OTHER_SCHOOL_BASELINE["salaries"][1]
-            and counts["salaries"].get(2, 0) == OTHER_SCHOOL_BASELINE["salaries"][2]
-            and counts["fees"].get(1, 0) == OTHER_SCHOOL_BASELINE["fees"][1]
-            and counts["fees"].get(2, 0) == OTHER_SCHOOL_BASELINE["fees"][2]
+        baseline = manifest.get("baseline", {})
+        other_ok = all(
+            counts[table].get(school_id, 0) == baseline.get(table, {}).get(school_id, 0)
+            for table in ("salaries", "fees")
+            for school_id in (1, 2)
         )
         check(
             "other schools' salaries/fees untouched",

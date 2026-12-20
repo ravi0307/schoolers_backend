@@ -309,6 +309,7 @@ def _plan(db, school_id: int) -> dict:
             entry["has_in_app"]
             and entry["category"] in READ_CATEGORIES
             and entry["read_at"] is None
+            and created <= anchor_end
             and _pick_bucket(row["notification_id"], "read", READ_FRACTION_NUM, READ_FRACTION_DEN)
         ):
             age_days = max(0, (ANCHOR_DATE - created.date()).days)
@@ -319,6 +320,8 @@ def _plan(db, school_id: int) -> dict:
             read_at = created + dt.timedelta(seconds=delay)
             if read_at > anchor_end:
                 read_at = anchor_end
+            if read_at < created:
+                continue
             entry["read_at"] = read_at
             plan["read"].append(entry)
 
@@ -440,6 +443,12 @@ def _apply_variety(
                 "school_id": school_id,
             },
         )
+        if expires_at is not None or not is_active:
+            db.query(ParentNotificationDelivery).filter(
+                ParentNotificationDelivery.notification_id == entry["notification_id"],
+                ParentNotificationDelivery.channel == "email",
+                ParentNotificationDelivery.status == "queued",
+            ).delete(synchronize_session=False)
         applied.append(
             {
                 "notification_id": entry["notification_id"],

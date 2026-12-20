@@ -408,18 +408,19 @@ def run(dry_run: bool = False, database_url: str | None = None) -> None:
                 db.commit()
                 print("\n[OK] Timetable fixtures committed.")
 
+        except BaseException:
+            db.rollback()
+            raise
         finally:
             # Restore examinations flag
             if not original_flag:
                 school.examinations_enabled = False
-                if not dry_run:
-                    db.commit()
                 summary.note_created("School.examinations_enabled = False (restored)")
 
         summary.print()
 
 
-def verify(database_url: str | None = None) -> None:
+def verify(database_url: str | None = None) -> bool:
     """Read-only verification of the seeded timetable state."""
     from seed.db import make_engine
 
@@ -507,6 +508,7 @@ def verify(database_url: str | None = None) -> None:
                 print(f"  WARNING: {cls.name} has {cnt} entries, expected {expected_per_class}")
                 all_ok = False
 
+        all_ok = all_ok and len(classes) == len(expected_class_names)
         if all_ok:
             print(f"All classes have {expected_per_class} entries: PASS")
 
@@ -524,15 +526,20 @@ def verify(database_url: str | None = None) -> None:
                 print(f"Break period ({break_period.period_time}) empty: PASS")
             else:
                 print(f"Break period has {break_entries} entries: FAIL")
+                all_ok = False
+        return all_ok and teacher_conflicts == 0
 
 
 if __name__ == "__main__":
+    from seed.run import guard_local, database_url
+    guard_local(database_url())
     parser = argparse.ArgumentParser(description="Seed/verify Teresa Convent timetable fixtures")
     parser.add_argument("--dry-run", action="store_true", help="Roll back changes")
     parser.add_argument("--verify", action="store_true", help="Run verification only")
     args = parser.parse_args()
 
     if args.verify:
-        verify()
+        if not verify():
+            raise SystemExit(1)
     else:
         run(dry_run=args.dry_run)

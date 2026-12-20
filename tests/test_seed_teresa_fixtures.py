@@ -10,10 +10,12 @@ from __future__ import annotations
 import datetime as dt
 import os
 import random
+import tempfile
 import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -1071,6 +1073,28 @@ class FixtureHelperTests(unittest.TestCase):
         make_engine.assert_called_once_with("postgresql://u:p@localhost:5432/schoolers")
         engine.begin.assert_not_called()
         self.assertIn("13 school notifications", output.getvalue())
+
+    def test_school_notification_cleanup_requires_run_manifest(self):
+        with self.assertRaisesRegex(SystemExit, "run_id is required"):
+            school_notifications.cleanup(database_url="postgresql://u:p@localhost/db")
+
+    def test_manifest_writers_do_not_replace_existing_ownership(self):
+        for writer in (accounts._write_manifest, support_tickets._write_manifest):
+            with self.subTest(writer=writer.__module__), tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "owned.json"
+                writer(path, {"created": [1]})
+                with self.assertRaises(FileExistsError):
+                    writer(path, {"created": []})
+
+    def test_exam_afternoon_sessions_use_24_hour_time(self):
+        self.assertEqual(exams_teresa.SESSION_START_AFTERNOON.hour, 13)
+        self.assertEqual(exams_teresa.SESSION_END_AFTERNOON.hour, 16)
+
+    def test_baseline_timetable_uses_numeric_grade_names(self):
+        self.assertEqual(
+            timetable.CLASS_SUBJECT_ORDER.keys(),
+            {"Grade 1", "Grade 2", "Grade 3", "Grade 4", "Grade 5", "Grade 6"},
+        )
 
     def test_exams_teresa_constants_are_consistent(self):
         self.assertEqual(exams_teresa.SCHOOL_NAME, "Teresa convent School")
