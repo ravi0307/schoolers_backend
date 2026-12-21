@@ -1117,7 +1117,7 @@ class FixtureHelperTests(unittest.TestCase):
         self.assertEqual(exams_teresa.SESSION_START_AFTERNOON.hour, 13)
         self.assertEqual(exams_teresa.SESSION_END_AFTERNOON.hour, 16)
 
-    def test_exam_dry_run_rolls_back_prerequisite_offerings(self):
+    def test_exam_dry_run_rolls_back_before_returning(self):
         db = MagicMock()
         db.__enter__.return_value = db
         school = SimpleNamespace(school_id=4, name=exams_teresa.SCHOOL_NAME)
