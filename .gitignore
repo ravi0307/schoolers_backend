@@ -15,6 +15,7 @@ __pycache__/
 *.log
 services/*/uploads/
 uploads/
+seed/manifests/
 
 # Database backups (never commit dumps)
 backups/

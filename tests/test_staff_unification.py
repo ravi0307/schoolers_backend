@@ -157,6 +157,22 @@ class UnifiedStaffModelTests(unittest.TestCase):
         self.assertEqual(overview["staff"], 3)
         self.assertEqual(overview["teachers"] + overview["staff"], 4)
 
+    def test_reports_count_active_routes_regardless_of_journey_status(self):
+        """Active means configured, not mid-journey.
+
+        Route.status only holds a journey state (Scheduled, Running, ...); the
+        legacy "On route" value is no longer written, so counting on it made
+        the dashboard report zero routes for every school.
+        """
+        self.assertEqual(reports_repo.school_overview(self.db, 1)["active_routes"], 1)
+        self.db.add_all([
+            Route(route_id=2, school_id=1, name="Route 2", vehicle="Van 2", status="Scheduled"),
+            Route(route_id=3, school_id=1, name="Route 3", vehicle="Van 3", status="Running", is_active=False),
+            Route(route_id=4, school_id=2, name="Other school", vehicle="Van 4", status="Scheduled"),
+        ])
+        self.db.commit()
+        self.assertEqual(reports_repo.school_overview(self.db, 1)["active_routes"], 2)
+
     def test_teacher_listing_only_returns_teacher_typed_active_staff(self):
         listed = people_repo.list_teachers(self.db, school_id=1)
         self.assertEqual([t["staff_id"] for t in listed], [1])
