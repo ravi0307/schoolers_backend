@@ -1117,6 +1117,26 @@ class FixtureHelperTests(unittest.TestCase):
         self.assertEqual(exams_teresa.SESSION_START_AFTERNOON.hour, 13)
         self.assertEqual(exams_teresa.SESSION_END_AFTERNOON.hour, 16)
 
+    def test_exam_dry_run_rolls_back_prerequisite_offerings(self):
+        db = MagicMock()
+        db.__enter__.return_value = db
+        school = SimpleNamespace(school_id=4, name=exams_teresa.SCHOOL_NAME)
+        session_factory = MagicMock(return_value=db)
+        with (
+            patch("seed.db.make_engine"),
+            patch.object(exams_teresa, "sessionmaker", return_value=session_factory),
+            patch.object(
+                exams_teresa,
+                "_get_or_create_school_world",
+                return_value=(school, {}, {}, {}, 1),
+            ),
+            redirect_stdout(StringIO()),
+        ):
+            result = exams_teresa.run(dry_run=True, database_url="postgresql://test/db")
+        self.assertTrue(result["dry_run"])
+        db.rollback.assert_called_once_with()
+        db.commit.assert_not_called()
+
     def test_baseline_timetable_uses_numeric_grade_names(self):
         self.assertEqual(
             timetable.CLASS_SUBJECT_ORDER.keys(),

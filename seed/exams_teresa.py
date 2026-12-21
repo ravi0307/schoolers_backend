@@ -468,6 +468,7 @@ def run(dry_run: bool = False, database_url: str | None = None) -> dict:
         log(f"  classes: {len(classes)}, subjects: {len(subjects)}")
 
         if dry_run:
+            db.rollback()
             log("Dry run only; nothing was written.")
             return {"dry_run": True, "created": [], "existing": summary.existing,
                     "actions": summary.actions}
