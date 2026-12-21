@@ -342,7 +342,12 @@ def log(msg: str) -> None:
 
 
 def _require_seed_gate(url: str) -> None:
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         raise SystemExit("Refusing: environment reports production.")
     parsed = make_url(url)
     host = parsed.host or "localhost"
@@ -856,6 +861,7 @@ def run(
                 )
                 raise
 
+        session.flush()
         after = _counts(session)
 
         run_id = f"{RUN_PREFIX}{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:10]}"
@@ -919,6 +925,11 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
             f"{summary['messages']} messages"
         )
 
+        manifests = sorted(MANIFEST_DIR.glob(f"{RUN_PREFIX}*.json"))
+        baseline_school1 = 2
+        if manifests:
+            latest_manifest = json.loads(manifests[-1].read_text())
+            baseline_school1 = latest_manifest.get("baseline", {}).get("school1_tickets", baseline_school1)
         counts = _counts(session)
         check(
             "school 4 ticket count equals plan",
@@ -927,8 +938,8 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         )
         check(
             "existing school 1 tickets untouched",
-            counts["school1_tickets"] == 2,
-            f"db={counts['school1_tickets']} expected=2",
+            counts["school1_tickets"] == baseline_school1,
+            f"db={counts['school1_tickets']} baseline={baseline_school1}",
         )
 
         missing = 0

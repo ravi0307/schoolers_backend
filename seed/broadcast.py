@@ -116,7 +116,12 @@ def log(msg: str) -> None:
 
 
 def _require_seed_gate(url: str) -> None:
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         raise SystemExit("Refusing: environment reports production.")
     parsed = make_url(url)
     host = parsed.host or "localhost"
@@ -774,10 +779,21 @@ def _create_one(db, ctx: dict, item: dict) -> tuple[int, list[int], list[int]]:
         notes = notify_announcement_published(db, broadcast)
         for note in notes:
             notification_ids.append(note.notification_id)
+            in_app_deliveries = (
+                db.query(ParentNotificationDelivery)
+                .filter(
+                    ParentNotificationDelivery.notification_id == note.notification_id,
+                    ParentNotificationDelivery.channel == "in_app",
+                )
+                .all()
+            )
+            delivery_ids.extend(delivery.delivery_id for delivery in in_app_deliveries)
             # Seed notifications are examples for the in-app UI only. Never
             # enqueue fixture notices for delivery to real parent email addresses.
             db.query(ParentNotificationDelivery).filter(
-                ParentNotificationDelivery.notification_id == note.notification_id
+                ParentNotificationDelivery.notification_id == note.notification_id,
+                ParentNotificationDelivery.channel == "email",
+                ParentNotificationDelivery.status == "queued",
             ).delete(synchronize_session=False)
 
     return broadcast.broadcast_id, notification_ids, delivery_ids
@@ -1231,31 +1247,27 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         check("sender_user_id matches creator for all rows", not bad_sender, f"{len(bad_sender)} invalid")
 
         # Check notifications match _notifiable_broadcast for published rows.
-        expected_notification_ids = [
-            int(notification_id)
-            for notification_id in manifest.get("created", {}).get("notification_ids", [])
-        ]
-        actual_notes = (
-            db.query(func.count(ParentNotification.notification_id))
-            .filter(
-                ParentNotification.notification_id.in_(expected_notification_ids)
-            )
-            .scalar()
-            or 0
-        )
+        notification_checks = []
+        for broadcast_row in rows:
+            expected_parents = set()
+            if broadcast_row.scope != "pilot" and _notifiable_broadcast(broadcast_row):
+                expected_parents = set(announcement_recipient_parent_ids(db, broadcast_row))
+            event_key = f"broadcast:{broadcast_row.broadcast_id}:published"
+            actual_parents = {
+                notification.parent_id
+                for notification in db.query(ParentNotification)
+                .filter(
+                    ParentNotification.school_id == school_id,
+                    ParentNotification.source_type == "broadcast",
+                    ParentNotification.source_event_key == event_key,
+                )
+                .all()
+            }
+            notification_checks.append(actual_parents == expected_parents)
         check(
-            "fixture parent notifications exist",
-            actual_notes == len(expected_notification_ids),
-            f"actual={actual_notes} expected={len(expected_notification_ids)}",
-        )
-
-        # Check no pilot-scope broadcasts exist in the seed (pilot scope is allowed
-        # but should never generate parent notifications; verified separately).
-        pilot_scoped = [row.broadcast_id for row in rows if row.scope == "pilot"]
-        check(
-            "pilot-scope broadcasts present (no parent notifications expected)",
-            True,
-            f"{len(pilot_scoped)} pilot-scope rows",
+            "fixture notifications match each broadcast event and audience",
+            all(notification_checks),
+            f"checked={len(notification_checks)} broadcasts",
         )
 
         print(f"\nBroadcast seed verification for {ctx['school_name']} (school_id={school_id}):")

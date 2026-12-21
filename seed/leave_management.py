@@ -238,7 +238,12 @@ def log(msg: str) -> None:
 
 
 def _require_seed_gate(url: str) -> None:
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         raise SystemExit("Refusing: environment reports production.")
     parsed = make_url(url)
     host = parsed.host or "localhost"

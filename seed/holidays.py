@@ -103,7 +103,12 @@ def log(msg: str) -> None:
 
 
 def _require_seed_gate() -> None:
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         raise SystemExit("Refusing: environment reports production.")
     if os.environ.get("ALLOW_HOLIDAY_SEED") != "true":
         raise SystemExit(

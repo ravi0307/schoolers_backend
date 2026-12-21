@@ -106,7 +106,12 @@ def log(msg: str) -> None:
 
 
 def _require_seed_gate(url: str) -> None:
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         raise SystemExit("Refusing: environment reports production.")
     parsed = make_url(url)
     host = parsed.host or "localhost"
@@ -775,8 +780,9 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
                 inactive_ids = {int(e["notification_id"]) for e in manifest.get("created", {}).get("inactive", [])}
                 check(
                     "manifest read ids are a subset of read notifications",
-                    bool(read_ids)
-                    and db.execute(
+                    not read_ids
+                    or (
+                        db.execute(
                         text(
                             """
                             SELECT COUNT(*) FROM parent_notifications
@@ -784,14 +790,16 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
                             """
                         ),
                         {"ids": sorted(read_ids)},
-                    ).scalar()
-                    == len(read_ids),
+                        ).scalar()
+                        == len(read_ids)
+                    ),
                     f"{len(read_ids)} read ids",
                 )
                 check(
                     "manifest expired ids are expired",
-                    bool(expired_ids)
-                    and db.execute(
+                    not expired_ids
+                    or (
+                        db.execute(
                         text(
                             """
                             SELECT COUNT(*) FROM parent_notifications
@@ -799,14 +807,16 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
                             """
                         ),
                         {"ids": sorted(expired_ids), "now": now},
-                    ).scalar()
-                    == len(expired_ids),
+                        ).scalar()
+                        == len(expired_ids)
+                    ),
                     f"{len(expired_ids)} expired ids",
                 )
                 check(
                     "manifest inactive ids are inactive",
-                    bool(inactive_ids)
-                    and db.execute(
+                    not inactive_ids
+                    or (
+                        db.execute(
                         text(
                             """
                             SELECT COUNT(*) FROM parent_notifications
@@ -814,8 +824,9 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
                             """
                         ),
                         {"ids": sorted(inactive_ids)},
-                    ).scalar()
-                    == len(inactive_ids),
+                        ).scalar()
+                        == len(inactive_ids)
+                    ),
                     f"{len(inactive_ids)} inactive ids",
                 )
                 check(
@@ -906,23 +917,22 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
                 prior_modified_by = prior["modified_by"]
                 prior_modified_at = _parse_ts(prior["modified_at"])
 
-                current_read = db.execute(
-                    text("SELECT read_at FROM parent_notifications WHERE notification_id = :n"),
+                current = db.execute(
+                    text("""SELECT read_at, expires_at, is_active, modified_by, modified_at
+                           FROM parent_notifications WHERE notification_id = :n"""),
                     {"n": row.notification_id},
-                ).scalar()
-                current_expiry = db.execute(
-                    text("SELECT expires_at FROM parent_notifications WHERE notification_id = :n"),
-                    {"n": row.notification_id},
-                ).scalar()
-                current_active = db.execute(
-                    text("SELECT is_active FROM parent_notifications WHERE notification_id = :n"),
-                    {"n": row.notification_id},
-                ).scalar()
+                ).one_or_none()
+                if current is None:
+                    summary["missing"].append(row.notification_id)
+                    continue
+                current_read, current_expiry, current_active, current_modified_by, current_modified_at = current
 
                 if (
                     current_read == prior_read
                     and current_expiry == prior_expiry
                     and current_active == prior_active
+                    and current_modified_by == prior_modified_by
+                    and current_modified_at == prior_modified_at
                 ):
                     summary["already_baseline"].append(row.notification_id)
                     continue

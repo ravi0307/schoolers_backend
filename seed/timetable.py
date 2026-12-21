@@ -393,6 +393,10 @@ def run(dry_run: bool = False, database_url: str | None = None) -> None:
                             f"subject={subject_name} teacher={staff_id}"
                         )
 
+            if not original_flag:
+                school.examinations_enabled = False
+                summary.note_created("School.examinations_enabled = False (restored)")
+
             if dry_run:
                 db.rollback()
                 print("\n[DRY RUN] Rolled back; no changes persisted.")
@@ -403,12 +407,6 @@ def run(dry_run: bool = False, database_url: str | None = None) -> None:
         except BaseException:
             db.rollback()
             raise
-        finally:
-            # Restore examinations flag
-            if not original_flag:
-                school.examinations_enabled = False
-                summary.note_created(f"School.examinations_enabled = False (restored)")
-
         summary.print()
 
 

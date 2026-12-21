@@ -88,7 +88,12 @@ def log(msg: str) -> None:
 
 
 def _require_seed_gate() -> None:
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         raise SystemExit("Refusing: environment reports production.")
     if os.environ.get("ALLOW_TRANSPORT_SEED") != "true":
         raise SystemExit(
@@ -690,7 +695,10 @@ def _chunked(rows: list[dict], size: int = 2000):
         yield rows[start:start + size]
 
 
-def _persist_built(engine, ctx: dict, built: dict, changes: list[dict]) -> dict:
+def _persist_built(
+    engine, ctx: dict, built: dict, changes: list[dict],
+    manifest_path: Path | None = None, manifest: dict | None = None,
+) -> dict:
     school_id = ctx["school_id"]
     admin_user_id = ctx["admin_user_id"]
     trip_map = {
@@ -768,6 +776,16 @@ def _persist_built(engine, ctx: dict, built: dict, changes: list[dict]) -> dict:
             conn.execute(TripStudent.__table__.insert(), chunk)
         for chunk in _chunked(tsp_final):
             conn.execute(TripStopProgress.__table__.insert(), chunk)
+
+        if manifest_path is not None and manifest is not None:
+            manifest["master_changes"] = {"route_students": list(changes)}
+            manifest["created"] = {
+                "trip_ids": sorted(created_key_to_id.values()),
+                "trip_count": len(created_key_to_id),
+                "trip_student_count": len(ts_final),
+                "trip_stop_progress_count": len(tsp_final),
+            }
+            manifest_path.write_text(json.dumps(manifest, indent=2, default=str))
 
     return {
         "created_trip_keys": list(created_key_to_id.keys()),
@@ -1015,9 +1033,20 @@ def run(dry_run: bool = False, school_name: str = SCHOOL_NAME, database_url: str
     _require_seed_gate()
     stamp = dt.datetime.now()
     run_id = _new_run_id(ctx["school_id"], stamp)
+    MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
+    path = manifest_path(run_id)
+    provisional_manifest = {
+        "run_id": run_id,
+        "school_id": ctx["school_id"],
+        "school_name": ctx["school_name"],
+        "executed_at": stamp.isoformat(timespec="seconds"),
+        "created": {"trip_ids": [], "trip_count": 0},
+        "master_changes": {"route_students": []},
+    }
+    path.write_text(json.dumps(provisional_manifest, indent=2, default=str))
     students_after, stop_lookup = _target_stop_map(ctx, changes)
     built = _build_rows(ctx, students_after, stop_lookup, specs)
-    persisted = _persist_built(engine, ctx, built, changes)
+    persisted = _persist_built(engine, ctx, built, changes, path, provisional_manifest)
     log(
         f"Run {run_id}: created trips={persisted['trip_count']}, "
         f"skipped existing={len(persisted['skipped_trip_keys'])}, "
@@ -1055,14 +1084,13 @@ def run(dry_run: bool = False, school_name: str = SCHOOL_NAME, database_url: str
         ],
         "live_current_day": {"applied": False, "reason": "not started"},
     }
-    MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
-    path = manifest_path(run_id)
     path.write_text(json.dumps(manifest, indent=2, default=str))
 
     if persisted["created_trip_ids"]:
         manifest["live_current_day"] = _apply_live_current_day(
             engine, ctx, persisted["created_trip_keys"], today
         )
+    manifest["live_current_day"]["scenario_date"] = today.isoformat()
     path.write_text(json.dumps(manifest, indent=2, default=str))
 
     SessionLocal = sessionmaker(bind=engine)
@@ -1296,13 +1324,9 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
                 bad_assign += 1
         check("route_students pickup/drop stop types valid", bad_assign == 0, f"{bad_assign} invalid")
 
-        today = dt.date.today()
-        today_is_seeded = (
-            db.query(func.count(Trip.trip_id))
-            .filter(Trip.school_id == school_id, Trip.trip_date == today)
-            .scalar()
-            or 0
-        ) > 0
+        live_info = manifest.get("live_current_day", {})
+        today_is_seeded = bool(live_info.get("applied"))
+        today = dt.date.fromisoformat(live_info["scenario_date"]) if live_info.get("scenario_date") else dt.date.today()
         monitoring = transport_repo.list_vehicle_monitoring(db, school_id, today)
         check("monitoring returns 8 current-day journeys", not today_is_seeded or len(monitoring) == 8, f"{len(monitoring)}")
         status_list = sorted(row["status"] for row in monitoring)
@@ -1453,7 +1477,7 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
                 continue
             before = before_by_route[route_id]
             last_update = dt.datetime.fromisoformat(before["last_status_update"]) if before.get("last_status_update") else None
-            conn.execute(
+            restore_result = conn.execute(
                 update(Route.__table__)
                 .where(
                     Route.route_id == route_id,
@@ -1470,6 +1494,9 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
                     modified_at=_now_local(),
                 )
             )
+            if restore_result.rowcount != 1:
+                summary["warnings"].append(f"route {route_id} changed during cleanup; left as-is")
+                continue
             summary["restored"]["routes"] = summary["restored"].get("routes", 0) + 1
 
         if trip_ids:

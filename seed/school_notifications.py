@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import uuid
 from pathlib import Path
 import time
@@ -30,6 +31,11 @@ def _guard_local(database_url: str | None) -> None:
     from seed.run import guard_local
 
     guard_local(database_url or settings.DATABASE_URL)
+
+
+def _require_write_confirmation() -> None:
+    if os.environ.get("ALLOW_SCHOOL_NOTIFICATIONS_SEED") != "true":
+        raise SystemExit("Refusing to write. Set ALLOW_SCHOOL_NOTIFICATIONS_SEED=true to confirm.")
 
 
 SCHOOL_ID = 4
@@ -70,6 +76,7 @@ def run(dry_run: bool = False, school_name: str = "Teresa convent School",
     if dry_run:
         _log(f"dry run: would create {len(NOTIFICATIONS)} school notifications for school_id={SCHOOL_ID}")
         return {"dry_run": True, "created_ids": []}
+    _require_write_confirmation()
     
     now = dt.datetime.utcnow()
     created_ids = []
@@ -147,6 +154,7 @@ def cleanup(run_id: str | None = None, database_url: str | None = None) -> None:
     """Remove only notifications recorded as created by this seed run."""
     if not run_id:
         raise SystemExit("A school-notifications run_id is required for cleanup.")
+    _require_write_confirmation()
     _guard_local(database_url)
     path = MANIFEST_DIR / f"{run_id}.json"
     if not path.exists():

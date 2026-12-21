@@ -37,6 +37,11 @@ def database_url() -> str:
     return settings.DATABASE_URL
 
 
+def _verify_fixture(fixture_mod, **kwargs) -> None:
+    if fixture_mod.verify(**kwargs) is False:
+        raise SystemExit(1)
+
+
 def find_pg_dump() -> str | None:
     for candidate in LIKELY_PG_DUMPS:
         if Path(candidate).exists():
@@ -47,7 +52,12 @@ def find_pg_dump() -> str | None:
 def guard_local(url_str: str) -> None:
     url = make_url(url_str)
     host = url.host or "localhost"
-    if os.environ.get("NODE_ENV") == "production" or os.environ.get("ENV") == "production":
+    from common.config import settings
+    if (
+        os.environ.get("NODE_ENV") == "production"
+        or os.environ.get("ENV") == "production"
+        or settings.ENV.lower() == "production"
+    ):
         sys.exit("Refusing: environment reports production.")
     if host not in {"localhost", "127.0.0.1", "::1"}:
         sys.exit(f"Refusing: database host {host!r} is not local.")
@@ -167,11 +177,11 @@ def cmd_attendance_marks(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str)
+        _verify_fixture(fixture_mod, database_url=url_str)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -186,11 +196,11 @@ def cmd_transport_trips(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str, school_name=args.school)
+        _verify_fixture(fixture_mod, database_url=url_str, school_name=args.school)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -205,11 +215,11 @@ def cmd_holidays(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str, school_name=args.school)
+        _verify_fixture(fixture_mod, database_url=url_str, school_name=args.school)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -224,11 +234,11 @@ def cmd_leave_management(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str, school_name=args.school)
+        _verify_fixture(fixture_mod, database_url=url_str, school_name=args.school)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -243,11 +253,11 @@ def cmd_school_notifications(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str, school_name=args.school)
+        _verify_fixture(fixture_mod, database_url=url_str, school_name=args.school)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -262,11 +272,11 @@ def cmd_notification_variety(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str, school_name=args.school)
+        _verify_fixture(fixture_mod, database_url=url_str, school_name=args.school)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -281,11 +291,11 @@ def cmd_broadcast(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
-        fixture_mod.verify(database_url=url_str, school_name=args.school)
+        _verify_fixture(fixture_mod, database_url=url_str, school_name=args.school)
         return
     fixture_mod.run(
         dry_run=args.dry_run,
@@ -300,7 +310,7 @@ def cmd_accounts(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
@@ -321,7 +331,7 @@ def cmd_support_tickets(args) -> None:
 
     url_str = database_url()
     guard_local(url_str)
-    if args.cleanup:
+    if args.cleanup is not None:
         fixture_mod.cleanup(args.cleanup, database_url=url_str)
         return
     if args.verify:
