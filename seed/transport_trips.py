@@ -1128,6 +1128,10 @@ def _latest_manifest(school_id: int | None = None) -> dict:
     return candidates[-1][2]
 
 
+def _live_scenario_applied(live_info: dict) -> bool:
+    return bool(live_info.get("applied"))
+
+
 def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> bool:
     url = database_url or os.environ.get("DATABASE_URL")
     if not url:
@@ -1325,7 +1329,7 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         check("route_students pickup/drop stop types valid", bad_assign == 0, f"{bad_assign} invalid")
 
         live_info = manifest.get("live_current_day", {})
-        today_is_seeded = bool(live_info.get("applied"))
+        today_is_seeded = _live_scenario_applied(live_info)
         today = dt.date.fromisoformat(live_info["scenario_date"]) if live_info.get("scenario_date") else dt.date.today()
         monitoring = transport_repo.list_vehicle_monitoring(db, school_id, today)
         check("monitoring returns 8 current-day journeys", not today_is_seeded or len(monitoring) == 8, f"{len(monitoring)}")
@@ -1366,10 +1370,10 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         route2_drop = live_rows.get(("Route 2 - South", "drop"), {})
         check(
             "delayed journey reports delay reason and stop progress",
-            route2_drop.get("completed_stops") == 1
+            not today_is_seeded or (route2_drop.get("completed_stops") == 1
             and route2_drop.get("current_stop") == "Koramangala 5th Block"
             and route2_drop.get("total_students") == 30
-            and route2_drop.get("dropped_count") == 10,
+            and route2_drop.get("dropped_count") == 10),
             f"completed={route2_drop.get('completed_stops')} current={route2_drop.get('current_stop')} "
             f"dropped={route2_drop.get('dropped_count')}/{route2_drop.get('total_students')}",
         )

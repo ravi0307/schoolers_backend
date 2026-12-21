@@ -1109,6 +1109,10 @@ class FixtureHelperTests(unittest.TestCase):
             {"attendance": [3], "class_subjects": [[4, 9]]},
         )
 
+    def test_transport_live_scenario_check_requires_applied_scenario(self):
+        self.assertFalse(transport_trips._live_scenario_applied({"applied": False}))
+        self.assertTrue(transport_trips._live_scenario_applied({"applied": True}))
+
     def test_exam_afternoon_sessions_use_24_hour_time(self):
         self.assertEqual(exams_teresa.SESSION_START_AFTERNOON.hour, 13)
         self.assertEqual(exams_teresa.SESSION_END_AFTERNOON.hour, 16)
