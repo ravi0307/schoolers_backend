@@ -1086,6 +1086,21 @@ class FixtureHelperTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     writer(path, {"created": []})
 
+    def test_cleanup_manifest_updates_replace_existing_manifest(self):
+        for writer in (accounts._update_manifest, support_tickets._update_manifest):
+            with self.subTest(writer=writer.__module__), tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "owned.json"
+                path.write_text('{"cleaned": false}')
+                writer(path, {"cleaned": True})
+                self.assertEqual(path.read_text(), '{\n  "cleaned": true\n}')
+
+    def test_account_verification_normalizes_manifest_school_keys(self):
+        baseline = accounts._normalize_baseline(
+            {"salaries": {"1": 3}, "fees": {"2": 7}}
+        )
+        self.assertEqual(baseline["salaries"][1], 3)
+        self.assertEqual(baseline["fees"][2], 7)
+
     def test_exam_afternoon_sessions_use_24_hour_time(self):
         self.assertEqual(exams_teresa.SESSION_START_AFTERNOON.hour, 13)
         self.assertEqual(exams_teresa.SESSION_END_AFTERNOON.hour, 16)

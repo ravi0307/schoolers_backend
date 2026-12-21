@@ -178,6 +178,32 @@ def _write_manifest(path: Path, manifest: dict) -> None:
         handle.write(json.dumps(manifest, indent=2, default=str))
 
 
+def _update_manifest(path: Path, manifest: dict) -> None:
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temp_path.write_text(json.dumps(manifest, indent=2, default=str))
+    temp_path.replace(path)
+
+
+def _latest_active_manifest() -> dict:
+    manifests = []
+    for path in MANIFEST_DIR.glob(f"{RUN_PREFIX}*.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not data.get("cleaned_at"):
+            manifests.append(data)
+    return max(manifests, key=lambda item: item.get("generated_at", ""), default={})
+
+
+def _normalize_baseline(baseline: dict | None) -> dict:
+    baseline = baseline or OTHER_SCHOOL_BASELINE
+    return {
+        table: {int(school_id): count for school_id, count in baseline.get(table, {}).items()}
+        for table in ("salaries", "fees")
+    }
+
+
 def _load_manifest(run_id: str) -> dict:
     path = manifest_path(run_id)
     if not path.exists():
@@ -671,7 +697,7 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         )
 
         # Other schools must remain exactly as they were.
-        baseline = manifest.get("baseline", {})
+        baseline = _normalize_baseline(_latest_active_manifest().get("baseline"))
         other_ok = all(
             counts[table].get(school_id, 0) == baseline.get(table, {}).get(school_id, 0)
             for table in ("salaries", "fees")
@@ -923,7 +949,7 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
             "school4_salaries_after": after["salaries"].get(SCHOOL_ID, 0),
             "school4_fees_after": after["fees"].get(SCHOOL_ID, 0),
         }
-        _write_manifest(manifest_path(run_id), manifest)
+        _update_manifest(manifest_path(run_id), manifest)
         log(
             f"Cleanup {run_id}: deleted_salaries={deleted_salaries}, "
             f"deleted_fees={deleted_fees}, school4_salaries_after="

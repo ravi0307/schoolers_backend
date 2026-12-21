@@ -372,6 +372,12 @@ def _write_manifest(path: Path, manifest: dict) -> None:
         handle.write(json.dumps(manifest, indent=2, default=str))
 
 
+def _update_manifest(path: Path, manifest: dict) -> None:
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temp_path.write_text(json.dumps(manifest, indent=2, default=str))
+    temp_path.replace(path)
+
+
 def _load_manifest(run_id: str) -> dict:
     path = manifest_path(run_id)
     if not path.exists():
@@ -1116,7 +1122,7 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
             "school4_tickets_after": after["school4_tickets"],
             "school4_messages_after": after["school4_messages"],
         }
-        _write_manifest(manifest_path(run_id), manifest)
+        _update_manifest(manifest_path(run_id), manifest)
         log(
             f"Cleanup {run_id}: deleted_tickets={deleted}, "
             f"school4_tickets_after={after['school4_tickets']}"

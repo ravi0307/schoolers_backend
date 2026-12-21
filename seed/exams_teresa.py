@@ -30,6 +30,7 @@ Coverage:
 from __future__ import annotations
 
 import sys
+import datetime as dt
 from dataclasses import dataclass, field
 from datetime import date, time
 from pathlib import Path
@@ -405,7 +406,8 @@ def _seed_exam_sessions_for_class(db: Session, exam, exam_type_name, classes, su
                     session_date = date(2026, 10, 21)  # Avoid the Dussehra closure on 20 Oct.
 
                 # Morning session for core subjects
-                venue = SESSION_VENUE_MAIN if subject_name in CORE_SUBJECTS else SESSION_VENUE_HALL_B
+                venue_base = SESSION_VENUE_MAIN if subject_name in CORE_SUBJECTS else SESSION_VENUE_HALL_B
+                venue = f"{venue_base} - {school_class.name}"
                 _ensure_session(
                     db, exam, school_class, subject, session_date,
                     SESSION_START_MORNING, SESSION_END_MORNING, venue, SESSION_MAX, summary
@@ -423,7 +425,8 @@ def _seed_exam_sessions_for_class(db: Session, exam, exam_type_name, classes, su
 
                 _ensure_session(
                     db, exam, school_class, subject, session_date,
-                    SESSION_START_MORNING, SESSION_END_MORNING, SESSION_VENUE_MAIN, SESSION_MAX, summary
+                    SESSION_START_MORNING, SESSION_END_MORNING,
+                    f"{SESSION_VENUE_MAIN} - {school_class.name}", SESSION_MAX, summary
                 )
 
         # Terminal: All subjects (published, May 2027 for Term 2 end)
@@ -437,7 +440,8 @@ def _seed_exam_sessions_for_class(db: Session, exam, exam_type_name, classes, su
                 )
                 session_date = session_dates.get((exam.name, subject_name), default_terminal_date)
 
-                venue = SESSION_VENUE_MAIN if subject_name in CORE_SUBJECTS else SESSION_VENUE_HALL_C
+                venue_base = SESSION_VENUE_MAIN if subject_name in CORE_SUBJECTS else SESSION_VENUE_HALL_C
+                venue = f"{venue_base} - {school_class.name}"
                 _ensure_session(
                     db, exam, school_class, subject, session_date,
                     SESSION_START_AFTERNOON, SESSION_END_AFTERNOON, venue, SESSION_MAX, summary
@@ -491,12 +495,12 @@ def run(dry_run: bool = False, database_url: str | None = None) -> dict:
             # Half-Yearly
             (EXAM_TYPE_HY, "Mathematics"): date(2026, 10, 18),
             (EXAM_TYPE_HY, "English"): date(2026, 10, 19),
-            (EXAM_TYPE_HY, "Science"): date(2026, 10, 20),
-            (EXAM_TYPE_HY, "Hindi"): date(2026, 10, 21),
-            (EXAM_TYPE_HY, "Social Science"): date(2026, 10, 22),
-            (EXAM_TYPE_HY, "Computer Science"): date(2026, 10, 23),
-            (EXAM_TYPE_HY, "Physical Education"): date(2026, 10, 24),
-            (EXAM_TYPE_HY, "Art and Craft"): date(2026, 10, 25),
+            (EXAM_TYPE_HY, "Science"): date(2026, 10, 21),
+            (EXAM_TYPE_HY, "Hindi"): date(2026, 10, 22),
+            (EXAM_TYPE_HY, "Social Science"): date(2026, 10, 23),
+            (EXAM_TYPE_HY, "Computer Science"): date(2026, 10, 24),
+            (EXAM_TYPE_HY, "Physical Education"): date(2026, 10, 25),
+            (EXAM_TYPE_HY, "Art and Craft"): date(2026, 10, 26),
             
             # Quarterly (published)
             (EXAM_TYPE_PR, "Mathematics"): date(2026, 11, 15),
@@ -507,6 +511,11 @@ def run(dry_run: bool = False, database_url: str | None = None) -> dict:
             (EXAM_TYPE_TE, "Mathematics"): date(2027, 3, 15),
             (EXAM_TYPE_TE, "English"): date(2027, 3, 16),
             (EXAM_TYPE_TE, "Science"): date(2027, 3, 17),
+            (EXAM_TYPE_TE, "Hindi"): date(2027, 3, 18),
+            (EXAM_TYPE_TE, "Social Science"): date(2027, 3, 19),
+            (EXAM_TYPE_TE, "Computer Science"): date(2027, 3, 20),
+            (EXAM_TYPE_TE, "Physical Education"): date(2027, 3, 21),
+            (EXAM_TYPE_TE, "Art and Craft"): date(2027, 3, 22),
         }
 
         # Create examinations
@@ -564,12 +573,24 @@ def run(dry_run: bool = False, database_url: str | None = None) -> dict:
             summary=summary,
         )
 
+        # Create a year that contains the historical cancelled examination.
+        historical_year, _ = _get_or_create(
+            db, AcademicYear,
+            key={"school_id": school.school_id, "name": "2024-25"},
+            defaults={
+                "start_date": date(2024, 6, 1),
+                "end_date": date(2025, 5, 31),
+                "is_active": False,
+            },
+            summary=summary,
+        )
+
         # Create historical cancelled exam
         exam_cancelled, _ = _get_or_create(
             db, Examination,
             key={
                 "school_id": school.school_id,
-                "year_id": year.year_id,
+                "year_id": historical_year.year_id,
                 "name": "Annual 2025",
             },
             defaults={

@@ -1153,7 +1153,7 @@ def _leave_notifications(db, school_id: int, leave_id: int):
     return notes, deliveries
 
 
-def _create_one(db, router, ctx: dict, item: dict) -> tuple[int, list[int], list[int]]:
+def _create_one(db, router, ctx: dict, item: dict, on_created=None) -> tuple[int, list[int], list[int]]:
     school_id = ctx["school_id"]
     if item["track"] == "staff":
         current_user = CurrentUser(
@@ -1176,6 +1176,7 @@ def _create_one(db, router, ctx: dict, item: dict) -> tuple[int, list[int], list
         to_date=item["to_date"],
         reason=item["reason"],
         leave_type=item["leave_type"],
+        student_id=item.get("student_id"),
         attachment_url=None,
     )
     set_current_actor(item["requester_user_id"])
@@ -1190,6 +1191,13 @@ def _create_one(db, router, ctx: dict, item: dict) -> tuple[int, list[int], list
     finally:
         set_current_actor(None)
     leave_id = int(created.leave_id)
+    if on_created is not None:
+        notes, deliveries = _leave_notifications(db, school_id, leave_id)
+        on_created(
+            leave_id,
+            [note.notification_id for note in notes],
+            [delivery.delivery_id for delivery in deliveries],
+        )
     if created.status != "Pending":
         raise RuntimeError(f"New leave {leave_id} should be Pending, got {created.status!r}")
     if item["track"] == "staff":
@@ -1363,6 +1371,11 @@ def run(
                     "status": matches[0].status,
                 }
             )
+            if matches[0].status != item["target_status"]:
+                raise SystemExit(
+                    f"Existing leave {matches[0].leave_id} has status {matches[0].status!r}; "
+                    f"fixture expects {item['target_status']!r}. Refusing to report a mismatched reuse as success."
+                )
             for extra in matches[1:]:
                 duplicates.append(
                     {
@@ -1476,7 +1489,20 @@ def run(
                 created_leave_id = None
                 snapshot = None
                 try:
-                    created_leave_id, note_ids, delivery_ids = _create_one(db, router, ctx, item)
+                    def record_created(leave_id: int, note_ids: list[int], delivery_ids: list[int]) -> None:
+                        snapshot = _item_snapshot(item, leave_id, "Pending")
+                        snapshot["expected_status"] = item["target_status"]
+                        snapshot["notification_ids"] = note_ids
+                        snapshot["delivery_ids"] = delivery_ids
+                        created_items[leave_id] = snapshot
+                        notification_ids_all.extend(note_ids)
+                        delivery_ids_all.extend(delivery_ids)
+                        _sync_created_arrays()
+                        _write_manifest(path, manifest)
+
+                    created_leave_id, note_ids, delivery_ids = _create_one(
+                        db, router, ctx, item, on_created=record_created
+                    )
                     snapshot = _item_snapshot(item, created_leave_id, item["target_status"])
                     snapshot["notification_ids"] = note_ids
                     snapshot["delivery_ids"] = delivery_ids
@@ -1586,8 +1612,16 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         school_id = ctx["school_id"]
         manifest = _latest_manifest(school_id)
         created = manifest.get("created", {})
-        leave_ids = [int(value) for value in created.get("leave_ids", [])]
-        items_by_id = {int(item["leave_id"]): item for item in created.get("items", [])}
+        created_leave_ids = [int(value) for value in created.get("leave_ids", [])]
+        plan = build_plan(ctx)
+        existing_by_key = _existing_by_key(db, school_id)
+        verification_items = []
+        for item in plan:
+            matches = existing_by_key.get(item["natural_key"], [])
+            if matches:
+                verification_items.append((matches[0], item))
+        leave_ids = [row.leave_id for row, _ in verification_items]
+        items_by_id = {row.leave_id: item for row, item in verification_items}
         results: list[tuple[str, bool, str]] = []
 
         def check(name: str, condition: bool, detail: str = "") -> None:
@@ -1602,7 +1636,8 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
             else []
         )
         rows_by_id = {row.leave_id: row for row in rows}
-        check("created leave rows exist", len(rows) == len(leave_ids), f"{len(rows)}/{len(leave_ids)}")
+        created_present = set(created_leave_ids).issubset(rows_by_id)
+        check("created leave rows exist", created_present, f"{len(set(created_leave_ids) & set(rows_by_id))}/{len(created_leave_ids)}")
         foreign = [row.leave_id for row in rows if row.school_id != school_id]
         check("created leave rows belong to school", not foreign, f"{len(foreign)} foreign")
 
@@ -1615,8 +1650,8 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         baseline_leave_count = manifest.get("baseline", {}).get("school4", {}).get("leave_requests", 0)
         check(
             "school 4 leave total equals baseline + created",
-            total_school4 == baseline_leave_count + len(leave_ids),
-            f"{total_school4} = {baseline_leave_count} + {len(leave_ids)}",
+            total_school4 == baseline_leave_count + len(created_leave_ids),
+            f"{total_school4} = {baseline_leave_count} + {len(created_leave_ids)}",
         )
         check(
             "expected 180 leave rows created",

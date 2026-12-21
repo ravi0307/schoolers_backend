@@ -646,8 +646,8 @@ def verify(database_url: str | None = None, school_name: str = SCHOOL_NAME) -> b
         )
         check(
             "total school holidays = preexisting + created",
-            total_school_holidays == len(preexisting) + len(created_ids),
-            f"{total_school_holidays} = {len(preexisting)} + {len(created_ids)}",
+            total_school_holidays == len(preexisting) + len(range_rows),
+            f"{total_school_holidays} = {len(preexisting)} + {len(range_rows)}",
         )
 
     width = max(len(name) for name, _, _ in results)
