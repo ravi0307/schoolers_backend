@@ -1101,6 +1101,14 @@ class FixtureHelperTests(unittest.TestCase):
         self.assertEqual(baseline["salaries"][1], 3)
         self.assertEqual(baseline["fees"][2], 7)
 
+    def test_attendance_manifest_tracks_only_ids_created_in_current_run(self):
+        current = {"attendance": [1, 2, 3], "class_subjects": [[4, 8], [4, 9]]}
+        baseline = {"attendance": [1, 2], "class_subjects": [[4, 8]]}
+        self.assertEqual(
+            attendance_marks._new_owned_ids(current, baseline),
+            {"attendance": [3], "class_subjects": [[4, 9]]},
+        )
+
     def test_exam_afternoon_sessions_use_24_hour_time(self):
         self.assertEqual(exams_teresa.SESSION_START_AFTERNOON.hour, 13)
         self.assertEqual(exams_teresa.SESSION_END_AFTERNOON.hour, 16)

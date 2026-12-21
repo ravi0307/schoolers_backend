@@ -22,6 +22,7 @@ import json
 import re
 import sys
 import uuid
+from types import SimpleNamespace
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date, time, timedelta
@@ -1273,7 +1274,7 @@ def _roster_for_year_class(
     return roster
 
 
-def _seed_attendance(db: Session, ctx: dict, summary: Summary) -> None:
+def _seed_attendance(db: Session, ctx: dict, summary: Summary) -> list[int]:
     """Seed attendance sessions, rows and initial history.
 
     Historical attendance belongs to the student's class *in that year*, so it
@@ -1302,6 +1303,7 @@ def _seed_attendance(db: Session, ctx: dict, summary: Summary) -> None:
     created_sessions = 0
     created_attendance = 0
     created_history = 0
+    created_attendance_ids: list[int] = []
     skipped_existing = 0
     processed = 0
     for item in plan:
@@ -1390,6 +1392,7 @@ def _seed_attendance(db: Session, ctx: dict, summary: Summary) -> None:
         ]
         db.add_all(attendance_rows)
         db.flush()
+        created_attendance_ids.extend(row.attendance_id for row in attendance_rows)
 
         history_rows = [
             AttendanceHistory(
@@ -1437,6 +1440,7 @@ def _seed_attendance(db: Session, ctx: dict, summary: Summary) -> None:
         summary.created_note(f"AttendanceHistory initial rows: {created_history}")
     if skipped_existing:
         summary.existing_note(f"Attendance sessions already present/skipped: {skipped_existing}")
+    return created_attendance_ids
 
 
 def _seed_attendance_corrections(
@@ -1482,6 +1486,7 @@ def _seed_attendance_corrections(
             db.query(Attendance)
             .filter(
                 Attendance.class_id == cls.class_id,
+                Attendance.attendance_id.in_(ctx.get("created_attendance_ids", [])),
                 Attendance.date >= start,
                 Attendance.date <= end,
                 Attendance.status == fixture["current_status"],
@@ -2343,10 +2348,61 @@ def _collect_owned(db: Session, ctx: dict) -> dict:
     return ids
 
 
+def _ownership_context(db: Session, school_id: int) -> dict:
+    """Build the name-to-ID view needed to discover fixture-shaped rows read-only."""
+    years_by_name = {
+        row.name: row
+        for row in db.query(AcademicYear)
+        .filter(AcademicYear.school_id == school_id)
+        .all()
+    }
+    classes_by_name = {
+        row.name: row
+        for row in db.query(SchoolClass)
+        .filter(SchoolClass.school_id == school_id)
+        .all()
+    }
+    subjects_by_name = {
+        row.name: row
+        for row in db.query(Subject)
+        .filter(Subject.school_id == school_id)
+        .all()
+    }
+    return {
+        "school_id": school_id,
+        "years": {
+            name: years_by_name.get(name, SimpleNamespace(year_id=-1))
+            for name in (*YEAR_NAMES_CREATED, YEAR_NAME_CURRENT)
+        },
+        "classes": {
+            name: classes_by_name.get(name, SimpleNamespace(class_id=-1))
+            for name in (*ALL_CLASS_NAMES, "Class 1B")
+        },
+        "subjects": {
+            name: subjects_by_name.get(name, SimpleNamespace(subject_id=-1))
+            for name in TERESA_SUBJECTS
+        },
+    }
+
+
+def _new_owned_ids(current: dict, baseline: dict) -> dict:
+    result = {}
+    for key, values in current.items():
+        previous = {tuple(value) if isinstance(value, list) else value for value in baseline.get(key, [])}
+        result[key] = sorted(
+            value for value in values
+            if (tuple(value) if isinstance(value, list) else value) not in previous
+        )
+    return result
+
+
 def _refresh_manifest(
-    db: Session, ctx: dict, manifest: dict, stage: str
+    db: Session, ctx: dict, manifest: dict, stage: str,
+    baseline_ids: dict | None = None,
 ) -> tuple[Path, dict]:
     ids = _collect_owned(db, ctx)
+    if baseline_ids is not None:
+        ids = _new_owned_ids(ids, baseline_ids)
     manifest["ids"] = ids
     manifest["id_counts"] = {key: len(ids[key]) for key in ids}
     manifest["stage"] = stage
@@ -2764,14 +2820,18 @@ def run(
         print(f"Attendance/Marks fixture run: {run_id}")
         summary = Summary()
         ctx = None
+        baseline_ctx = _ownership_context(db, school.school_id)
+        baseline_ids = _collect_owned(db, baseline_ctx)
+        manifest["baseline_ids"] = baseline_ids
+        _write_manifest(manifest)
         path: Path | None = None
         try:
             ctx = _seed_prerequisites(db, school, summary)
-            path, ids = _refresh_manifest(db, ctx, manifest, "prerequisites")
+            path, ids = _refresh_manifest(db, ctx, manifest, "prerequisites", baseline_ids)
             print(f"  checkpoint prerequisites: {manifest['id_counts']} -> {path}", flush=True)
 
-            _seed_attendance(db, ctx, summary)
-            path, ids = _refresh_manifest(db, ctx, manifest, "attendance")
+            ctx["created_attendance_ids"] = _seed_attendance(db, ctx, summary)
+            path, ids = _refresh_manifest(db, ctx, manifest, "attendance", baseline_ids)
             print(
                 "  checkpoint attendance: "
                 f"sessions={len(ids['attendance_sessions'])} rows={len(ids['attendance'])} "
@@ -2783,20 +2843,21 @@ def run(
             exams = _seed_marks(db, ctx, summary)
             _seed_mark_corrections(db, ctx, exams["unit_test_2026"], summary)
 
-            path, ids = _refresh_manifest(db, ctx, manifest, "complete")
+            path, ids = _refresh_manifest(db, ctx, manifest, "complete", baseline_ids)
             manifest["status"] = "seeded"
             manifest["finished_at"] = dt.datetime.now().replace(microsecond=0).isoformat()
             manifest["summary_counts"] = summary.counts
             path = _write_manifest(manifest)
-        except Exception:
-            if ctx is not None:
-                try:
-                    _refresh_manifest(db, ctx, manifest, "failed")
-                    manifest["status"] = "failed"
-                    manifest["failed_at"] = dt.datetime.now().replace(microsecond=0).isoformat()
-                    _write_manifest(manifest)
-                except Exception:
-                    pass
+        except BaseException:
+            db.rollback()
+            try:
+                failure_ctx = ctx or _ownership_context(db, school.school_id)
+                _refresh_manifest(db, failure_ctx, manifest, "failed", baseline_ids)
+                manifest["status"] = "failed"
+                manifest["failed_at"] = dt.datetime.now().replace(microsecond=0).isoformat()
+                _write_manifest(manifest)
+            except Exception:
+                pass
             raise
 
         summary.print()
@@ -4726,7 +4787,18 @@ def cleanup(run_id: str, database_url: str | None = None) -> dict:
             for key in _CLEANUP_ORDER
             if deleted[key] != expected[key]
         }
-        checks = _post_cleanup_checks(db, school.school_id)
+        baseline_ids = manifest.get("baseline_ids")
+        if baseline_ids is not None:
+            remaining = _collect_owned(db, _ownership_context(db, school.school_id))
+            remaining_new = _new_owned_ids(remaining, baseline_ids)
+            leftover_counts = {key: len(values) for key, values in remaining_new.items() if values}
+            checks = [(
+                "all rows created by this run were removed; pre-existing rows preserved",
+                not leftover_counts,
+                f"remaining fixture-shaped rows={leftover_counts}",
+            )]
+        else:
+            checks = _post_cleanup_checks(db, school.school_id)
         print("\nPost-cleanup baseline checks:")
         failures = 0
         for label, ok, detail in checks:

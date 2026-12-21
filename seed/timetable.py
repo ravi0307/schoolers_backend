@@ -374,6 +374,21 @@ def run(dry_run: bool = False, database_url: str | None = None) -> None:
                             continue
 
                         period_start, period_end = _parse_period_time(period.period_time)
+                        conflict = db.query(TimetableEntry).filter(
+                            TimetableEntry.school_id == school.school_id,
+                            TimetableEntry.day_of_week == day,
+                            TimetableEntry.staff_id == staff_id,
+                            TimetableEntry.period_start_time < period_end,
+                            TimetableEntry.period_end_time > period_start,
+                        ).first()
+                        if conflict:
+                            raise SystemExit(
+                                f"Teacher {staff_id} overlaps an existing timetable cell "
+                                f"on {day}: class_id={conflict.class_id} "
+                                f"{conflict.period_start_time}-{conflict.period_end_time}; "
+                                f"proposed class={class_name} period={period.period_no} "
+                                f"{period_start}-{period_end}"
+                            )
 
                         entry = TimetableEntry(
                             school_id=school.school_id,

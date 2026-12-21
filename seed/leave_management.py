@@ -1153,6 +1153,55 @@ def _leave_notifications(db, school_id: int, leave_id: int):
     return notes, deliveries
 
 
+def _review_request(db, router, ctx: dict, item: dict, leave_id: int):
+    if item["target_status"] == "Pending":
+        return None
+    reviewer = item["reviewer_user"]
+    if not role_allowed(reviewer["role"], ("admin",)):
+        raise RuntimeError(f"Reviewer role {reviewer['role']!r} cannot review leave")
+    reviewer_user = CurrentUser(
+        user_id=reviewer["user_id"], role=reviewer["role"],
+        school_id=ctx["school_id"], linked_person_id=reviewer["linked_person_id"],
+    )
+    review_payload = router.LeaveRequestReview(remark=item["review_remark"])
+    set_current_actor(reviewer["user_id"])
+    try:
+        if item["target_status"] == "Approved":
+            reviewed = router.approve(
+                leave_id, payload=review_payload, db=db, school_id=ctx["school_id"],
+                current_user=reviewer_user, background_tasks=None,
+            )
+        else:
+            reviewed = router.reject(
+                leave_id, payload=review_payload, db=db, school_id=ctx["school_id"],
+                current_user=reviewer_user, background_tasks=None,
+            )
+    finally:
+        set_current_actor(None)
+    if reviewed.status != item["target_status"]:
+        raise RuntimeError(
+            f"Leave {leave_id} status={reviewed.status!r} expected {item['target_status']!r}"
+        )
+    if reviewed.review_remark != item["review_remark"]:
+        raise RuntimeError(f"Leave {leave_id} review remark was not persisted")
+    return reviewed
+
+
+def _owned_leave_manifests(school_id: int) -> dict[int, tuple[Path, dict, dict]]:
+    owners = {}
+    for path in MANIFEST_DIR.glob(f"{RUN_PREFIX}*.json"):
+        try:
+            manifest = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if manifest.get("school_id") != school_id or manifest.get("cleaned_at"):
+            continue
+        for item in manifest.get("created", {}).get("items", []):
+            if item.get("leave_id") is not None:
+                owners[int(item["leave_id"])] = (path, manifest, item)
+    return owners
+
+
 def _create_one(db, router, ctx: dict, item: dict, on_created=None) -> tuple[int, list[int], list[int]]:
     school_id = ctx["school_id"]
     if item["track"] == "staff":
@@ -1226,44 +1275,7 @@ def _create_one(db, router, ctx: dict, item: dict, on_created=None) -> tuple[int
             raise RuntimeError(f"Student leave {leave_id} unexpectedly has staff_id set")
 
     if item["target_status"] != "Pending":
-        reviewer = item["reviewer_user"]
-        if not role_allowed(reviewer["role"], ("admin",)):
-            raise RuntimeError(f"Reviewer role {reviewer['role']!r} cannot review leave")
-        reviewer_user = CurrentUser(
-            user_id=reviewer["user_id"],
-            role=reviewer["role"],
-            school_id=school_id,
-            linked_person_id=reviewer["linked_person_id"],
-        )
-        review_payload = router.LeaveRequestReview(remark=item["review_remark"])
-        set_current_actor(reviewer["user_id"])
-        try:
-            if item["target_status"] == "Approved":
-                reviewed = router.approve(
-                    leave_id,
-                    payload=review_payload,
-                    db=db,
-                    school_id=school_id,
-                    current_user=reviewer_user,
-                    background_tasks=None,
-                )
-            else:
-                reviewed = router.reject(
-                    leave_id,
-                    payload=review_payload,
-                    db=db,
-                    school_id=school_id,
-                    current_user=reviewer_user,
-                    background_tasks=None,
-                )
-        finally:
-            set_current_actor(None)
-        if reviewed.status != item["target_status"]:
-            raise RuntimeError(
-                f"Leave {leave_id} status={reviewed.status!r} expected {item['target_status']!r}"
-            )
-        if reviewed.review_remark != item["review_remark"]:
-            raise RuntimeError(f"Leave {leave_id} review remark was not persisted")
+        _review_request(db, router, ctx, item, leave_id)
 
     notes, deliveries = _leave_notifications(db, school_id, leave_id)
     return leave_id, [note.notification_id for note in notes], [
@@ -1355,8 +1367,10 @@ def run(
         plan = build_plan(ctx)
         summary = _plan_summary(ctx, plan)
         existing = _existing_by_key(db, school_id)
+        owned_manifests = _owned_leave_manifests(school_id)
         planned_new = []
         reused = []
+        resume_existing = []
         duplicates = []
         for item in plan:
             matches = existing.get(item["natural_key"], [])
@@ -1372,10 +1386,19 @@ def run(
                 }
             )
             if matches[0].status != item["target_status"]:
-                raise SystemExit(
-                    f"Existing leave {matches[0].leave_id} has status {matches[0].status!r}; "
-                    f"fixture expects {item['target_status']!r}. Refusing to report a mismatched reuse as success."
+                owner = owned_manifests.get(int(matches[0].leave_id))
+                is_owned_pending = (
+                    matches[0].status == "Pending"
+                    and owner is not None
+                    and owner[2].get("expected_status") == item["target_status"]
                 )
+                if not is_owned_pending:
+                    raise SystemExit(
+                        f"Existing leave {matches[0].leave_id} has status {matches[0].status!r}; "
+                        f"fixture expects {item['target_status']!r}. Refusing to modify a request "
+                        "that is not recorded as an unfinished fixture-owned request."
+                    )
+                resume_existing.append((matches[0], item, owner))
             for extra in matches[1:]:
                 duplicates.append(
                     {
@@ -1425,6 +1448,19 @@ def run(
             }
 
         _require_seed_gate(url)
+        for existing_row, item, owner in resume_existing:
+            reviewed = _review_request(db, router, ctx, item, int(existing_row.leave_id))
+            if reviewed is not None:
+                owner_path, owner_manifest, owned_item = owner
+                owned_item["status"] = reviewed.status
+                owned_item.pop("expected_status", None)
+                owned_item["reviewed_at"] = item["reviewed_at"].isoformat(timespec="seconds")
+                _write_manifest(owner_path, owner_manifest)
+                existing_row.status = reviewed.status
+                for record in reused:
+                    if record["leave_id"] == existing_row.leave_id:
+                        record["status"] = reviewed.status
+
         stamp = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
         run_id = _new_run_id(school_id, stamp)
         manifest = {
@@ -1490,6 +1526,8 @@ def run(
                 snapshot = None
                 try:
                     def record_created(leave_id: int, note_ids: list[int], delivery_ids: list[int]) -> None:
+                        nonlocal created_leave_id, snapshot
+                        created_leave_id = leave_id
                         snapshot = _item_snapshot(item, leave_id, "Pending")
                         snapshot["expected_status"] = item["target_status"]
                         snapshot["notification_ids"] = note_ids
