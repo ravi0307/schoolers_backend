@@ -304,6 +304,23 @@ def cmd_broadcast(args) -> None:
     )
 
 
+def cmd_gallery_images(args) -> None:
+    """Seed/verify/clean Teresa Convent gallery images."""
+    from seed import gallery_images as fixture_mod
+
+    url_str = database_url()
+    guard_local(url_str)
+    if args.cleanup is not None:
+        fixture_mod.cleanup(args.cleanup, database_url=url_str)
+        return
+    if args.verify:
+        ok = fixture_mod.verify(database_url=url_str)
+        if not ok:
+            raise SystemExit(1)
+        return
+    fixture_mod.run(dry_run=args.dry_run, database_url=url_str)
+
+
 def cmd_accounts(args) -> None:
     """Seed/verify/clean Teresa Convent staff salaries and student fees."""
     from seed import accounts as fixture_mod
@@ -497,6 +514,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Remove only rows owned by the given run manifest",
     )
     p_broadcast.set_defaults(func=cmd_broadcast)
+
+    p_gallery = sub.add_parser(
+        "gallery-images",
+        help="idempotent Teresa Convent gallery images seeding (dev only)",
+    )
+    g_mode = p_gallery.add_mutually_exclusive_group()
+    g_mode.add_argument("--dry-run", action="store_true")
+    g_mode.add_argument("--verify", action="store_true", help="Run verification only")
+    g_mode.add_argument(
+        "--cleanup",
+        metavar="RUN_ID",
+        help="Remove gallery images for the given run manifest",
+    )
+    p_gallery.set_defaults(func=cmd_gallery_images)
 
     p_school_notifications = sub.add_parser(
         "school-notifications",
